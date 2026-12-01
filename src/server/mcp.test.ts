@@ -88,9 +88,10 @@ async function tool(app: ReturnType<typeof createApp>["app"], token: string, nam
 }
 
 describe("MCP agent access", () => {
-  const apps: Array<{ store: { close: () => void }; app: { jobs: { stop: () => void }; previews?: { stop: () => void }; workerLoop?: { stop: () => void }; playbackMonitor?: { stop: () => Promise<void> } } }> = [];
+  const apps: Array<{ store: { close: () => void }; app: { jobs: { stop: () => void }; stopNodePresence?: () => void; previews?: { stop: () => void }; workerLoop?: { stop: () => void }; playbackMonitor?: { stop: () => Promise<void> } } }> = [];
   afterEach(async () => {
     for (const a of apps) {
+      a.app.stopNodePresence?.();
       a.app.jobs.stop();
       a.app.previews?.stop();
       a.app.workerLoop?.stop();

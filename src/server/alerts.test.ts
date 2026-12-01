@@ -378,6 +378,7 @@ describe("alert settings HTTP", () => {
       }) as typeof fetch,
     });
     created.jobs.stop();
+    created.stopNodePresence();
     created.alerts.stop();
     const unsigned = await created.app.request("/api/alerts/test", { method: "POST" });
     expect(unsigned.status).toBe(401);

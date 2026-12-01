@@ -91,6 +91,7 @@ import {
   CLUSTER_NOT_MASTER,
   CLUSTER_UNKNOWN_NODE,
   CLUSTER_WRONG_TOKEN,
+  HEARTBEAT_MS,
   LEASE_MS,
   WORKER_MANAGE_ERROR,
   clusterHasAv1,
@@ -167,6 +168,8 @@ export type AppOptions = {
   playbackPollMs?: number;
   playbackTimeoutMs?: number;
   playbackStaleMs?: number;
+  /** Master presence interval. Tests pass a short wait; zero publishes once. */
+  nodeHeartbeatMs?: number;
   previewCapability?: () => Promise<import("./cluster.ts").PreviewCapability | null>;
   previewRenderer?: PreviewRenderer;
   previewSmoke?: PreviewSmokeCheck;
@@ -750,7 +753,7 @@ export function createApp(opts: AppOptions) {
   app.get("/api/hardware", async (c) => c.json(await hardware()));
 
   app.get("/api/nodes", async (c) => {
-    const thisNode = await refreshLocalNode();
+    const thisNode = await publishLocalNode();
     return c.json(nodesPayload(thisNode.id));
   });
 
@@ -2417,8 +2420,41 @@ export function createApp(opts: AppOptions) {
     return node;
   }
 
+  let nodePresenceStopped = false;
+
+  function notePresenceFailure(error: unknown): void {
+    const message = error instanceof Error ? error.message : "unknown error";
+    console.error(`The master skipped a node heartbeat because ${message}`);
+  }
+
+  async function publishLocalNode(): Promise<ClusterNode> {
+    const hardwareBefore = clusterHardware();
+    const av1Before = clusterAv1();
+    const node = await refreshLocalNode();
+    if (!nodePresenceStopped && (clusterHardware() !== hardwareBefore || clusterAv1() !== av1Before)) {
+      recomputeAllSuggestions();
+    }
+    return node;
+  }
+
+  let nodePresenceTimer: ReturnType<typeof setInterval> | undefined;
+  function stopNodePresence(): void {
+    nodePresenceStopped = true;
+    if (nodePresenceTimer) clearInterval(nodePresenceTimer);
+    nodePresenceTimer = undefined;
+  }
+
   if (isWorker) workerLoop.start();
-  else void refreshLocalNode();
+  else {
+    const heartbeatMs = opts.nodeHeartbeatMs ?? HEARTBEAT_MS;
+    void publishLocalNode().catch(notePresenceFailure);
+    if (heartbeatMs > 0) {
+      nodePresenceTimer = setInterval(() => {
+        void publishLocalNode().catch(notePresenceFailure);
+      }, heartbeatMs);
+      nodePresenceTimer.unref?.();
+    }
+  }
 
   function publicJob<T extends { assignedNodeId?: string | null; nodeId?: string | null; status: string }>(
     job: T,
@@ -2527,7 +2563,7 @@ export function createApp(opts: AppOptions) {
     }
   }
 
-  return { app, store, jobs, previews, sync, inspectPending: inspections.inspectPending, stopImportQueues, secret, workerLoop, playbackMonitor, playbackPolicy, alerts };
+  return { app, store, jobs, previews, sync, inspectPending: inspections.inspectPending, stopImportQueues, stopNodePresence, secret, workerLoop, playbackMonitor, playbackPolicy, alerts };
 }
 
 async function readJson(c: Context): Promise<unknown> {

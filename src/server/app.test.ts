@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "./app.ts";
 import { loadEnv } from "./env.ts";
 import { isoListedFfmpeg } from "./fixtures/index.ts";
-import { PREVIEW_PROTOCOL_VERSION, PREVIEW_SDR_1080P_PROFILE } from "./cluster.ts";
+import { NODE_STALE_MS, PREVIEW_PROTOCOL_VERSION, PREVIEW_SDR_1080P_PROFILE } from "./cluster.ts";
 import type { HardwareInfo } from "./types.ts";
 
 function cookie(res: Response): string {
@@ -169,10 +169,11 @@ function importQueueClock(): void {
 }
 
 describe("public HTTP behavior", () => {
-  const apps: Array<{ store: { close: () => void }; app: { jobs: { stop: () => void }; stopImportQueues?: () => void; alerts?: { stop: () => void }; previews?: { stop: () => void }; workerLoop?: { stop: () => void }; playbackMonitor?: { stop: () => Promise<void> } } }> = [];
+  const apps: Array<{ store: { close: () => void }; app: { jobs: { stop: () => void }; stopImportQueues?: () => void; stopNodePresence?: () => void; alerts?: { stop: () => void }; previews?: { stop: () => void }; workerLoop?: { stop: () => void }; playbackMonitor?: { stop: () => Promise<void> } } }> = [];
   afterEach(async () => {
     for (const a of apps) {
       a.app.stopImportQueues?.();
+      a.app.stopNodePresence?.();
       a.app.jobs.stop();
       a.app.alerts?.stop();
       a.app.previews?.stop();
@@ -3124,6 +3125,123 @@ describe("public HTTP behavior", () => {
     expect(saved.status).toBe(200);
     const settings = (await (await created.app.request("/api/settings", { headers })).json()) as { defaultEncodeNodeId: string };
     expect(settings.defaultEncodeNodeId).toBe("worker-1");
+  });
+
+  it("keeps the master online so an AV1 target still applies after the stale window", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "opt-master-presence-"));
+    let now = 5_000_000;
+    const env = loadEnv({
+      CONFIG_DIR: dir,
+      PORT: "7373",
+      POLISHARR_ROLE: "master",
+      POLISHARR_NODE_NAME: "homeserverarc",
+    });
+    const hw: HardwareInfo = { backend: "vaapi", cuda: false, vaapi: true, av1: true, qsv: true, reason: null };
+    const created = createApp({
+      env,
+      hardware: async () => hw,
+      clock: () => now,
+      nodeHeartbeatMs: 20,
+      fetch: (async () => new Response("{}", { status: 404 })) as typeof fetch,
+    });
+    apps.push({ store: created.store, app: created });
+    const setupRes = await created.app.request("/api/auth/setup", {
+      method: "POST",
+      body: JSON.stringify({ username: "ada", password: "secret12" }),
+    });
+    const headers = { cookie: cookie(setupRes), "content-type": "application/json" };
+    await vi.waitFor(() => {
+      const node = created.store.getNode(created.store.localNodeId());
+      expect(node?.hardware.av1).toBe(true);
+      expect(node != null && node.lastSeen <= now && now - node.lastSeen <= NODE_STALE_MS).toBe(true);
+    });
+    const instanceId = created.store.upsertInstance({ kind: "sonarr", name: "Sonarr", url: "http://sonarr:8989", enabled: true });
+    const itemId = `${instanceId}:episode:4`;
+    const sourcePath = join(dir, "library", "boys-club.mkv");
+    created.store.upsertItem({
+      id: itemId,
+      instanceId,
+      arrId: 4,
+      arrSeriesId: 40,
+      arrEpisodeFileId: null,
+      type: "episode",
+      title: "Parks and Recreation",
+      showTitle: "Parks and Recreation",
+      season: 1,
+      episode: 4,
+      episodeTitle: "Boys' Club",
+      path: sourcePath,
+      sizeBytes: 500_000_000,
+      quality: "Bluray-1080p",
+      resolution: "1080",
+      profile: "HD",
+      tags: [],
+      posterRemoteUrl: null,
+      sizeExempt: false,
+    });
+    created.store.saveInspection(itemId, {
+      sourceSig: `${sourcePath}|500000000`,
+      sourceMethod: "ffprobe",
+      listingState: "complete",
+      durationSec: 1200,
+      sizeBytes: 500_000_000,
+      sizePerHourGb: 1.5,
+      videoCodec: "h264",
+      width: 1920,
+      height: 1080,
+      bitDepth: 8,
+      hdr: "none",
+      audio: [],
+      subtitles: [],
+      hasChapters: false,
+      hasAttachments: false,
+    });
+    created.store.setSeriesVideoTarget(instanceId, 40, "av1");
+    const saved = await created.app.request("/api/settings", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        languageConfirmed: true,
+        preferredLanguage: "eng",
+        reviewPath: join(dir, "review"),
+        tvVideoTarget: "av1",
+        suggestionDefaults: {
+          transcodeBelowHevc: true,
+          transcodeToSizeCap: false,
+          addStereo: false,
+          removeNonPreferredAudio: false,
+          removeNonPreferredSubtitles: false,
+        },
+      }),
+    });
+    expect(saved.status).toBe(200);
+    now += NODE_STALE_MS + 5_000;
+    const node = created.store.getNode(created.store.localNodeId());
+    expect(node).toBeTruthy();
+    created.store.upsertNode({ ...node!, lastSeen: now - NODE_STALE_MS - 1 });
+    const recomputed = await created.app.request("/api/settings", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ movieVideoTarget: "av1" }),
+    });
+    expect(recomputed.status).toBe(200);
+    await vi.waitFor(async () => {
+      const fresh = created.store.getNode(created.store.localNodeId());
+      expect(fresh != null && fresh.lastSeen <= now && now - fresh.lastSeen <= NODE_STALE_MS).toBe(true);
+      const suggestions = (await (await created.app.request("/api/suggestions", { headers })).json()) as {
+        items: Array<{ reasons?: string[]; after?: { codec?: string } }>;
+      };
+      expect(suggestions.items[0]?.after?.codec).toBe("AV1");
+      expect(suggestions.items[0]?.reasons).toContain("This video is H.264. Re-encode to AV1.");
+    });
+    const work = (await (await created.app.request("/api/work", { headers })).json()) as {
+      nodes: Array<{ name: string; online: boolean }>;
+    };
+    expect(work.nodes.find((row) => row.name === "homeserverarc")?.online).toBe(true);
+    const title = (await (await created.app.request(`/api/library/items/${encodeURIComponent(itemId)}`, { headers })).json()) as {
+      av1Available?: boolean;
+    };
+    expect(title.av1Available).toBe(true);
   });
 
   it("shows each node's Polisharr version and ffmpeg build, and keeps a build a heartbeat does not repeat", async () => {

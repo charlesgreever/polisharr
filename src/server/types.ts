@@ -157,7 +157,7 @@ export type Settings = {
   writeMode: WriteMode;
   profileAutoAssign: boolean;
   queueNewImportsSince: number;
-  /** Files already in the library before this time are not identified automatically. */
+  /** New and upgraded files at or after this time are identified. Older files are identified only when Suggestions already wants to change them. */
   identifyUnknownLanguagesSince: number;
   queueNewImportWriteMode: ImportWriteMode;
   /** Empty means this machine. Set when a second encode node exists. */
@@ -263,6 +263,8 @@ export type InspectionReport = {
   hasAttachments: boolean;
   attachmentBytes?: number;
   chapterCount?: number;
+  /** Set after an automatic sample of this inspection, so a later suggestion refresh does not sample it again. */
+  autoLanguageIdKey?: string;
 };
 
 export type SuggestionNowAfter = {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { autoLanguageIdEligible, identifyUnknownLanguages } from "./auto-language-id.ts";
+import { autoLanguageIdEligible, identifyUnknownLanguages, languageIdAttemptKey, suggestionRewritesFile } from "./auto-language-id.ts";
 import type { InspectionReport } from "./types.ts";
 
 const english = `1
@@ -90,31 +90,51 @@ describe("automatic language identification", () => {
     expect(next.subtitles[0]?.language).toBe("und");
   });
 
-  it("identifies only files that arrived after the setting was turned on", () => {
+  it("identifies a new file, and an older file only when Suggestions already wants to change it", () => {
     const row = report();
+    const tools = { whisperAvailable: true, pgsOcrAvailable: false };
     expect(autoLanguageIdEligible({
       enabled: true,
       enabledSince: 2_000,
       fileChangedAt: 2_000,
+      hasSuggestedWork: false,
       report: row,
-      whisperAvailable: true,
-      pgsOcrAvailable: false,
+      ...tools,
     })).toBe(true);
     expect(autoLanguageIdEligible({
       enabled: true,
       enabledSince: 2_000,
       fileChangedAt: 1_000,
+      hasSuggestedWork: false,
       report: row,
-      whisperAvailable: true,
-      pgsOcrAvailable: false,
+      ...tools,
+    })).toBe(false);
+    expect(autoLanguageIdEligible({
+      enabled: true,
+      enabledSince: 2_000,
+      fileChangedAt: 1_000,
+      hasSuggestedWork: true,
+      report: row,
+      ...tools,
+    })).toBe(true);
+    expect(autoLanguageIdEligible({
+      enabled: true,
+      enabledSince: 2_000,
+      fileChangedAt: 1_000,
+      hasSuggestedWork: true,
+      report: { ...row, autoLanguageIdKey: languageIdAttemptKey(tools) },
+      ...tools,
     })).toBe(false);
     expect(autoLanguageIdEligible({
       enabled: false,
       enabledSince: 2_000,
       fileChangedAt: 3_000,
+      hasSuggestedWork: true,
       report: row,
-      whisperAvailable: true,
-      pgsOcrAvailable: false,
+      ...tools,
     })).toBe(false);
+    expect(suggestionRewritesFile(["transcode"])).toBe(true);
+    expect(suggestionRewritesFile(["search_language"])).toBe(false);
+    expect(suggestionRewritesFile(["search_release", "tracks"])).toBe(true);
   });
 });

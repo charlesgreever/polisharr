@@ -187,6 +187,7 @@ export function normalizeInspection(raw: Record<string, unknown>, path = "", siz
     hasAttachments: Boolean(raw.hasAttachments),
     attachmentBytes: typeof raw.attachmentBytes === "number" ? raw.attachmentBytes : undefined,
     chapterCount: typeof raw.chapterCount === "number" ? raw.chapterCount : undefined,
+    ...(typeof raw.autoLanguageIdKey === "string" && raw.autoLanguageIdKey ? { autoLanguageIdKey: raw.autoLanguageIdKey } : {}),
   };
 }
 

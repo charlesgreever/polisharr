@@ -13,7 +13,9 @@ import {
   untaggedPgsSubtitle,
   untaggedTextSubtitle,
 } from "./subtitle-language-id.ts";
-import type { InspectionReport } from "./types.ts";
+import type { InspectionReport, SuggestionAction } from "./types.ts";
+
+const FILE_CHANGING_ACTIONS = new Set<SuggestionAction>(["transcode", "remux", "tracks", "add_stereo"]);
 
 export type AutoLanguageIdTools = {
   whisperAvailable: boolean;
@@ -36,16 +38,27 @@ export function reportNeedsAutoLanguageId(
   return false;
 }
 
+export function suggestionRewritesFile(actions: readonly SuggestionAction[]): boolean {
+  return actions.some((action) => FILE_CHANGING_ACTIONS.has(action));
+}
+
+export function languageIdAttemptKey(tools: { whisperAvailable: boolean; pgsOcrAvailable: boolean }): string {
+  return `whisper:${tools.whisperAvailable ? "on" : "off"},pgs:${tools.pgsOcrAvailable ? "on" : "off"}`;
+}
+
 export function autoLanguageIdEligible(input: {
   enabled: boolean;
   enabledSince: number;
   fileChangedAt: number;
+  hasSuggestedWork: boolean;
   report: InspectionReport;
   whisperAvailable: boolean;
   pgsOcrAvailable: boolean;
 }): boolean {
-  if (!input.enabled || input.enabledSince <= 0) return false;
-  if (input.fileChangedAt < input.enabledSince) return false;
+  if (!input.enabled) return false;
+  const fresh = input.enabledSince > 0 && input.fileChangedAt >= input.enabledSince;
+  if (!fresh && !input.hasSuggestedWork) return false;
+  if (input.report.autoLanguageIdKey === languageIdAttemptKey(input)) return false;
   return reportNeedsAutoLanguageId(input.report, input);
 }
 

@@ -4581,8 +4581,10 @@ The quick brown fox jumps over the lazy dog. Hello, how are you today? This is a
       }),
     });
     await created.inspectPending();
-    expect(created.store.getInspection(itemId)?.audio[0]?.language).toBe("und");
-    expect(audioStarts).toEqual([]);
+    await vi.waitFor(() => expect(created.store.getInspection(itemId)?.audio.find((track) => track.index === 1)?.language).toBe("eng"));
+    expect(audioStarts).toEqual([90, 690]);
+    expect(subtitleStarts).toEqual([90, 690]);
+    expect(created.store.openSuggestionForItem(itemId)?.keepAudioLanguages).toEqual({ "1": "eng" });
 
     await created.app.request("/api/settings", {
       method: "PUT",
@@ -4590,6 +4592,8 @@ The quick brown fox jumps over the lazy dog. Hello, how are you today? This is a
       body: JSON.stringify({ suggestionDefaults: { identifyUnknownLanguages: false } }),
     });
     created.store.deleteInspection(itemId);
+    audioStarts.length = 0;
+    subtitleStarts.length = 0;
     await created.app.request("/api/settings", {
       method: "PUT",
       headers,
@@ -4611,6 +4615,176 @@ The quick brown fox jumps over the lazy dog. Hello, how are you today? This is a
     expect(suggestion?.stripSubs).toEqual([4]);
     expect(suggestion?.keepAudioLanguages).toEqual({ "1": "eng" });
     expect(suggestion?.keepSubsLanguages).toEqual({ "3": "eng" });
+    expect(readFileSync(sourcePath, "utf8")).toBe("ORIGINAL");
+  });
+
+  it("leaves an older file alone when Suggestions has no work for it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "opt-auto-lid-quiet-"));
+    const env = loadEnv({ CONFIG_DIR: dir, PORT: "7373" });
+    const sourcePath = join(dir, "quiet.mkv");
+    writeFileSync(sourcePath, "ORIGINAL");
+    const audioStarts: number[] = [];
+    const created = createApp({
+      env,
+      hardware: async () => ({ backend: "cuda", cuda: true, vaapi: false, av1: false, reason: null }),
+      readable: async () => true,
+      probe: async () => ({
+        format: { duration: "1200" },
+        streams: [
+          { codec_type: "video", codec_name: "hevc", width: 1920, height: 1080 },
+          { codec_type: "audio", codec_name: "aac", channels: 2, tags: { language: "und" }, index: 1 },
+        ],
+      }),
+      extractLanguageClip: async () => {
+        audioStarts.push(1);
+      },
+      runLanguageLid: async () => JSON.stringify({ language: "en", probability: 0.96 }),
+      fetch: (async () => new Response("[]")) as typeof fetch,
+    });
+    apps.push({ store: created.store, app: created });
+    const setupRes = await created.app.request("/api/auth/setup", { method: "POST", body: JSON.stringify({ username: "ada", password: "secret12" }) });
+    const headers = { cookie: cookie(setupRes), "content-type": "application/json" };
+    await created.app.request("/api/integrations", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ kind: "radarr", name: "Radarr", url: "http://radarr:7878", apiKey: "k", enabled: true }),
+    });
+    const instanceId = created.store.listInstances()[0]?.id ?? "";
+    const itemId = `${instanceId}:movie:13`;
+    created.store.upsertItem({
+      id: itemId,
+      instanceId,
+      arrId: 13,
+      arrSeriesId: null,
+      arrEpisodeFileId: null,
+      type: "movie",
+      title: "Quiet",
+      showTitle: null,
+      season: null,
+      episode: null,
+      episodeTitle: null,
+      path: sourcePath,
+      sizeBytes: 8,
+      quality: "HD",
+      resolution: "1080",
+      profile: "HD",
+      tags: [],
+      posterRemoteUrl: null,
+      sizeExempt: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await created.app.request("/api/settings", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        languageConfirmed: true,
+        preferredLanguage: "eng",
+        suggestionDefaults: { identifyUnknownLanguages: true },
+      }),
+    });
+    await created.inspectPending();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(created.store.getInspection(itemId)?.audio[0]?.language).toBe("und");
+    expect(created.store.openSuggestionForItem(itemId)).toBeUndefined();
+    expect(audioStarts).toEqual([]);
+    expect(readFileSync(sourcePath, "utf8")).toBe("ORIGINAL");
+  });
+
+  it("writes the identified language into suggested work that is already waiting", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "opt-auto-lid-job-"));
+    const reviewPath = mkdtempSync(join(tmpdir(), "opt-review-"));
+    const env = loadEnv({ CONFIG_DIR: dir, PORT: "7373" });
+    const sourcePath = join(dir, "film.mkv");
+    writeFileSync(sourcePath, "ORIGINAL");
+    let releaseLid: () => void = () => undefined;
+    const lidGate = new Promise<void>((resolve) => {
+      releaseLid = resolve;
+    });
+    let lidStarted = false;
+    const created = createApp({
+      env,
+      clock: () => Date.UTC(2026, 5, 15, 16, 0, 0),
+      hardware: async () => ({ backend: "cuda", cuda: true, vaapi: false, av1: false, reason: null }),
+      readable: async () => true,
+      probe: async () => ({
+        format: { duration: "1200" },
+        streams: [
+          { codec_type: "video", codec_name: "hevc", width: 1920, height: 1080 },
+          { codec_type: "audio", codec_name: "ac3", channels: 6, tags: { language: "und" }, index: 1 },
+          { codec_type: "audio", codec_name: "aac", channels: 2, tags: { language: "spa" }, index: 2 },
+        ],
+      }),
+      extractLanguageClip: async () => undefined,
+      runLanguageLid: async () => {
+        lidStarted = true;
+        await lidGate;
+        return JSON.stringify({ language: "en", probability: 0.96 });
+      },
+      fetch: (async () => new Response("[]")) as typeof fetch,
+    });
+    apps.push({ store: created.store, app: created });
+    const setupRes = await created.app.request("/api/auth/setup", { method: "POST", body: JSON.stringify({ username: "ada", password: "secret12" }) });
+    const headers = { cookie: cookie(setupRes), "content-type": "application/json" };
+    await created.app.request("/api/integrations", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ kind: "radarr", name: "Radarr", url: "http://radarr:7878", apiKey: "k", enabled: true }),
+    });
+    const instanceId = created.store.listInstances()[0]?.id ?? "";
+    const itemId = `${instanceId}:movie:14`;
+    created.store.upsertItem({
+      id: itemId,
+      instanceId,
+      arrId: 14,
+      arrSeriesId: null,
+      arrEpisodeFileId: null,
+      type: "movie",
+      title: "Film",
+      showTitle: null,
+      season: null,
+      episode: null,
+      episodeTitle: null,
+      path: sourcePath,
+      sizeBytes: 8,
+      quality: "HD",
+      resolution: "1080",
+      profile: "HD",
+      tags: [],
+      posterRemoteUrl: null,
+      sizeExempt: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await created.app.request("/api/settings", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        languageConfirmed: true,
+        preferredLanguage: "eng",
+        reviewPath,
+        offPeakEnabled: true,
+        offPeakStart: "01:00",
+        offPeakEnd: "01:01",
+        suggestionDefaults: { identifyUnknownLanguages: true },
+      }),
+    });
+    await created.inspectPending();
+    await vi.waitFor(() => expect(lidStarted).toBe(true));
+    const queued = await created.app.request("/api/queue", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ itemId }),
+    });
+    expect(queued.status).toBe(200);
+    const waiting = created.store.listJobs().find((job) => job.itemId === itemId);
+    expect(waiting?.status).toBe("held");
+    created.jobs.stop();
+    releaseLid();
+    await vi.waitFor(() => {
+      const job = created.store.listJobs().find((row) => row.itemId === itemId);
+      const audio = job && "audio" in job.plan ? job.plan.audio : [];
+      expect(audio).toEqual(expect.arrayContaining([expect.objectContaining({ op: "keep", index: 1, language: "eng" })]));
+    });
+    expect(created.store.listJobs().find((job) => job.itemId === itemId)?.status).toBe("held");
     expect(readFileSync(sourcePath, "utf8")).toBe("ORIGINAL");
   });
 

@@ -26,7 +26,7 @@ import { deleteArrFileAndSearch, deleteArrTrackedTitle } from "./arr-search.ts";
 import { displayTitle, matchesTitleSearch } from "./titles.ts";
 import { AlertService, readAlertUpdate, type AlertUpdate } from "./alerts.ts";
 import { JobService } from "./jobs.ts";
-import { ffmpegOptimizer, isoRemuxInputs, toolLocaleEnv, type Optimizer } from "./optimize.ts";
+import { ffmpegOptimizer, isoRemuxInputs, isExecutablePlan, planFromSuggestion, toolLocaleEnv, type Optimizer } from "./optimize.ts";
 import { isIsoPath } from "./inspect.ts";
 import {
   applyLanguageToReport,
@@ -80,7 +80,7 @@ import { houseVideoTarget, parseAudioMix, parseVideoTarget, type VideoTarget } f
 import { createInspectionRunner } from "./inspection-runner.ts";
 import { createLibraryReadModel } from "./library-read-model.ts";
 import { collectTitleLinks } from "./external-links.ts";
-import { autoLanguageIdEligible, identifyUnknownLanguages } from "./auto-language-id.ts";
+import { autoLanguageIdEligible, identifyUnknownLanguages, languageIdAttemptKey, suggestionRewritesFile } from "./auto-language-id.ts";
 import { msUntilNewImportQueue, NEW_IMPORT_QUEUE_DELAY_MS } from "./auto-queue.ts";
 import { updateSettings } from "./settings.ts";
 import { describePlacement } from "./fs-copy.ts";
@@ -185,7 +185,16 @@ export function createApp(opts: AppOptions) {
   const importQueueTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const languageIdQueue: string[] = [];
   const languageIdGeneration = new Map<string, number>();
+  const languageIdDone = new Map<string, Promise<void>>();
+  const languageIdResolvers = new Map<string, () => void>();
   let languageIdActive = false;
+  let languageIdActiveId: string | null = null;
+  let markLanguageToolsReady: () => void = () => undefined;
+  const languageToolsReady = new Promise<void>((resolve) => {
+    markLanguageToolsReady = resolve;
+  });
+  const whisperAvailable = Boolean(opts.runLanguageLid || opts.env.whisperLid);
+  const pgsOcrAvailable = Boolean(opts.runPgsOcr || opts.env.pgsOcr);
   const secret = loadOrCreateSecret(opts.env.secretPath);
   const httpFetch = opts.fetch ?? fetch;
   const hardware = opts.hardware ?? detectHardware(opts.env.ffmpeg);
@@ -250,6 +259,11 @@ export function createApp(opts: AppOptions) {
     fetch: httpFetch,
     reinspectChangedItem: inspections.reinspectChangedItem,
     inspectOne: inspections.inspectOne,
+    needsLanguageId: (itemId) => itemNeedsAutoLanguageId(itemId),
+    queueLanguageId: (itemId) => {
+      queueAutoLanguageId(itemId);
+    },
+    ensureLanguageId: (itemId) => ensureLanguageId(itemId),
     localNodeId: () => store.localNodeId(),
     alerts,
     playback: {
@@ -1259,29 +1273,78 @@ export function createApp(opts: AppOptions) {
   });
 
   function afterInspect(itemId: string): Suggestion | null {
-    if (!isWorker && queueAutoLanguageId(itemId)) return store.openSuggestionForItem(itemId) ?? null;
+    if (!isWorker && queueAutoLanguageId(itemId, { restart: true })) return store.openSuggestionForItem(itemId) ?? null;
     const suggestion = recomputeSuggestion(itemId);
     scheduleAutomaticImport(itemId);
     return suggestion;
   }
 
-  function queueAutoLanguageId(itemId: string): boolean {
+  function itemNeedsAutoLanguageId(itemId: string, suggestion?: Suggestion | null): boolean {
+    if (isWorker) return false;
     const item = store.getItem(itemId);
     const report = store.getInspection(itemId);
     if (!item || !report) return false;
     const settings = store.getSettings();
-    if (!autoLanguageIdEligible({
+    const open = suggestion === undefined ? store.openSuggestionForItem(itemId) ?? null : suggestion;
+    return autoLanguageIdEligible({
       enabled: settings.suggestionDefaults.identifyUnknownLanguages,
       enabledSince: settings.identifyUnknownLanguagesSince,
       fileChangedAt: item.fileChangedAt ?? 0,
+      hasSuggestedWork: suggestionRewritesFile(open?.actions ?? []),
       report,
       whisperAvailable,
       pgsOcrAvailable,
-    })) return false;
+    });
+  }
+
+  function queueAutoLanguageId(itemId: string, options?: { suggestion?: Suggestion | null; restart?: boolean }): boolean {
+    const suggestion = options && "suggestion" in options ? options.suggestion ?? null : undefined;
+    if (!itemNeedsAutoLanguageId(itemId, suggestion)) return false;
+    const queued = languageIdQueue.includes(itemId);
+    const active = languageIdActiveId === itemId;
+    if (options?.restart && active) {
+      languageIdGeneration.set(itemId, (languageIdGeneration.get(itemId) ?? 0) + 1);
+      languageIdQueue.push(itemId);
+      void drainAutoLanguageId();
+      return true;
+    }
+    if (queued || active) return true;
     languageIdGeneration.set(itemId, (languageIdGeneration.get(itemId) ?? 0) + 1);
     languageIdQueue.push(itemId);
     void drainAutoLanguageId();
     return true;
+  }
+
+  async function ensureLanguageId(itemId: string): Promise<void> {
+    await languageToolsReady;
+    if (!itemNeedsAutoLanguageId(itemId)) return languageIdDone.get(itemId) ?? Promise.resolve();
+    let pending = languageIdDone.get(itemId);
+    if (!pending) {
+      pending = new Promise((resolve) => {
+        languageIdResolvers.set(itemId, resolve);
+      });
+      languageIdDone.set(itemId, pending);
+    }
+    if (languageIdActiveId === itemId) return pending;
+    const queuedAt = languageIdQueue.indexOf(itemId);
+    if (queuedAt >= 0) {
+      if (queuedAt > 0) {
+        languageIdQueue.splice(queuedAt, 1);
+        languageIdQueue.unshift(itemId);
+      }
+    } else {
+      languageIdGeneration.set(itemId, (languageIdGeneration.get(itemId) ?? 0) + 1);
+      languageIdQueue.unshift(itemId);
+    }
+    void drainAutoLanguageId();
+    return pending;
+  }
+
+  function settleLanguageId(itemId: string): void {
+    if (languageIdQueue.includes(itemId) || languageIdActiveId === itemId) return;
+    languageIdResolvers.get(itemId)?.();
+    languageIdResolvers.delete(itemId);
+    languageIdDone.delete(itemId);
   }
 
   async function drainAutoLanguageId(): Promise<void> {
@@ -1291,6 +1354,7 @@ export function createApp(opts: AppOptions) {
       while (languageIdQueue.length > 0) {
         const itemId = languageIdQueue.shift();
         if (!itemId || languageIdQueue.includes(itemId)) continue;
+        languageIdActiveId = itemId;
         try {
           await finishAutoLanguageId(itemId);
         } catch (error) {
@@ -1298,6 +1362,9 @@ export function createApp(opts: AppOptions) {
           if (!/not open/i.test(message)) {
             console.error(`Language identification could not finish because ${message || "the identification failed."}`);
           }
+        } finally {
+          languageIdActiveId = null;
+          settleLanguageId(itemId);
         }
       }
     } finally {
@@ -1331,17 +1398,40 @@ export function createApp(opts: AppOptions) {
       console.error(`Language identification could not read ${item.path} because ${message}.`);
     }
     if ((languageIdGeneration.get(itemId) ?? 0) !== generation) return;
+    next = { ...next, autoLanguageIdKey: languageIdAttemptKey({ whisperAvailable, pgsOcrAvailable }) };
     const identified = identifiedLanguageSentence(report, next);
     if (identified) console.info(`Polisharr identified ${identified} in ${item.path}.`);
     store.saveInspection(item.id, next);
     for (const sibling of store.itemsForPath(item.path, item.instanceId)) {
       if (sibling.id === item.id || sibling.sizeBytes !== item.sizeBytes) continue;
       store.saveInspection(sibling.id, next);
-      recomputeSuggestion(sibling.id);
+      refreshWaitingPlans(sibling.id, recomputeSuggestion(sibling.id));
       scheduleAutomaticImport(sibling.id);
     }
-    recomputeSuggestion(item.id);
+    refreshWaitingPlans(item.id, recomputeSuggestion(item.id));
     scheduleAutomaticImport(item.id);
+  }
+
+  function refreshWaitingPlans(itemId: string, suggestion: Suggestion | null): void {
+    const waiting = store.listJobs().filter((job) =>
+      job.itemId === itemId
+      && job.suggestionId
+      && (job.status === "queued" || job.status === "held" || job.status === "paused"));
+    if (!suggestion) {
+      for (const job of waiting) {
+        if (!store.cancelWaitingJob(job.id, "Polisharr identified the languages and this file no longer needs that work.")) continue;
+        store.addHistory(itemId, "cancelled", 0);
+      }
+      return;
+    }
+    for (const job of waiting) {
+      const locked = isExecutablePlan(job.plan) && job.plan.writeModeLocked === true;
+      store.replaceWaitingJobPlan(
+        job.id,
+        { ...planFromSuggestion(suggestion, job.writeMode), writeModeLocked: locked },
+        suggestion.warning,
+      );
+    }
   }
 
   function identifiedLanguageSentence(before: InspectionReport, after: InspectionReport): string {
@@ -1429,6 +1519,7 @@ export function createApp(opts: AppOptions) {
     });
     const saved = store.saveSuggestion(itemId, suggestion) ?? null;
     syncOpenJobWarnings(itemId, saved?.warning ?? null);
+    if (!isWorker) queueAutoLanguageId(itemId, { suggestion: saved });
     return saved;
   }
 
@@ -1798,7 +1889,6 @@ export function createApp(opts: AppOptions) {
     });
     return stdout;
   });
-  const whisperAvailable = Boolean(opts.runLanguageLid || opts.env.whisperLid);
 
   app.post("/api/library/items/:id/detect-language", async (c) => {
     const item = store.getItem(c.req.param("id"));
@@ -1876,7 +1966,7 @@ export function createApp(opts: AppOptions) {
     });
     return stdout;
   });
-  const pgsOcrAvailable = Boolean(opts.runPgsOcr || opts.env.pgsOcr);
+  markLanguageToolsReady();
 
   app.post("/api/library/items/:id/detect-subtitle-language", async (c) => {
     const item = store.getItem(c.req.param("id"));

@@ -85,6 +85,9 @@ export type JobServiceOptions = {
   sleep?: (ms: number) => Promise<void>;
   reinspectChangedItem: (itemId: string, oldPath: string) => Promise<{ ok: true } | { ok: false; warning: string }>;
   inspectOne?: (itemId: string) => Promise<{ ok: true; report: InspectionReport } | { ok: false; warning: string }>;
+  needsLanguageId?: (itemId: string) => boolean;
+  queueLanguageId?: (itemId: string) => void;
+  ensureLanguageId?: (itemId: string) => Promise<void>;
   promote?: (input: PromoteInput) => Promise<PromoteResult>;
   localNodeId?: () => string;
   playback?: JobPlaybackGate;
@@ -421,12 +424,22 @@ export class JobService {
     if (this.previews?.shouldDeferOptimize(nodeId)) return [];
     const admission = this.nodeWorkAdmission(nodeId, this.opts.store.runningCountOnNode(nodeId), node.concurrency);
     if (!admission.allowed) return [];
+    const skipLanguage = new Set<string>();
+    if (this.opts.needsLanguageId) {
+      for (const waiting of this.opts.store.listJobs()) {
+        if (waiting.status !== "queued" || !waiting.suggestionId) continue;
+        if (!this.opts.needsLanguageId(waiting.itemId)) continue;
+        skipLanguage.add(waiting.id);
+        this.opts.queueLanguageId?.(waiting.itemId);
+      }
+    }
     const claimed = this.opts.store.claimQueuedJobs(
       nodeId,
       Math.min(freeSlots, admission.freeSlots),
       this.now(),
       LEASE_MS,
       this.blockedNodeIds(),
+      skipLanguage,
     );
     const settings = this.opts.store.getSettings();
     if (claimed.length > 0) this.previews?.recordAdmission(nodeId, "optimize");
@@ -635,7 +648,7 @@ export class JobService {
     if (this.running.has(id) || this.cancelled.has(id)) return;
     const job = this.opts.store.getJob(id);
     if (!job) return;
-    const item = this.opts.store.getItem(job.itemId);
+    let item = this.opts.store.getItem(job.itemId);
     let report = this.opts.store.getInspection(job.itemId);
     if (item && this.opts.inspectOne && isoInspectionLooksStale(report, item.path)) {
       const relist = await this.opts.inspectOne(item.id);
@@ -649,15 +662,27 @@ export class JobService {
     }
     this.running.add(id);
     this.previews?.recordAdmission(this.localNodeId(), "optimize");
-    const captured = this.captureDispatch(id, item, settings);
-    this.opts.store.updateJob(id, {
-      status: "running",
-      phase: "muxing",
-      progress: 0.05,
-      nodeId: this.localNodeId(),
-      startedAt: job.startedAt ?? this.now(),
-    });
     try {
+      if (job.suggestionId && this.opts.ensureLanguageId) {
+        await this.opts.ensureLanguageId(job.itemId);
+        if (this.cancelled.has(id) || this.stopped) return;
+      }
+      item = this.opts.store.getItem(job.itemId) ?? item;
+      report = this.opts.store.getInspection(job.itemId) ?? report;
+      if (!item || !report) {
+        const message = "This title has no completed inspection.";
+        this.opts.store.updateJob(id, { status: "failed", error: message });
+        this.notifyJobFailed(item ? displayTitle(item) : job.displayTitle, message, job.nodeId ?? this.localNodeId());
+        return;
+      }
+      const captured = this.captureDispatch(id, item, settings);
+      this.opts.store.updateJob(id, {
+        status: "running",
+        phase: "muxing",
+        progress: 0.05,
+        nodeId: this.localNodeId(),
+        startedAt: job.startedAt ?? this.now(),
+      });
       const hardware = await this.opts.hardware();
       const plan = captured.plan;
       const result = await this.opts.optimizer({

@@ -1185,6 +1185,21 @@ export class Store {
       );
   }
 
+  replaceWaitingJobPlan(id: string, plan: JobPlan, warning: string | null): boolean {
+    const result = this.db.prepare(
+      "UPDATE jobs SET plan = ?, warning = ? WHERE id = ? AND status IN ('queued', 'held', 'paused')",
+    ).run(JSON.stringify(plan), warning, id);
+    return result.changes === 1;
+  }
+
+  cancelWaitingJob(id: string, error: string, now = Date.now()): boolean {
+    const result = this.db.prepare(
+      `UPDATE jobs SET status = 'cancelled', phase = 'idle', error = ?, finished_at = ?
+       WHERE id = ? AND status IN ('queued', 'held', 'paused')`,
+    ).run(error, now, id);
+    return result.changes === 1;
+  }
+
   releaseJobLease(id: string): void {
     this.db.prepare("UPDATE jobs SET lease_until = NULL, lease_token = NULL WHERE id = ?").run(id);
   }
@@ -1331,7 +1346,7 @@ export class Store {
     ).run(now).changes;
   }
 
-  claimQueuedJobs(nodeId: string, limit: number, now: number, leaseMs: number, excludePeerNodeIds: Iterable<string> = []): Array<(Job & { plan: JobPlan; leaseToken: string })> {
+  claimQueuedJobs(nodeId: string, limit: number, now: number, leaseMs: number, excludePeerNodeIds: Iterable<string> = [], excludeJobIds: ReadonlySet<string> = new Set()): Array<(Job & { plan: JobPlan; leaseToken: string })> {
     const node = this.getNode(nodeId);
     if (!node?.enabled) return [];
     const slots = Math.max(0, node.concurrency - this.runningCountOnNode(nodeId));
@@ -1359,9 +1374,13 @@ export class Store {
         if (job) claimed.push({ ...job, leaseToken: token });
       };
       const pinned = this.db.prepare(
-        "SELECT id FROM jobs WHERE status = 'queued' AND assigned_node_id = ? ORDER BY position ASC LIMIT ?",
-      ).all(nodeId, limit) as Array<{ id: string }>;
-      for (const row of pinned) takeOne(row.id, takePinned, nodeId);
+        "SELECT id FROM jobs WHERE status = 'queued' AND assigned_node_id = ? ORDER BY position ASC",
+      ).all(nodeId) as Array<{ id: string }>;
+      for (const row of pinned) {
+        if (claimed.length >= limit) break;
+        if (excludeJobIds.has(row.id)) continue;
+        takeOne(row.id, takePinned, nodeId);
+      }
       const remaining = limit - claimed.length;
       if (remaining <= 0) return claimed;
       const pool = this.db.prepare(
@@ -1369,6 +1388,7 @@ export class Store {
       ).all() as Array<{ id: string }>;
       const capable: Array<{ id: string; need: EncodeNeed }> = [];
       for (const row of pool) {
+        if (excludeJobIds.has(row.id)) continue;
         const job = this.getJob(row.id);
         if (!job) continue;
         const need = encodeNeedFromPlan("video" in job.plan ? job.plan : null);

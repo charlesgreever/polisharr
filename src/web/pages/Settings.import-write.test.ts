@@ -36,6 +36,7 @@ function settings(queueNewImports: boolean, queueNewImportWriteMode: SettingsPay
       convertIsoToMkv: false,
       searchPreferredLanguage: false,
       queueNewImports,
+      identifyUnknownLanguages: false,
     },
     movieVideoTarget: "hevc",
     tvVideoTarget: "hevc",

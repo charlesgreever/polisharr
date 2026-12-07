@@ -255,6 +255,21 @@ describe("mkvmerge arguments", () => {
     expect(langAt).toBeLessThan(sourceAt);
   });
 
+  it("writes a pending subtitle language onto the source file during a copy remux", () => {
+    const plan = planFromSuggestion({
+      ...suggestion,
+      actions: ["tracks"],
+      keepAudio: [1],
+      stripAudio: [],
+      keepSubs: [3],
+      stripSubs: [],
+      keepSubsLanguages: { "3": "eng" },
+    });
+    expect(plan.subtitles).toContainEqual({ op: "keep", index: 3, language: "eng" });
+    const args = muxPlanArgs(source, "/tmp/out.mkv", plan);
+    expect(args).toContain("3:eng");
+  });
+
   it("tags a downmix extra with the source audio language", () => {
     const plan = planFromSuggestion({ ...suggestion, actions: ["add_stereo"], keepAudio: [1], stripAudio: [] });
     const args = muxPlanArgs(source, "/tmp/out.mkv", plan, [{ path: "/tmp/stereo.aac", language: "eng" }]);

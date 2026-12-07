@@ -84,6 +84,24 @@ describe("settings boundary", () => {
     expect(stillOn.settings.queueNewImportsSince).toBe(enabled.settings.queueNewImportsSince);
   });
 
+  it("stamps identifyUnknownLanguagesSince when automatic language identification is turned on", () => {
+    const before = Date.now();
+    const enabled = updateSettings(DEFAULT_SETTINGS, {
+      suggestionDefaults: { ...DEFAULT_SETTINGS.suggestionDefaults, identifyUnknownLanguages: true },
+    });
+    expect(enabled.ok).toBe(true);
+    if (!enabled.ok) return;
+    expect(enabled.settings.suggestionDefaults.identifyUnknownLanguages).toBe(true);
+    expect(enabled.settings.identifyUnknownLanguagesSince).toBeGreaterThanOrEqual(before);
+    const stillOn = updateSettings(enabled.settings, {
+      suggestionDefaults: { ...enabled.settings.suggestionDefaults, identifyUnknownLanguages: true },
+    });
+    expect(stillOn.ok).toBe(true);
+    if (!stillOn.ok) return;
+    expect(stillOn.settings.identifyUnknownLanguagesSince).toBe(enabled.settings.identifyUnknownLanguagesSince);
+    expect(parseStoredSettings({ identifyUnknownLanguagesSince: 50 }).identifyUnknownLanguagesSince).toBe(50);
+  });
+
   it("keeps automatic imports on sidecar until a saved choice says otherwise", () => {
     expect(parseStoredSettings({}).queueNewImportWriteMode).toBe("sidecar");
     expect(parseStoredSettings({ queueNewImportWriteMode: "erase" }).queueNewImportWriteMode).toBe("sidecar");

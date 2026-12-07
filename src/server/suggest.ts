@@ -8,7 +8,7 @@ import type {
   SuggestionAction,
   VideoTarget,
 } from "./types.ts";
-import { normalizeLang } from "./inspect.ts";
+import { isUntaggedLanguage, normalizeLang } from "./inspect.ts";
 import {
   audioFillsSizeCap,
   copiedAudioBitrateBps,
@@ -144,7 +144,8 @@ export function buildSuggestion(input: SuggestInput): Suggestion | null {
   const actions: SuggestionAction[] = [];
   if (transcode) actions.push("transcode");
   if (remux) actions.push("remux");
-  if (extraTracks) actions.push("tracks");
+  const pendingLanguage = [...keepAudio, ...keepSubs].some((track) => track.languagePending && !isUntaggedLanguage(track.language));
+  if (extraTracks || pendingLanguage) actions.push("tracks");
   if (addStereo) actions.push("add_stereo");
   const searchLanguage = settings.suggestionDefaults.searchPreferredLanguage && onlyWrongLanguage;
   if (searchLanguage && actions.length === 0) actions.push("search_language");
@@ -168,6 +169,7 @@ export function buildSuggestion(input: SuggestInput): Suggestion | null {
   else if (remux) reasons.push("Convert the MP4 container to MKV before any video encode.");
   if (languageStripCount) reasons.push("Drop audio tracks that are not in your preferred language.");
   if (stripSubs.length) reasons.push("Drop subtitle tracks that are not in your preferred language.");
+  if (pendingLanguage) reasons.push("Write the identified language onto the file.");
   if (surroundToReplace.length && addStereo) {
     reasons.push("Replace surround audio with AAC stereo so a TV can play dialogue.");
   } else if (addStereo) {
@@ -238,6 +240,7 @@ export function buildSuggestion(input: SuggestInput): Suggestion | null {
     keepAudioLanguages: Object.fromEntries(keepAudio.filter((t) => t.languagePending && t.language !== "und").map((t) => [String(t.index), t.language])),
     stripAudio: stripAudio.map((t) => t.index),
     keepSubs: keepSubs.map((t) => t.index),
+    keepSubsLanguages: Object.fromEntries(keepSubs.filter((t) => t.languagePending && !isUntaggedLanguage(t.language)).map((t) => [String(t.index), t.language])),
     stripSubs: stripSubs.map((t) => t.index),
     stereoSource,
     mustEncode: transcode ? Boolean(input.forceTranscode || transcodeForCodec) : undefined,

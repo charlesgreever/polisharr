@@ -71,6 +71,40 @@ describe("suggestion engine", () => {
     expect(suggestion?.keepAudio).toEqual([1]);
     expect(suggestion?.stripAudio).toEqual([2]);
   });
+
+  it("keeps an identified preferred language, drops the other language, and writes the new tag", () => {
+    const suggestion = buildSuggestion({
+      item: movie,
+      report: report({
+        sizePerHourGb: 1,
+        videoCodec: "hevc",
+        hdr: "none",
+        width: 1920,
+        height: 1080,
+        audio: [
+          { index: 1, language: "eng", channels: 6, codec: "aac", title: "", untagged: false, commentary: false, languagePending: true },
+          { index: 2, language: "spa", channels: 2, codec: "aac", title: "", untagged: false, commentary: false },
+        ],
+        subtitles: [
+          { index: 3, language: "eng", codec: "subrip", title: "", untagged: false, forced: false, sdh: false, languagePending: true },
+          { index: 4, language: "fra", codec: "subrip", title: "", untagged: false, forced: false, sdh: false },
+        ],
+      }),
+      settings: DEFAULT_SETTINGS,
+      sizeExempt: true,
+      excluded: false,
+      videoTarget: "hevc",
+      av1Available: false,
+    });
+    expect(suggestion?.actions).toContain("tracks");
+    expect(suggestion?.keepAudio).toEqual([1]);
+    expect(suggestion?.stripAudio).toEqual([2]);
+    expect(suggestion?.keepSubs).toEqual([3]);
+    expect(suggestion?.stripSubs).toEqual([4]);
+    expect(suggestion?.keepAudioLanguages).toEqual({ "1": "eng" });
+    expect(suggestion?.keepSubsLanguages).toEqual({ "3": "eng" });
+    expect(suggestion?.reasons).toContain("Write the identified language onto the file.");
+  });
   it("does not transcode a file that is only a little over the size cap", () => {
     const suggestion = buildSuggestion({
       item: movie,
@@ -468,6 +502,7 @@ describe("suggestion engine", () => {
         convertIsoToMkv: false,
         searchPreferredLanguage: false,
         queueNewImports: false,
+        identifyUnknownLanguages: false,
       },
     };
     const automatic = buildSuggestion({

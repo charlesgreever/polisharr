@@ -21,7 +21,7 @@ This tree is a greenfield rewrite. Do not import the previous application code.
 - Can suggest converting MP4 files to MKV before a hardware encode, or as remux-only work
 - Filters Suggestions by media facts or warning state and manages path, profile, tag, and title exclusions
 - Lets you queue a custom plan from a title page: track edits, remux, size mode, or encoder quality. The title page shows file name and path. Queue stays off until the plan differs from the source. AV1 appears when an encode node can encode it. The library file does not change until Keep.
-- Names an untagged soundtrack by listening to a 45-second clip, and an untagged subtitle by reading three minutes of words. Picture subtitles (PGS) use a short OCR sample. You confirm the language before it is saved. A weak sample stays untagged. A file whose only soundtrack is untagged keeps that track. Details: [Identify Unknown Languages](#identify-unknown-languages).
+- Names an untagged soundtrack by listening to a 45-second clip, and an untagged subtitle by reading three minutes of words. Picture subtitles (PGS) use a short OCR sample. You confirm the language before it is saved. A setting can do that on a new import, checking later parts of the file until the language is clear. A weak sample stays untagged. A file whose only soundtrack is untagged keeps that track. Details: [Identify Unknown Languages](#identify-unknown-languages).
 - Watches each Jellyfin connection you opt in, and lists player conversions on Playback. It can hold new encodes on the GPUs you map, and wait to replace a file someone is watching. Plex connections refresh the library after Keep. Details: [Jellyfin Playback](#jellyfin-playback).
 - Movie and episode rows can Queue, Force a suggestion, add stereo, Exempt a file from the size cap, ask Radarr or Sonarr to replace the file, or stop tracking that title. Two episodes that share one file share one job and one Review card.
 - Suggestions can queue the next 10 in the current sort, queue every match in the current search and filters, or queue the rows you check. Titles already queued or in Review are skipped.
@@ -126,6 +126,8 @@ The image and [compose.example.yaml](compose.example.yaml) set `WHISPER_LID=/usr
 **Text subtitles.** SRT, ASS, WebVTT, and similar text tracks need no extra program. Polisharr extracts three minutes as SubRip and reads the words. A thin sample stays untagged. **Use** saves the language on that track.
 
 **PGS.** These subtitles are pictures. When `PGS_OCR` is set, Identify language reads up to 24 images from a three-minute sample with Tesseract’s English model, then guesses the language from that text. Polisharr saves a language tag and leaves the PGS pictures in the file. VobSub and DVB subtitles stay unread.
+
+**New imports.** **Identify unknown languages on new imports** runs that check for you when a new or upgraded file has an untagged soundtrack or subtitle. Polisharr starts at 1:30, then steps forward 10 minutes at a time, and also checks the start and the end. It stops when a sample reaches 75% confidence or the file has no further sample. A confident language is saved, Suggestions keep or drop tracks using your preferred language, and the finished file gets that language tag. A weaker sample stays untagged. Turning the setting on leaves files already in the library alone. Audio still needs `WHISPER_LID`. Picture subtitles still need `PGS_OCR`. Text subtitles do not.
 
 ## Jellyfin Playback
 

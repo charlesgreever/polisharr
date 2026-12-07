@@ -122,6 +122,7 @@ describe("store schema migration", () => {
       convertIsoToMkv: false,
       searchPreferredLanguage: false,
       queueNewImports: false,
+      identifyUnknownLanguages: false,
     });
   });
 

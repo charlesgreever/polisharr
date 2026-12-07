@@ -265,7 +265,10 @@ export function planFromSuggestion(suggestion: Suggestion, writeMode: WriteMode 
           : []),
     ],
     subtitles: [
-      ...suggestion.keepSubs.map((index) => ({ op: "keep" as const, index })),
+      ...suggestion.keepSubs.map((index) => {
+        const language = suggestion.keepSubsLanguages?.[String(index)];
+        return language ? { op: "keep" as const, index, language } : { op: "keep" as const, index };
+      }),
       ...suggestion.stripSubs.map((index) => ({ op: "remove" as const, index })),
     ],
     container: "mkv",

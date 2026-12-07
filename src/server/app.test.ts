@@ -2041,6 +2041,7 @@ describe("public HTTP behavior", () => {
       convertIsoToMkv: false,
       searchPreferredLanguage: false,
       queueNewImports: false,
+      identifyUnknownLanguages: false,
     });
     expect(suggestions.items).toHaveLength(0);
     expect(ctx.probeCalls()).toBe(probesBeforeSave);
@@ -4495,6 +4496,121 @@ describe("public HTTP behavior", () => {
     });
     expect(applied.status).toBe(200);
     expect(created.store.getInspection(itemId)?.audio[0]).toMatchObject({ language: "eng", untagged: false });
+    expect(readFileSync(sourcePath, "utf8")).toBe("ORIGINAL");
+  });
+
+  it("identifies untagged tracks on a new import and keeps or drops them by language", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "opt-auto-lid-"));
+    const env = loadEnv({ CONFIG_DIR: dir, PORT: "7373" });
+    const sourcePath = join(dir, "film.mkv");
+    writeFileSync(sourcePath, "ORIGINAL");
+    const english = `1
+00:01:30,000 --> 00:01:40,000
+The quick brown fox jumps over the lazy dog. Hello, how are you today? This is a longer sample of English dialogue from a movie scene.
+`;
+    const audioStarts: number[] = [];
+    const subtitleStarts: number[] = [];
+    const created = createApp({
+      env,
+      hardware: async () => ({ backend: "cuda", cuda: true, vaapi: false, av1: false, reason: null }),
+      readable: async () => true,
+      probe: async () => ({
+        format: { duration: "1200" },
+        streams: [
+          { codec_type: "video", codec_name: "hevc", width: 1920, height: 1080 },
+          { codec_type: "audio", codec_name: "ac3", channels: 6, tags: { language: "und" }, index: 1 },
+          { codec_type: "audio", codec_name: "aac", channels: 2, tags: { language: "spa" }, index: 2 },
+          { codec_type: "subtitle", codec_name: "subrip", tags: { language: "und" }, index: 3 },
+          { codec_type: "subtitle", codec_name: "dvd_subtitle", tags: { language: "und" }, index: 4 },
+        ],
+      }),
+      extractLanguageClip: async (args) => {
+        audioStarts.push(Number(args[args.indexOf("-ss") + 1]));
+      },
+      runLanguageLid: async () => JSON.stringify({
+        language: "en",
+        probability: audioStarts.at(-1) === 90 ? 0.2 : 0.96,
+      }),
+      extractSubtitleSample: async (args) => {
+        const start = Number(args[args.indexOf("-ss") + 1]);
+        subtitleStarts.push(start);
+        return start === 90 ? "1\n00:00:00,000 --> 00:00:01,000\nHi\n" : english;
+      },
+      fetch: (async () => new Response("[]")) as typeof fetch,
+    });
+    apps.push({ store: created.store, app: created });
+    const setupRes = await created.app.request("/api/auth/setup", { method: "POST", body: JSON.stringify({ username: "ada", password: "secret12" }) });
+    const headers = { cookie: cookie(setupRes), "content-type": "application/json" };
+    await created.app.request("/api/integrations", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ kind: "radarr", name: "Radarr", url: "http://radarr:7878", apiKey: "k", enabled: true }),
+    });
+    const instanceId = created.store.listInstances()[0]?.id ?? "";
+    const itemId = `${instanceId}:movie:12`;
+    const item = {
+      id: itemId,
+      instanceId,
+      arrId: 12,
+      arrSeriesId: null,
+      arrEpisodeFileId: null,
+      type: "movie" as const,
+      title: "Film",
+      showTitle: null,
+      season: null,
+      episode: null,
+      episodeTitle: null,
+      path: sourcePath,
+      sizeBytes: 8,
+      quality: "HD",
+      resolution: "1080",
+      profile: "HD",
+      tags: [] as string[],
+      posterRemoteUrl: null,
+      sizeExempt: true,
+    };
+    created.store.upsertItem(item);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await created.app.request("/api/settings", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        languageConfirmed: true,
+        preferredLanguage: "eng",
+        suggestionDefaults: { identifyUnknownLanguages: true },
+      }),
+    });
+    await created.inspectPending();
+    expect(created.store.getInspection(itemId)?.audio[0]?.language).toBe("und");
+    expect(audioStarts).toEqual([]);
+
+    await created.app.request("/api/settings", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ suggestionDefaults: { identifyUnknownLanguages: false } }),
+    });
+    created.store.deleteInspection(itemId);
+    await created.app.request("/api/settings", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ suggestionDefaults: { identifyUnknownLanguages: true } }),
+    });
+    created.store.upsertItem({ ...item, sizeBytes: 9 });
+    await created.inspectPending();
+    await vi.waitFor(() => expect(created.store.getInspection(itemId)?.audio.find((track) => track.index === 1)?.language).toBe("eng"));
+    const saved = created.store.getInspection(itemId);
+    expect(saved?.audio.find((track) => track.index === 2)?.language).toBe("spa");
+    expect(saved?.subtitles.find((track) => track.index === 3)).toMatchObject({ language: "eng", languagePending: true });
+    expect(saved?.subtitles.find((track) => track.index === 4)?.language).toBe("und");
+    expect(audioStarts).toEqual([90, 690]);
+    expect(subtitleStarts).toEqual([90, 690]);
+    const suggestion = created.store.openSuggestionForItem(itemId);
+    expect(suggestion?.keepAudio).toEqual([1]);
+    expect(suggestion?.stripAudio).toEqual([2]);
+    expect(suggestion?.keepSubs).toEqual([3]);
+    expect(suggestion?.stripSubs).toEqual([4]);
+    expect(suggestion?.keepAudioLanguages).toEqual({ "1": "eng" });
+    expect(suggestion?.keepSubsLanguages).toEqual({ "3": "eng" });
     expect(readFileSync(sourcePath, "utf8")).toBe("ORIGINAL");
   });
 

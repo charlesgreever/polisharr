@@ -114,6 +114,7 @@ export type SuggestionDefaults = {
   convertIsoToMkv: boolean;
   searchPreferredLanguage: boolean;
   queueNewImports: boolean;
+  identifyUnknownLanguages: boolean;
 };
 
 export const DEFAULT_SIZE_CAPS: SizeCaps = {
@@ -135,6 +136,7 @@ export const DEFAULT_SUGGESTION_DEFAULTS: SuggestionDefaults = {
   convertIsoToMkv: false,
   searchPreferredLanguage: false,
   queueNewImports: false,
+  identifyUnknownLanguages: false,
 };
 
 export type Settings = {
@@ -155,6 +157,8 @@ export type Settings = {
   writeMode: WriteMode;
   profileAutoAssign: boolean;
   queueNewImportsSince: number;
+  /** Files already in the library before this time are not identified automatically. */
+  identifyUnknownLanguagesSince: number;
   queueNewImportWriteMode: ImportWriteMode;
   /** Empty means this machine. Set when a second encode node exists. */
   defaultEncodeNodeId: string;
@@ -178,6 +182,7 @@ export const DEFAULT_SETTINGS: Settings = {
   writeMode: "sidecar",
   profileAutoAssign: true,
   queueNewImportsSince: 0,
+  identifyUnknownLanguagesSince: 0,
   queueNewImportWriteMode: "sidecar",
   defaultEncodeNodeId: "",
 };
@@ -282,6 +287,8 @@ export type Suggestion = {
   keepAudioLanguages?: Record<string, string>;
   stripAudio: number[];
   keepSubs: number[];
+  /** Identified subtitle languages to write when the file is replaced. Keyed by stream index. */
+  keepSubsLanguages?: Record<string, string>;
   stripSubs: number[];
   /** Stream index to downmix when add_stereo is set. Missing means the first kept audio track. */
   stereoSource?: number;

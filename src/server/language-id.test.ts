@@ -5,6 +5,7 @@ import {
   detectLanguageClip,
   languageClipArgs,
   languageFromWhisper,
+  languageSampleStarts,
   languageLidProcessEnv,
   lidDecision,
   LID_CLIP_SEC,
@@ -49,6 +50,13 @@ describe("language identification helpers", () => {
     expect(defaultLanguageClipStart(30)).toBe(0);
     expect(suggestedNextStart(90, 7200)).toBe(690);
     expect(suggestedNextStart(7000, 7200)).toBe(7200 - LID_CLIP_SEC);
+  });
+
+  it("walks later sections until the file runs out, then checks the opening", () => {
+    expect(languageSampleStarts(30, LID_CLIP_SEC)).toEqual([0]);
+    expect(languageSampleStarts(1200, LID_CLIP_SEC)).toEqual([90, 690, 1155, 0]);
+    expect(new Set(languageSampleStarts(7200, LID_CLIP_SEC)).size).toBe(languageSampleStarts(7200, LID_CLIP_SEC).length);
+    expect(languageSampleStarts(7200, LID_CLIP_SEC).at(-2)).toBe(7200 - LID_CLIP_SEC);
   });
 
   it("accepts high-confidence JSON and rejects a weak sample", () => {

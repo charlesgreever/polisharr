@@ -156,9 +156,42 @@ export function languageDisplayName(language: string): string {
   return LANGUAGE_NAME[language] ?? language;
 }
 
+export function firstLanguageSampleStart(durationSec: number, sampleSec: number): number {
+  if (!(durationSec > sampleSec)) return 0;
+  return Math.min(LID_DEFAULT_START_SEC, Math.max(0, Math.floor(durationSec - sampleSec)));
+}
+
 export function defaultLanguageClipStart(durationSec: number): number {
-  if (!(durationSec > LID_CLIP_SEC)) return 0;
-  return Math.min(LID_DEFAULT_START_SEC, Math.max(0, durationSec - LID_CLIP_SEC));
+  return firstLanguageSampleStart(durationSec, LID_CLIP_SEC);
+}
+
+// Later sections first, then the opening, and the last sample reaches the end of the file.
+export function languageSampleStarts(durationSec: number, sampleSec: number): number[] {
+  const duration = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0;
+  const sample = Math.max(1, sampleSec);
+  const maxStart = Math.max(0, Math.floor(duration - sample));
+  const starts: number[] = [];
+  const seen = new Set<number>();
+  const push = (start: number): boolean => {
+    const value = Math.max(0, Math.min(maxStart, Math.floor(start)));
+    if (seen.has(value)) return false;
+    seen.add(value);
+    starts.push(value);
+    return true;
+  };
+  let cursor = firstLanguageSampleStart(duration, sample);
+  push(cursor);
+  for (;;) {
+    const next = cursor + LID_RETRY_GAP_SEC;
+    if (next > maxStart) {
+      push(maxStart);
+      break;
+    }
+    if (!push(next)) break;
+    cursor = next;
+  }
+  push(0);
+  return starts;
 }
 
 export function suggestedNextStart(startSec: number, durationSec: number): number {

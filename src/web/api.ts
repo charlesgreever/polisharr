@@ -378,6 +378,7 @@ export type SettingsPayload = {
     convertIsoToMkv: boolean;
     searchPreferredLanguage: boolean;
     queueNewImports: boolean;
+    identifyUnknownLanguages: boolean;
   };
   movieVideoTarget: "hevc" | "av1";
   tvVideoTarget: "hevc" | "av1";

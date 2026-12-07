@@ -37,6 +37,9 @@ export function parseStoredSettings(value: unknown): Settings {
   if (typeof raw.queueNewImportsSince === "number" && Number.isFinite(raw.queueNewImportsSince) && raw.queueNewImportsSince >= 0) {
     valid.queueNewImportsSince = raw.queueNewImportsSince;
   }
+  if (typeof raw.identifyUnknownLanguagesSince === "number" && Number.isFinite(raw.identifyUnknownLanguagesSince) && raw.identifyUnknownLanguagesSince >= 0) {
+    valid.identifyUnknownLanguagesSince = raw.identifyUnknownLanguagesSince;
+  }
   const sizeCaps = validSizeCaps(raw.sizeCaps, DEFAULT_SETTINGS.sizeCaps, false);
   const suggestionDefaults = validSuggestionDefaults(raw.suggestionDefaults, DEFAULT_SETTINGS.suggestionDefaults, false);
   return {
@@ -102,6 +105,9 @@ export function updateSettings(current: Settings, value: unknown): SettingsResul
       queueNewImportsSince: !current.suggestionDefaults.queueNewImports && suggestionDefaults.queueNewImports
         ? Date.now()
         : current.queueNewImportsSince,
+      identifyUnknownLanguagesSince: !current.suggestionDefaults.identifyUnknownLanguages && suggestionDefaults.identifyUnknownLanguages
+        ? Date.now()
+        : current.identifyUnknownLanguagesSince,
       defaultEncodeNodeId: stringValue(raw.defaultEncodeNodeId, current.defaultEncodeNodeId),
     },
   };

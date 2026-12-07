@@ -13,6 +13,7 @@ const defaults = {
   convertIsoToMkv: false,
   searchPreferredLanguage: false,
   queueNewImports: false,
+  identifyUnknownLanguages: false,
 };
 
 function markup(
@@ -44,6 +45,9 @@ describe("suggestion defaults settings", () => {
     expect(html).toContain("Transcode video below the encode target (Movies HEVC, TV HEVC)");
     expect(html).toContain("Convert MP4 to MKV");
     expect(html).toContain("Convert ISO to MKV");
+    expect(html).toContain("Identify unknown languages on new imports");
+    expect(html).toContain("75% confidence");
+    expect(html).toContain("leaves the library you already have alone");
     expect(html).toContain("Queue new Arr imports automatically");
     expect(html).toContain("It does not queue that file again");
     expect(html).toContain("A later Arr upgrade can still queue that file");

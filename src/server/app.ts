@@ -75,11 +75,12 @@ import {
   MCP_MASTER_ONLY,
   type McpHost,
 } from "./mcp.ts";
-import type { ArrKind, CustomPlanDraft, HardwareInfo, PlayerKind, Settings, Suggestion } from "./types.ts";
+import type { ArrKind, CustomPlanDraft, HardwareInfo, InspectionReport, PlayerKind, Settings, Suggestion } from "./types.ts";
 import { houseVideoTarget, parseAudioMix, parseVideoTarget, type VideoTarget } from "./types.ts";
 import { createInspectionRunner } from "./inspection-runner.ts";
 import { createLibraryReadModel } from "./library-read-model.ts";
 import { collectTitleLinks } from "./external-links.ts";
+import { autoLanguageIdEligible, identifyUnknownLanguages } from "./auto-language-id.ts";
 import { msUntilNewImportQueue, NEW_IMPORT_QUEUE_DELAY_MS } from "./auto-queue.ts";
 import { updateSettings } from "./settings.ts";
 import { describePlacement } from "./fs-copy.ts";
@@ -182,6 +183,9 @@ export function createApp(opts: AppOptions) {
   const store = opts.store ?? new Store(opts.env.dbPath);
   const importQueueDelayMs = opts.importQueueDelayMs ?? NEW_IMPORT_QUEUE_DELAY_MS;
   const importQueueTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const languageIdQueue: string[] = [];
+  const languageIdGeneration = new Map<string, number>();
+  let languageIdActive = false;
   const secret = loadOrCreateSecret(opts.env.secretPath);
   const httpFetch = opts.fetch ?? fetch;
   const hardware = opts.hardware ?? detectHardware(opts.env.ffmpeg);
@@ -1255,9 +1259,106 @@ export function createApp(opts: AppOptions) {
   });
 
   function afterInspect(itemId: string): Suggestion | null {
+    if (!isWorker && queueAutoLanguageId(itemId)) return store.openSuggestionForItem(itemId) ?? null;
     const suggestion = recomputeSuggestion(itemId);
     scheduleAutomaticImport(itemId);
     return suggestion;
+  }
+
+  function queueAutoLanguageId(itemId: string): boolean {
+    const item = store.getItem(itemId);
+    const report = store.getInspection(itemId);
+    if (!item || !report) return false;
+    const settings = store.getSettings();
+    if (!autoLanguageIdEligible({
+      enabled: settings.suggestionDefaults.identifyUnknownLanguages,
+      enabledSince: settings.identifyUnknownLanguagesSince,
+      fileChangedAt: item.fileChangedAt ?? 0,
+      report,
+      whisperAvailable,
+      pgsOcrAvailable,
+    })) return false;
+    languageIdGeneration.set(itemId, (languageIdGeneration.get(itemId) ?? 0) + 1);
+    languageIdQueue.push(itemId);
+    void drainAutoLanguageId();
+    return true;
+  }
+
+  async function drainAutoLanguageId(): Promise<void> {
+    if (languageIdActive) return;
+    languageIdActive = true;
+    try {
+      while (languageIdQueue.length > 0) {
+        const itemId = languageIdQueue.shift();
+        if (!itemId || languageIdQueue.includes(itemId)) continue;
+        try {
+          await finishAutoLanguageId(itemId);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "";
+          if (!/not open/i.test(message)) {
+            console.error(`Language identification could not finish because ${message || "the identification failed."}`);
+          }
+        }
+      }
+    } finally {
+      languageIdActive = false;
+      if (languageIdQueue.length > 0) void drainAutoLanguageId();
+    }
+  }
+
+  async function finishAutoLanguageId(itemId: string): Promise<void> {
+    const generation = languageIdGeneration.get(itemId) ?? 0;
+    const item = store.getItem(itemId);
+    const report = store.getInspection(itemId);
+    if (!item || !report) return;
+    const input = isIsoPath(item.path)
+      ? isoRemuxInputs(item.path, report)[0] ?? ["-i", item.path]
+      : ["-i", item.path];
+    let next = report;
+    try {
+      next = await identifyUnknownLanguages(report, {
+        whisperAvailable,
+        pgsOcrAvailable,
+        input,
+        extractAudio: extractLanguageClip,
+        runLid: runLanguageLid,
+        extractSubtitle: extractSubtitleSample,
+        extractSup: extractSubtitleSup,
+        ocrPgs: runPgsOcr,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "the identification failed";
+      console.error(`Language identification could not read ${item.path} because ${message}.`);
+    }
+    if ((languageIdGeneration.get(itemId) ?? 0) !== generation) return;
+    const identified = identifiedLanguageSentence(report, next);
+    if (identified) console.info(`Polisharr identified ${identified} in ${item.path}.`);
+    store.saveInspection(item.id, next);
+    for (const sibling of store.itemsForPath(item.path, item.instanceId)) {
+      if (sibling.id === item.id || sibling.sizeBytes !== item.sizeBytes) continue;
+      store.saveInspection(sibling.id, next);
+      recomputeSuggestion(sibling.id);
+      scheduleAutomaticImport(sibling.id);
+    }
+    recomputeSuggestion(item.id);
+    scheduleAutomaticImport(item.id);
+  }
+
+  function identifiedLanguageSentence(before: InspectionReport, after: InspectionReport): string {
+    const parts: string[] = [];
+    for (const track of after.audio) {
+      const previous = before.audio.find((row) => row.index === track.index);
+      if (previous && track.languagePending && previous.language !== track.language) {
+        parts.push(`soundtrack ${track.index} as ${languageDisplayName(track.language)}`);
+      }
+    }
+    for (const track of after.subtitles) {
+      const previous = before.subtitles.find((row) => row.index === track.index);
+      if (previous && track.languagePending && previous.language !== track.language) {
+        parts.push(`subtitle ${track.index} as ${languageDisplayName(track.language)}`);
+      }
+    }
+    return parts.join(", ");
   }
 
   function clearImportQueueTimer(itemId: string): void {

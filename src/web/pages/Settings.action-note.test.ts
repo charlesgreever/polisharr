@@ -61,6 +61,7 @@ function settings(name = "Greever Radarr"): SettingsPayload {
       convertIsoToMkv: false,
       searchPreferredLanguage: false,
       queueNewImports: false,
+      identifyUnknownLanguages: false,
     },
     movieVideoTarget: "hevc",
     tvVideoTarget: "hevc",

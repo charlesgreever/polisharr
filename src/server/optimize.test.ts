@@ -1136,6 +1136,84 @@ describe("ffmpeg encode arguments", () => {
     expect(args[args.indexOf("-qsv_device") + 1]).toBe("/dev/dri/renderD128");
   });
 
+  it("decodes H.264 High 10 in software and still encodes on the GPU", () => {
+    const report = {
+      sourceSig: "p|1",
+      sourceMethod: "ffprobe" as const,
+      listingState: "complete" as const,
+      durationSec: 2700,
+      sizeBytes: 857_172_345,
+      sizePerHourGb: 1.1,
+      videoCodec: "h264",
+      width: 700,
+      height: 474,
+      bitDepth: 10,
+      hdr: "none" as const,
+      audio: [],
+      subtitles: [],
+      hasChapters: false,
+      hasAttachments: false,
+    } satisfies InspectionReport;
+    const plan = {
+      origin: "bulk" as const,
+      video: { kind: "size" as const, codec: "av1" as const, targetBytes: report.sizeBytes, downscale1080p: false, bitDepth: 8 },
+      audio: [],
+      subtitles: [],
+      container: "mkv" as const,
+      writeMode: "direct" as const,
+      warning: null,
+      reasons: [],
+      estimatedOutputBytes: report.sizeBytes,
+      category: "tv1080p" as const,
+    };
+    const base = {
+      sourcePath: source,
+      reviewDir: "/tmp/review",
+      plan,
+      report,
+      target: "av1" as const,
+      ffmpeg: "ffmpeg",
+      ffprobe: "ffprobe",
+      mkvmerge: "mkvmerge",
+      conservative: false,
+      vaapiDevice: "/dev/dri/renderD128",
+    };
+    const qsv = encodeArgs(source, "/tmp/out.mkv", { ...base, backend: "vaapi", qsv: true });
+    expect(qsv).not.toContain("-hwaccel");
+    expect(qsv).not.toContain("-reinit_filter:v");
+    expect(qsv).toContain("av1_qsv");
+    expect(qsv[qsv.indexOf("-qsv_device") + 1]).toBe("/dev/dri/renderD128");
+    expect(qsv.join(" ")).toContain("format=nv12,hwupload=extra_hw_frames=64");
+
+    const vaapi = encodeArgs(source, "/tmp/out.mkv", { ...base, backend: "vaapi", target: "hevc", plan: { ...plan, video: { ...plan.video, codec: "hevc" } } });
+    expect(vaapi).not.toContain("-hwaccel");
+    expect(vaapi).toContain("hevc_vaapi");
+    expect(vaapi.join(" ")).toContain("vaapi=va:/dev/dri/renderD128");
+    expect(vaapi.join(" ")).toContain("format=nv12,hwupload=extra_hw_frames=64");
+
+    const cuda = encodeArgs(source, "/tmp/out.mkv", { ...base, backend: "cuda", target: "hevc", plan: { ...plan, video: { ...plan.video, codec: "hevc" } } });
+    expect(cuda).not.toContain("-hwaccel");
+    expect(cuda).toContain("hevc_nvenc");
+    expect(cuda).toContain("yuv420p");
+    expect(cuda.join(" ")).not.toContain("scale_cuda");
+
+    const apple = encodeArgs(source, "/tmp/out.mkv", { ...base, backend: "videotoolbox", target: "hevc", plan: { ...plan, video: { ...plan.video, codec: "hevc" } } });
+    expect(apple).not.toContain("-hwaccel");
+    expect(apple).toContain("hevc_videotoolbox");
+    expect(apple).toContain("nv12");
+
+    const hevcOnQsv = encodeArgs(source, "/tmp/out.mkv", {
+      ...base,
+      backend: "vaapi",
+      qsv: true,
+      report: { ...report, videoCodec: "hevc", width: 1920, height: 1080, bitDepth: 10 },
+      plan: { ...plan, video: { ...plan.video, codec: "av1", bitDepth: 10 } },
+    });
+    expect(hevcOnQsv[hevcOnQsv.indexOf("-hwaccel") + 1]).toBe("qsv");
+    expect(hevcOnQsv.indexOf("-hwaccel")).toBeLessThan(hevcOnQsv.indexOf("-i"));
+    expect(hevcOnQsv).toContain("av1_qsv");
+  });
+
   it("builds a VideoToolbox encode graph instead of NVENC on the Apple media engine", () => {
     const plan = planFromSuggestion({ ...suggestion, actions: ["transcode"] });
     const args = encodeArgs(source, "/tmp/out.mkv", {
@@ -1153,7 +1231,7 @@ describe("ffmpeg encode arguments", () => {
         durationSec: 6000,
         sizeBytes: 8_000_000_000,
         sizePerHourGb: 4,
-        videoCodec: "h264",
+        videoCodec: "hevc",
         width: 3840,
         height: 2160,
         bitDepth: 10,

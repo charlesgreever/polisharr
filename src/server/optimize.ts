@@ -896,20 +896,27 @@ const NVDEC_CODECS = new Set(["av1", "h264", "hevc", "mjpeg", "mpeg1video", "mpe
 const VAAPI_DECODE_CODECS = new Set(["av1", "h264", "hevc", "mjpeg", "mpeg1video", "mpeg2video", "vc1", "vp8", "vp9"]);
 const VIDEOTOOLBOX_DECODE_CODECS = new Set(["av1", "h264", "hevc", "mpeg2video", "prores", "prores_ks", "vp9"]);
 
-function usesNvdec(backend: OptimizeRequest["backend"], codec: string): boolean {
-  return backend === "cuda" && NVDEC_CODECS.has(codec.toLowerCase());
+// Quick Sync, VAAPI, NVDEC, and VideoToolbox decode H.264 High, not High 10.
+// Quick Sync aborts with "Error querying IO surface: unsupported" and does not fall back.
+// VAAPI and NVDEC refuse the profile, then the hardware scale filter fails.
+function hardwareDecoderFits(codec: string, bitDepth: number): boolean {
+  return codec.toLowerCase() !== "h264" || bitDepth <= 8;
 }
 
-function usesVaapiDecode(backend: OptimizeRequest["backend"], codec: string): boolean {
-  return backend === "vaapi" && VAAPI_DECODE_CODECS.has(codec.toLowerCase());
+function usesNvdec(backend: OptimizeRequest["backend"], codec: string, bitDepth: number): boolean {
+  return backend === "cuda" && NVDEC_CODECS.has(codec.toLowerCase()) && hardwareDecoderFits(codec, bitDepth);
 }
 
-function usesVideotoolboxDecode(backend: OptimizeRequest["backend"], codec: string): boolean {
-  return backend === "videotoolbox" && VIDEOTOOLBOX_DECODE_CODECS.has(codec.toLowerCase());
+function usesVaapiDecode(backend: OptimizeRequest["backend"], codec: string, bitDepth: number): boolean {
+  return backend === "vaapi" && VAAPI_DECODE_CODECS.has(codec.toLowerCase()) && hardwareDecoderFits(codec, bitDepth);
 }
 
-function usesQsvDecode(qsv: boolean, codec: string): boolean {
-  return qsv && VAAPI_DECODE_CODECS.has(codec.toLowerCase());
+function usesVideotoolboxDecode(backend: OptimizeRequest["backend"], codec: string, bitDepth: number): boolean {
+  return backend === "videotoolbox" && VIDEOTOOLBOX_DECODE_CODECS.has(codec.toLowerCase()) && hardwareDecoderFits(codec, bitDepth);
+}
+
+function usesQsvDecode(qsv: boolean, codec: string, bitDepth: number): boolean {
+  return qsv && VAAPI_DECODE_CODECS.has(codec.toLowerCase()) && hardwareDecoderFits(codec, bitDepth);
 }
 
 function cudaVideoFilter(downscale: boolean, tenBit: boolean): string {
@@ -951,10 +958,11 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
   const encoder = videoEncoder(req.backend, codec, qsv);
   const tenBit = (video && video.kind !== "copy" ? video.bitDepth : req.report.bitDepth) >= 10;
   const downscale = video?.kind !== "copy" && Boolean(video?.downscale1080p);
-  const nvdec = usesNvdec(req.backend, req.report.videoCodec);
-  const vaapiDecode = !qsv && usesVaapiDecode(req.backend, req.report.videoCodec);
-  const qsvDecode = usesQsvDecode(qsv, req.report.videoCodec);
-  const videotoolboxDecode = usesVideotoolboxDecode(req.backend, req.report.videoCodec);
+  const sourceBitDepth = req.report.bitDepth;
+  const nvdec = usesNvdec(req.backend, req.report.videoCodec, sourceBitDepth);
+  const vaapiDecode = !qsv && usesVaapiDecode(req.backend, req.report.videoCodec, sourceBitDepth);
+  const qsvDecode = usesQsvDecode(qsv, req.report.videoCodec, sourceBitDepth);
+  const videotoolboxDecode = usesVideotoolboxDecode(req.backend, req.report.videoCodec, sourceBitDepth);
   const args = ["-hide_banner", "-nostdin", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y"];
   if (qsv) {
     const device = req.vaapiDevice || "/dev/dri/renderD128";

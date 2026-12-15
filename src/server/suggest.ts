@@ -75,7 +75,7 @@ export function buildSuggestion(input: SuggestInput): Suggestion | null {
     }
   }
   const keepSubs = settings.suggestionDefaults.removeNonPreferredSubtitles
-    ? report.subtitles.filter((t) => t.language === lang || (t.untagged && report.subtitles.length === 1))
+    ? report.subtitles.filter((t) => matchesPreferred(t.language, lang) || (t.untagged && report.subtitles.length === 1))
     : report.subtitles;
   const stripSubs = report.subtitles.filter((t) => !keepSubs.includes(t));
   const languageStripCount = stripAudio.length;
@@ -86,7 +86,7 @@ export function buildSuggestion(input: SuggestInput): Suggestion | null {
     stripAudio = [...stripAudio, ...surroundToReplace, ...includedStereo];
   }
   const extraTracks = stripAudio.length + stripSubs.length > 0;
-  const alreadyStereo = keepAudio.some((t) => t.channels <= 2 && (t.language === lang || t.language === "und"));
+  const alreadyStereo = keepAudio.some((t) => t.channels <= 2 && (matchesPreferred(t.language, lang) || isUntaggedLanguage(t.language)));
   const addStereo = surroundToReplace.length
     ? true
     : shouldSuggestStereo({
@@ -301,11 +301,15 @@ function pickPreferStereoSource(
   lang: string,
 ): InspectionReport["audio"][number] | undefined {
   const program = surround.filter((track) => !track.commentary);
-  const preferred = program.filter((track) => track.language === lang || track.language === "und");
+  const preferred = program.filter((track) => matchesPreferred(track.language, lang) || isUntaggedLanguage(track.language));
   const pool = preferred.length ? preferred : program.length ? program : surround;
   const flagged = pool.find((track) => track.default);
   if (flagged) return flagged;
   return [...pool].sort((left, right) => right.channels - left.channels || left.index - right.index)[0];
+}
+
+function matchesPreferred(language: string, lang: string): boolean {
+  return normalizeLang(language) === lang;
 }
 
 function shouldKeepAudio(
@@ -313,7 +317,7 @@ function shouldKeepAudio(
   lang: string,
   audioCount: number,
 ): boolean {
-  if (track.language === lang) return true;
+  if (matchesPreferred(track.language, lang)) return true;
   if (track.untagged && audioCount === 1) return true;
   return false;
 }

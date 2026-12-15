@@ -145,6 +145,10 @@ describe("parseFfprobe", () => {
   it("treats muxer language any as untagged", () => {
     expect(normalizeLang("any")).toBe("und");
     expect(normalizeLang("ANY")).toBe("und");
+    expect(normalizeLang("en-US")).toBe("eng");
+    expect(normalizeLang("en-")).toBe("eng");
+    expect(normalizeLang("en_US")).toBe("eng");
+    expect(normalizeLang("eng")).toBe("eng");
     const report = parseFfprobe("/mnt/nas/Kids TV/episode.mkv", 400_000_000, {
       format: { duration: "1400" },
       streams: [
@@ -158,6 +162,22 @@ describe("parseFfprobe", () => {
       subtitles: [],
     });
     expect(stored.audio[0]).toMatchObject({ language: "und", untagged: true });
+    const regional = normalizeInspection({
+      audio: [{ index: 1, language: "en-", channels: 2, codec: "eac3", title: "English", untagged: false, commentary: false }],
+      subtitles: [],
+    });
+    expect(regional.audio[0]).toMatchObject({ language: "eng", untagged: false });
+  });
+
+  it("reads an en-US audio tag as English", () => {
+    const report = parseFfprobe("/mnt/nas/TV/episode.mkv", 400_000_000, {
+      format: { duration: "1400" },
+      streams: [
+        { codec_type: "video", codec_name: "hevc", width: 1920, height: 1080, index: 0 },
+        { codec_type: "audio", codec_name: "eac3", channels: 2, tags: { language: "en-US", title: "English" }, index: 1 },
+      ],
+    });
+    expect(report.audio[0]).toMatchObject({ language: "eng", untagged: false, title: "English" });
   });
 
   it("uses coded size when display size is missing", () => {

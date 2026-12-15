@@ -746,6 +746,74 @@ describe("suggestion engine", () => {
     expect(suggestion?.reasons.some((reason) => /preferred language/i.test(reason))).toBe(true);
   });
 
+  it("keeps an en-US soundtrack instead of asking for another copy", () => {
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      suggestionDefaults: {
+        ...DEFAULT_SETTINGS.suggestionDefaults,
+        transcodeToSizeCap: false,
+        transcodeBelowHevc: false,
+        addStereo: false,
+        searchPreferredLanguage: true,
+      },
+    };
+    const suggestion = buildSuggestion({
+      item: movie,
+      report: report({
+        sizePerHourGb: 1,
+        videoCodec: "hevc",
+        hdr: "none",
+        width: 1920,
+        height: 1080,
+        audio: [{ index: 1, language: "en-US", channels: 2, codec: "eac3", title: "English", untagged: false, commentary: false }],
+        subtitles: [],
+      }),
+      settings,
+      sizeExempt: true,
+      excluded: false,
+      videoTarget: "hevc",
+      av1Available: false,
+    });
+    expect(suggestion).toBeNull();
+  });
+
+  it("keeps a stored en- tag and still drops a different language", () => {
+    const suggestion = buildSuggestion({
+      item: movie,
+      report: report({
+        sizePerHourGb: 1,
+        videoCodec: "hevc",
+        hdr: "none",
+        width: 1920,
+        height: 1080,
+        audio: [
+          { index: 1, language: "en-", channels: 2, codec: "eac3", title: "English", untagged: false, commentary: false },
+          { index: 2, language: "spa", channels: 2, codec: "aac", title: "", untagged: false, commentary: false },
+        ],
+        subtitles: [],
+      }),
+      settings: {
+        ...DEFAULT_SETTINGS,
+        suggestionDefaults: {
+          ...DEFAULT_SETTINGS.suggestionDefaults,
+          transcodeToSizeCap: false,
+          transcodeBelowHevc: false,
+          addStereo: false,
+          searchPreferredLanguage: true,
+        },
+      },
+      sizeExempt: true,
+      excluded: false,
+      videoTarget: "hevc",
+      av1Available: false,
+    });
+    expect(suggestion?.keepAudio).toEqual([1]);
+    expect(suggestion?.stripAudio).toEqual([2]);
+    expect(suggestion?.actions).toEqual(["tracks"]);
+    expect(suggestion?.reasons).toContain("Drop audio tracks that are not in your preferred language.");
+    expect(suggestion?.reasons.some((reason) => /only audio track/i.test(reason))).toBe(false);
+  });
+
   it("suggests HEVC for under-cap video below HEVC when that operation is on", () => {
     const settings = {
       ...DEFAULT_SETTINGS,

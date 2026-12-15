@@ -155,11 +155,13 @@ export function isUntaggedLanguage(value: string | undefined): boolean {
 }
 
 export function normalizeLang(value: string): string {
-  const v = value.toLowerCase();
+  const tag = value.trim().toLowerCase().replaceAll("_", "-");
   const aliases: Record<string, string> = { en: "eng", english: "eng", fr: "fra", fre: "fra", french: "fra", de: "deu", ger: "deu", german: "deu", es: "spa", spanish: "spa", it: "ita", italian: "ita", pt: "por", portuguese: "por", ja: "jpn", japanese: "jpn", ko: "kor", korean: "kor", zh: "zho", chinese: "zho", ru: "rus", russian: "rus" };
-  if (aliases[v]) return aliases[v];
-  if (isUntaggedLanguage(v)) return "und";
-  return v.slice(0, 3);
+  const primary = tag.split("-").find((part) => part.length > 0) ?? tag;
+  if (aliases[tag]) return aliases[tag];
+  if (aliases[primary]) return aliases[primary];
+  if (isUntaggedLanguage(tag) || isUntaggedLanguage(primary)) return "und";
+  return primary.length > 3 ? primary.slice(0, 3) : primary;
 }
 
 export function normalizeInspection(raw: Record<string, unknown>, path = "", sizeBytes = 0): InspectionReport {

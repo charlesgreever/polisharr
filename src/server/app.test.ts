@@ -28,7 +28,7 @@ async function readyToQueue(ctx: Awaited<ReturnType<typeof setup>>): Promise<{ c
   return { cookie: cookie(setupRes), "content-type": "application/json" };
 }
 
-function seedSuggestion(ctx: Awaited<ReturnType<typeof setup>>, row: {
+function seedSuggestion(ctx: Pick<Awaited<ReturnType<typeof setup>>, "store">, row: {
   id: string;
   title: string;
   savings: number | null;
@@ -1988,6 +1988,105 @@ describe("public HTTP behavior", () => {
     expect(settings.profilePreviews?.[0]?.name).toMatch(/^Polisharr /);
     const search = (await (await ctx.app.app.request("/api/search?q=underdog", { headers })).json()) as { items: Array<{ href: string }> };
     expect(search.items[0]?.href).toMatch(/^\/movies\//);
+  });
+
+  it("searches by episode, source and literal punctuation and returns at most twenty titles", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    for (let n = 1; n <= 25; n++) {
+      seedSuggestion(ctx, { id: `ep-${n}`, arrId: n, title: "Étude 100%", savings: null, type: "episode", season: 3, episode: n });
+    }
+    const search = async (q: string) => {
+      const response = await ctx.app.app.request(`/api/search?q=${encodeURIComponent(q)}`, { headers });
+      return (await response.json() as { items: Array<{ itemId: string }> }).items;
+    };
+    expect(await search("étude radarr")).toHaveLength(20);
+    expect(await search("100% 3x2")).toMatchObject([{ itemId: "ep-2" }]);
+    expect(await search("s03e02 part")).toMatchObject([{ itemId: "ep-2" }]);
+    expect(await search("100_")).toEqual([]);
+  });
+
+  it("remembers dismissed work across rebuilds but offers new work and file upgrades", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await importQueueReady(ctx);
+    const refresh = async () => {
+      await ctx.app.app.request("/api/library/refresh", { method: "POST", headers });
+      await ctx.app.inspectPending();
+    };
+    const setRemoval = async (removeNonPreferredAudio: boolean) => {
+      const result = await ctx.app.app.request("/api/settings", {
+        method: "PUT", headers, body: JSON.stringify({ suggestionDefaults: { removeNonPreferredAudio } }),
+      });
+      expect(result.status).toBe(200);
+    };
+    await setRemoval(true);
+    await refresh();
+    const first = ctx.store.listSuggestions()[0];
+    expect(first.stripAudio).toContain(2);
+    const dismissed = await ctx.app.app.request(`/api/suggestions/${first.id}/dismiss`, { method: "POST", headers });
+    expect(dismissed.status).toBe(200);
+    await refresh();
+    expect(ctx.store.listSuggestions()).toEqual([]);
+    await setRemoval(false);
+    expect(ctx.store.listSuggestions()[0]?.keepAudio).toContain(2);
+    await setRemoval(true);
+    expect(ctx.store.listSuggestions()).toEqual([]);
+    ctx.movie.movieFile.size += 1000;
+    await refresh();
+    expect(ctx.store.listSuggestions()[0]?.stripAudio).toContain(2);
+    expect(ctx.probeCalls()).toBe(2);
+  });
+
+  it("keeps an unchanged suggestion selected across refresh and updates its quality without probing again", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await importQueueReady(ctx);
+    const refresh = async () => {
+      const response = await ctx.app.app.request("/api/library/refresh", { method: "POST", headers });
+      expect(response.status).toBe(200);
+      await ctx.app.inspectPending();
+      return ctx.store.listSuggestions()[0];
+    };
+    const original = await refresh();
+    expect(original?.id).toBeTruthy();
+    expect((await refresh())?.id).toBe(original.id);
+    ctx.movie.movieFile.quality.quality.name = "Bluray-2160p";
+    expect((await refresh())?.now.quality).toBe("Bluray-2160p");
+    expect(ctx.probeCalls()).toBe(1);
+  });
+
+  it("applies the latest settings across a library larger than one page", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    for (let i = 0; i < 150; i += 1) {
+      const id = `film-${i}`;
+      seedSuggestion(ctx, { id, arrId: i, title: id, savings: 500 });
+      ctx.store.saveInspection(id, {
+        sourceSig: `/movies/${id}.mkv|1000`, sourceMethod: "ffprobe", listingState: "complete",
+        durationSec: 3600, sizeBytes: 1000, sizePerHourGb: 1, videoCodec: "h264", width: 1920, height: 1080,
+        bitDepth: 8, hdr: "none", audio: [], subtitles: [], hasChapters: false, hasAttachments: false,
+      });
+    }
+    const setTranscode = (transcodeBelowHevc: boolean) => ctx.app.app.request("/api/settings", {
+      method: "PUT", headers, body: JSON.stringify({ suggestionDefaults: { transcodeBelowHevc } }),
+    });
+    expect((await setTranscode(true)).status).toBe(200);
+    expect(ctx.store.workSummary().suggestions).toBe(150);
+    const disabled = setTranscode(false);
+    const excluded = ctx.app.app.request("/api/exclusions", {
+      method: "POST", headers, body: JSON.stringify({ kind: "path", value: "/other/" }),
+    });
+    expect((await disabled).status).toBe(200);
+    const queued = await ctx.app.app.request("/api/suggestions/queue-filtered", {
+      method: "POST", headers, body: JSON.stringify({ filters: {} }),
+    });
+    expect((await excluded).status).toBe(200);
+    expect(await queued.json()).toMatchObject({ queued: 0 });
+    expect(ctx.store.workSummary().suggestions).toBe(0);
+    expect(ctx.probeCalls()).toBe(0);
   });
 
   it("recomputes automatic suggestions when their settings are disabled", async () => {
@@ -4688,6 +4787,50 @@ The quick brown fox jumps over the lazy dog. Hello, how are you today? This is a
     expect(created.store.openSuggestionForItem(itemId)).toBeUndefined();
     expect(audioStarts).toEqual([]);
     expect(readFileSync(sourcePath, "utf8")).toBe("ORIGINAL");
+  });
+
+  it("ignores a language result from a file that Radarr upgraded during detection", async () => {
+    const env = loadEnv({ CONFIG_DIR: mkdtempSync(join(tmpdir(), "opt-upgrade-lid-")) });
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    let started = false;
+    const created = createApp({
+      env,
+      hardware: async () => ({ backend: "cuda", cuda: true, vaapi: false, av1: false, reason: null }),
+      readable: async () => true,
+      probe: async (_, size) => ({
+        format: { duration: "1200" },
+        streams: [
+          { codec_type: "video", codec_name: "h264", width: 1920, height: 1080 },
+          { codec_type: "audio", codec_name: "aac", channels: 2, tags: { language: size === 2000 ? "fra" : "und" }, index: 1 },
+        ],
+      }),
+      extractLanguageClip: async () => undefined,
+      runLanguageLid: async () => {
+        started = true;
+        await waiting;
+        return JSON.stringify({ language: "en", probability: 0.96 });
+      },
+    });
+    apps.push({ store: created.store, app: created });
+    const { store } = created;
+    await created.inspectPending();
+    store.upsertInstance({ id: "radarr-a", kind: "radarr", name: "Movies", url: "http://radarr", enabled: true });
+    const settings = store.getSettings();
+    store.saveSettings({
+      ...settings, identifyUnknownLanguagesSince: 1,
+      suggestionDefaults: { ...settings.suggestionDefaults, identifyUnknownLanguages: true },
+    });
+    seedSuggestion(created, { id: "film", title: "Film", arrId: 1, savings: 10 });
+    await created.inspectPending();
+    await vi.waitFor(() => expect(started).toBe(true));
+    store.upsertItem({ ...store.getItem("film")!, sizeBytes: 2000 });
+    seedSuggestion(created, { id: "next", title: "Next", arrId: 2, savings: 10 });
+    await created.inspectPending();
+    release();
+    await vi.waitFor(() => expect(store.getInspection("next")?.audio[0]?.language).toBe("eng"));
+    expect(store.getInspection("film")?.sizeBytes).toBe(2000);
+    expect(store.getInspection("film")?.audio[0]?.language).toBe("fra");
   });
 
   it("writes the identified language into suggested work that is already waiting", async () => {

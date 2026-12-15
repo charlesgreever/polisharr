@@ -570,9 +570,7 @@ export class PreviewService {
 
   private hasQueuedOptimizeForNode(nodeId: string): boolean {
     const node = this.opts.store.getNode(nodeId);
-    for (const job of this.opts.store.listJobs()) {
-      if (job.status !== "queued") continue;
-      if (job.assignedNodeId && job.assignedNodeId !== nodeId) continue;
+    for (const job of this.opts.store.queuedJobsForNode(nodeId)) {
       if (!job.assignedNodeId && node && !nodeCanEncode(node, encodeNeedFromPlan("video" in job.plan ? job.plan : null))) continue;
       return true;
     }

@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { JobService, SHARED_FILE_BUSY } from "./jobs.ts";
+import { createLibraryReadModel } from "./library-read-model.ts";
+import { PLAYBACK_ALLOWED } from "./playback-policy.ts";
 import { Store } from "./store.ts";
 import type { ExecutablePlan, InspectionReport, ReviewItem } from "./types.ts";
 
@@ -36,6 +38,8 @@ describe("shared multi-episode files", () => {
       createdAt: 1,
       plan,
     });
+    const page = createLibraryReadModel(ctx.store).episodes(ctx.instanceId, 8, 0, 1);
+    expect(page.items).toMatchObject([{ sharedFileLabel: "Same file as E36", reasons: plan.reasons }]);
     expect(ctx.store.activeJobForPath(ctx.path, ctx.instanceId)?.itemId).toBe(ctx.e35);
     expect(ctx.store.jobPage(0, 10).items[0]?.displayTitle).toBe(
       "Paw Patrol S08E35–E36 · Rescue Knights: Pups Save the Baby Dragons",
@@ -45,6 +49,60 @@ describe("shared multi-episode files", () => {
     expect(ctx.store.reviewPage(0, 10).items[0]?.displayTitle).toBe(
       "Paw Patrol S08E35–E36 · Rescue Knights: Pups Save the Baby Dragons",
     );
+    ctx.close();
+  });
+
+  it("leaves a job cancelled when language identification removes the last task", async () => {
+    const ctx = setupEpisodes();
+    const jobs = ctx.jobs({
+      ensureLanguageId: async () => {
+        const job = ctx.store.activeJobForItem(ctx.e35)!;
+        ctx.store.cancelWaitingJob(job.id, "The file needs no changes.");
+      },
+      optimizer: async () => {
+        writeFileSync(ctx.sidecarPath, "OUTPUT");
+        return { sidecarPath: ctx.sidecarPath, output: inspection(ctx.sidecarPath, 6) };
+      },
+    });
+    const queued = jobs.enqueue(ctx.e35, {
+      id: "suggestion", itemId: ctx.e35, actions: ["tracks"], reasons: [], warning: null,
+      category: "tv1080p", estimatedSavingsBytes: null, dismissed: false,
+      now: { codec: "h264", quality: "HD", sizeBytes: 9, sizePerHourGb: 1 },
+      after: { codec: "h264", quality: "HD", sizeBytes: 6, sizePerHourGb: 0.5 },
+      keepAudio: [], stripAudio: [], keepSubs: [], stripSubs: [1],
+    });
+    if (!("id" in queued)) throw new Error(queued.error);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(ctx.store.getJob(queued.id)).toMatchObject({ status: "cancelled", error: "The file needs no changes." });
+    expect(existsSync(ctx.sidecarPath)).toBe(false);
+    expect(ctx.store.reviewPage(0, 10).items).toEqual([]);
+    jobs.stop();
+    ctx.close();
+  });
+
+  it("refuses Cancel once a validated output enters direct replacement", async () => {
+    const ctx = setupEpisodes();
+    let cancellation: ReturnType<JobService["cancel"]> | undefined;
+    const jobs = ctx.jobs({
+      optimizer: async () => {
+        writeFileSync(ctx.sidecarPath, "OUTPUT");
+        return { sidecarPath: ctx.sidecarPath, output: inspection(ctx.sidecarPath, 6) };
+      },
+      playback: {
+        nodeAdmission: () => PLAYBACK_ALLOWED,
+        blockedNodeIds: () => [],
+        fileReplacement: () => {
+          cancellation ??= jobs.cancel(ctx.store.listJobs()[0]!.id);
+          return PLAYBACK_ALLOWED;
+        },
+      },
+    });
+    const queued = jobs.enqueueCustom(ctx.e35, { ...plan, writeMode: "direct", writeModeLocked: true });
+    if (!("id" in queued)) throw new Error(queued.error);
+    await vi.waitFor(() => expect(ctx.store.savings().filesOptimized).toBe(1));
+    expect(cancellation).toMatchObject({ status: 409 });
+    expect(ctx.store.getJob(queued.id)?.status).toBe("succeeded");
+    jobs.stop();
     ctx.close();
   });
 

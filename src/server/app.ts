@@ -23,7 +23,7 @@ import {
 } from "./arr.ts";
 import { buildSuggestion } from "./suggest.ts";
 import { deleteArrFileAndSearch, deleteArrTrackedTitle } from "./arr-search.ts";
-import { displayTitle, matchesTitleSearch } from "./titles.ts";
+import { displayTitle } from "./titles.ts";
 import { AlertService, readAlertUpdate, type AlertUpdate } from "./alerts.ts";
 import { JobService } from "./jobs.ts";
 import { ffmpegOptimizer, isoRemuxInputs, isExecutablePlan, planFromSuggestion, toolLocaleEnv, type Optimizer } from "./optimize.ts";
@@ -331,8 +331,8 @@ export function createApp(opts: AppOptions) {
     void playbackMonitor.refresh();
   };
   if (!isWorker) playbackMonitor.start();
-  function itemExcluded(item: { path: string; profile: string; tags: string[]; title: string; showTitle: string | null }): boolean {
-    return store.listExclusions().some((rule) => {
+  function itemExcluded(item: { path: string; profile: string; tags: string[]; title: string; showTitle: string | null }, rules = store.listExclusions()): boolean {
+    return rules.some((rule) => {
       if (rule.kind === "path") return item.path.startsWith(rule.value);
       if (rule.kind === "profile") return item.profile === rule.value;
       if (rule.kind === "tag") return item.tags.includes(rule.value);
@@ -349,6 +349,7 @@ export function createApp(opts: AppOptions) {
     fetch: httpFetch,
     decrypt: (packed) => decryptSecret(secret, packed),
     inspectPending: inspections.inspectPending,
+    metadataChanged: (id) => recomputeSuggestion(id),
     intervalMs: opts.syncIntervalMs,
   });
   const library = createLibraryReadModel(store);
@@ -536,21 +537,7 @@ export function createApp(opts: AppOptions) {
 
   const mcpHost: McpHost = {
     version,
-    searchTitles: (query) => store.listItems()
-      .filter((item) => matchesTitleSearch(query, item))
-      .slice(0, MCP_LIST_LIMIT)
-      .map((item) => {
-        const report = store.getInspection(item.id);
-        return {
-          itemId: item.id,
-          type: item.type,
-          displayTitle: displayTitle(item),
-          instanceName: item.instanceName,
-          quality: item.quality,
-          sizeBytes: report?.sizeBytes ?? item.sizeBytes,
-          codec: report?.videoCodec ?? null,
-        };
-      }),
+    searchTitles: (query) => store.searchTitles(query, MCP_LIST_LIMIT),
     getTitle: (itemId) => {
       const item = store.getItem(itemId);
       if (!item) return { ok: false, error: "That title is not in the library." };
@@ -593,8 +580,7 @@ export function createApp(opts: AppOptions) {
       warning: row.warning,
       estimatedSavingsBytes: row.estimatedSavingsBytes,
     })),
-    listJobs: () => store.jobPage(0, MCP_LIST_LIMIT).items.map((job) => {
-      const pub = publicJob(job);
+    listJobs: () => publicJobPage(0, MCP_LIST_LIMIT).items.map((job) => {
       return {
         jobId: job.id,
         itemId: job.itemId,
@@ -603,7 +589,7 @@ export function createApp(opts: AppOptions) {
         phase: job.phase,
         progress: job.progress,
         error: job.error,
-        assignedNodeName: pub.assignedNodeName ?? null,
+        assignedNodeName: job.assignedNodeName ?? null,
       };
     }),
     listNodes: () => {
@@ -660,7 +646,7 @@ export function createApp(opts: AppOptions) {
       if (!suggestion?.actions.includes("add_stereo")) {
         return { ok: false, error: "Add stereo did not change the plan." };
       }
-      store.saveSuggestion(item.id, suggestion);
+      store.saveSuggestion(item.id, suggestion, "manual");
       return { ok: true, onSuggestions: true };
     },
     queueEncode: (args) => mcpCustomPlan(args, true),
@@ -806,7 +792,7 @@ export function createApp(opts: AppOptions) {
     }
     const node = store.getNode(id);
     if (!node) return c.json({ error: "That encode node is not registered." }, 404);
-    const jobs = store.listJobs().filter((job) => job.assignedNodeId === id || job.nodeId === id);
+    const jobs = store.listJobs(["queued", "held", "running"]).filter((job) => job.assignedNodeId === id || job.nodeId === id);
     if (jobs.some((job) => job.status === "running") || store.runningPreviewCountOnNode(id) > 0) {
       return c.json({ error: "Stop the running job on this node first." }, 409);
     }
@@ -860,7 +846,7 @@ export function createApp(opts: AppOptions) {
       currentJobId: null,
       preview: parsed.hello.preview,
     });
-    if (clusterHardware() !== hardwareBefore || clusterAv1() !== av1Before) recomputeAllSuggestions();
+    if (clusterHardware() !== hardwareBefore || clusterAv1() !== av1Before) refreshHardwareSuggestions();
     const node = store.getNode(parsed.hello.nodeId);
     return c.json({ ok: true, nodeId: parsed.hello.nodeId, concurrency: node?.concurrency ?? parsed.hello.concurrency });
   });
@@ -886,7 +872,7 @@ export function createApp(opts: AppOptions) {
     });
     store.renewNodeLeases(parsed.beat.nodeId, parsed.beat.runningJobIds, now + LEASE_MS);
     store.renewPreviewLeases(parsed.beat.nodeId, parsed.beat.runningPreviewIds, now + PREVIEW_LEASE_MS);
-    if (clusterHardware() !== hardwareBefore || clusterAv1() !== av1Before) recomputeAllSuggestions();
+    if (clusterHardware() !== hardwareBefore || clusterAv1() !== av1Before) refreshHardwareSuggestions();
     const node = store.getNode(parsed.beat.nodeId);
     return c.json({
       ok: true,
@@ -1046,7 +1032,7 @@ export function createApp(opts: AppOptions) {
     const suggestionsChanged = suggestionSettingsChanged(current, next);
     store.saveSettings(next);
     if (alertParsed.update) applyAlertUpdate(alertParsed.update);
-    if (suggestionsChanged) recomputeAllSuggestions();
+    if (suggestionsChanged) await recomputeAllSuggestions();
     return c.json({ ok: true, settings: next, firstRun: firstRunState() });
   });
 
@@ -1268,7 +1254,7 @@ export function createApp(opts: AppOptions) {
 
   app.post("/api/library/refresh", async (c) => {
     const result = await sync.refresh();
-    recomputeAllSuggestions();
+    if (suggestionSettingsChanged(lastSuggestionSettings, store.getSettings())) await recomputeAllSuggestions();
     return c.json({ ...result, inspect: store.getInspectState() });
   });
 
@@ -1398,6 +1384,7 @@ export function createApp(opts: AppOptions) {
       console.error(`Language identification could not read ${item.path} because ${message}.`);
     }
     if ((languageIdGeneration.get(itemId) ?? 0) !== generation) return;
+    if (!store.fileStillCurrent(item) || store.getInspectionSig(itemId) !== report.sourceSig) return;
     next = { ...next, autoLanguageIdKey: languageIdAttemptKey({ whisperAvailable, pgsOcrAvailable }) };
     const identified = identifiedLanguageSentence(report, next);
     if (identified) console.info(`Polisharr identified ${identified} in ${item.path}.`);
@@ -1413,25 +1400,20 @@ export function createApp(opts: AppOptions) {
   }
 
   function refreshWaitingPlans(itemId: string, suggestion: Suggestion | null): void {
-    const waiting = store.listJobs().filter((job) =>
-      job.itemId === itemId
-      && job.suggestionId
-      && (job.status === "queued" || job.status === "held" || job.status === "paused"));
+    const job = store.activeJobForItem(itemId);
+    if (!job?.suggestionId || job.status === "running") return;
     if (!suggestion) {
-      for (const job of waiting) {
-        if (!store.cancelWaitingJob(job.id, "Polisharr identified the languages and this file no longer needs that work.")) continue;
+      if (store.cancelWaitingJob(job.id, "Polisharr identified the languages and this file no longer needs that work.")) {
         store.addHistory(itemId, "cancelled", 0);
       }
       return;
     }
-    for (const job of waiting) {
-      const locked = isExecutablePlan(job.plan) && job.plan.writeModeLocked === true;
-      store.replaceWaitingJobPlan(
-        job.id,
-        { ...planFromSuggestion(suggestion, job.writeMode), writeModeLocked: locked },
-        suggestion.warning,
-      );
-    }
+    const locked = isExecutablePlan(job.plan) && job.plan.writeModeLocked === true;
+    store.replaceWaitingJobPlan(
+      job.id,
+      { ...planFromSuggestion(suggestion, job.writeMode), writeModeLocked: locked },
+      suggestion.warning,
+    );
   }
 
   function identifiedLanguageSentence(before: InspectionReport, after: InspectionReport): string {
@@ -1500,46 +1482,68 @@ export function createApp(opts: AppOptions) {
     for (const row of store.listImportQueueWaits()) scheduleAutomaticImport(row.itemId);
   }
 
-  function recomputeSuggestion(itemId: string): Suggestion | null {
+  function suggestionContext() {
+    return {
+      settings: store.getSettings(),
+      exclusions: store.listExclusions(),
+      av1Available: clusterAv1(),
+      hardwareAvailable: clusterHardware(),
+    };
+  }
+
+  function recomputeSuggestion(itemId: string, context = suggestionContext()): Suggestion | null {
     const item = store.getItem(itemId);
     const report = store.getInspection(itemId);
     if (!item || !report) return null;
-    const settings = store.getSettings();
-    const excluded = isExcluded(item);
+    const { settings, exclusions, av1Available, hardwareAvailable } = context;
     const suggestion = buildSuggestion({
       item,
       report,
       settings,
       sizeExempt: item.sizeExempt,
-      excluded,
-      videoTarget: encodeTargetFor(item),
-      av1Available: clusterAv1(),
-      hardwareAvailable: clusterHardware(),
+      excluded: itemExcluded(item, exclusions),
+      videoTarget: store.videoTargetForItem(item) ?? houseVideoTarget(settings, item.type),
+      av1Available,
+      hardwareAvailable,
       audioMix: store.audioMixForItem(item),
     });
     const saved = store.saveSuggestion(itemId, suggestion) ?? null;
-    syncOpenJobWarnings(itemId, saved?.warning ?? null);
-    if (!isWorker) queueAutoLanguageId(itemId, { suggestion: saved });
+    store.updateOpenJobWarnings(itemId, saved?.warning ?? null);
+    if (!isWorker && settings.suggestionDefaults.identifyUnknownLanguages) queueAutoLanguageId(itemId, { suggestion: saved });
     return saved;
   }
 
-  function syncOpenJobWarnings(itemId: string, warning: string | null): void {
-    for (const job of store.listJobs()) {
-      if (job.itemId !== itemId) continue;
-      if (job.status !== "queued" && job.status !== "held" && job.status !== "running" && job.status !== "paused") continue;
-      if (job.warning === warning) continue;
-      store.updateJob(job.id, { warning });
-    }
+  let lastSuggestionSettings = store.getSettings();
+  let rebuildVersion = 0;
+  let latestRebuild: Promise<void>;
+
+  function recomputeAllSuggestions(): Promise<void> {
+    latestRebuild = rebuildSuggestions(++rebuildVersion);
+    return latestRebuild;
   }
 
-  function recomputeAllSuggestions(): void {
-    for (const item of store.listItems()) recomputeSuggestion(item.id);
+  async function rebuildSuggestions(version: number): Promise<void> {
+    const context = suggestionContext();
+    lastSuggestionSettings = context.settings;
+    let after: string | null = "";
+    while (version === rebuildVersion && after !== null) {
+      after = store.forInspectedBatch(after, 64, (id) => recomputeSuggestion(id, context));
+      if (after !== null) await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    // An overlapping update takes over the remaining work. Both callers need the final suggestions.
+    if (version !== rebuildVersion) await latestRebuild;
+  }
+
+  function refreshHardwareSuggestions(): void {
+    void recomputeAllSuggestions().catch((error: unknown) => {
+      console.error("Polisharr could not update library suggestions.", error);
+    });
   }
 
   let lastHardware: HardwareInfo = { backend: "none", cuda: false, vaapi: false, videotoolbox: false, av1: false, reason: null };
   void hardware().then((h) => {
     lastHardware = h;
-    recomputeAllSuggestions();
+    refreshHardwareSuggestions();
   });
 
   function clusterNow(): number {
@@ -1556,11 +1560,6 @@ export function createApp(opts: AppOptions) {
     const nodes = store.listNodes();
     if (nodes.length === 0) return lastHardware.backend !== "none";
     return clusterHasHardware(nodes, clusterNow());
-  }
-
-  function isExcluded(item: ReturnType<Store["getItem"]>): boolean {
-    if (!item) return false;
-    return itemExcluded(item);
   }
 
   app.get("/api/library/movies", (c) => {
@@ -1610,7 +1609,7 @@ export function createApp(opts: AppOptions) {
       hardwareAvailable: clusterHardware(),
     });
     if (!suggestion) return c.json({ error: "Force did not create work for this title." }, 400);
-    const saved = store.saveSuggestion(item.id, suggestion);
+    const saved = store.saveSuggestion(item.id, suggestion, "manual");
     return c.json({ ok: true, onSuggestions: true, suggestion: saved });
   });
 
@@ -1639,7 +1638,7 @@ export function createApp(opts: AppOptions) {
     if (!suggestion?.actions.includes("add_stereo")) {
       return c.json({ error: "Add stereo did not change the plan." }, 400);
     }
-    return c.json({ ok: true, onSuggestions: true, suggestion: store.saveSuggestion(item.id, suggestion) });
+    return c.json({ ok: true, onSuggestions: true, suggestion: store.saveSuggestion(item.id, suggestion, "manual") });
   });
 
   app.post("/api/library/items/:id/exempt", async (c) => {
@@ -1668,16 +1667,15 @@ export function createApp(opts: AppOptions) {
     const seriesId = Number(c.req.param("seriesId"));
     if (!Number.isSafeInteger(seriesId) || seriesId < 0) return c.json({ error: "That series id is invalid." }, 400);
     const instanceId = c.req.param("instanceId");
-    const episodes = store.listItems("episode").filter(
-      (episode) => episode.instanceId === instanceId && episode.arrSeriesId === seriesId,
-    );
+    const episodes = store.listSeriesEpisodes(instanceId, seriesId);
     if (episodes.length === 0) return c.json({ error: "That series is not in the library." }, 404);
     const body: unknown = await c.req.json();
     const raw = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>).videoTarget : undefined;
     const target = raw === null || raw === "" ? null : parseVideoTarget(raw);
     if (raw !== null && raw !== "" && !target) return c.json({ error: "Encode target must be HEVC, AV1, or house default." }, 400);
     store.setSeriesVideoTarget(instanceId, seriesId, target);
-    for (const episode of episodes) recomputeSuggestion(episode.id);
+    const context = suggestionContext();
+    for (const episode of episodes) recomputeSuggestion(episode.id, context);
     return c.json({ ok: true, videoTarget: target, ...store.seriesHealth(instanceId, seriesId) });
   });
 
@@ -1685,16 +1683,15 @@ export function createApp(opts: AppOptions) {
     const seriesId = Number(c.req.param("seriesId"));
     if (!Number.isSafeInteger(seriesId) || seriesId < 0) return c.json({ error: "That series id is invalid." }, 400);
     const instanceId = c.req.param("instanceId");
-    const episodes = store.listItems("episode").filter(
-      (episode) => episode.instanceId === instanceId && episode.arrSeriesId === seriesId,
-    );
+    const episodes = store.listSeriesEpisodes(instanceId, seriesId);
     if (episodes.length === 0) return c.json({ error: "That series is not in the library." }, 404);
     const body: unknown = await c.req.json();
     const raw = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>).audioMix : undefined;
     const mix = raw === null || raw === "" ? null : parseAudioMix(raw);
     if (raw !== null && raw !== "" && !mix) return c.json({ error: "Audio mix must be stereo, surround, or house default." }, 400);
     store.setSeriesAudioMix(instanceId, seriesId, mix);
-    for (const episode of episodes) recomputeSuggestion(episode.id);
+    const context = suggestionContext();
+    for (const episode of episodes) recomputeSuggestion(episode.id, context);
     return c.json({ ok: true, audioMix: mix, ...store.seriesHealth(instanceId, seriesId) });
   });
 
@@ -2032,24 +2029,10 @@ export function createApp(opts: AppOptions) {
     if (blocked) return c.json({ error: blocked }, 403);
     const seriesId = Number(c.req.param("seriesId"));
     if (!Number.isSafeInteger(seriesId) || seriesId < 0) return c.json({ error: "That series id is invalid." }, 400);
-    const episodes = store.listItems("episode").filter(
-      (episode) => episode.instanceId === c.req.param("instanceId") && episode.arrSeriesId === seriesId,
-    );
+    const ids = store.seriesSuggestionIds(c.req.param("instanceId"), seriesId);
     const body = await c.req.json<{ assignedNodeId?: string }>().catch(() => ({} as { assignedNodeId?: string }));
     const assignedNodeId = typeof body.assignedNodeId === "string" ? body.assignedNodeId : undefined;
-    let queued = 0;
-    let skipped = 0;
-    for (const ep of episodes) {
-      const suggestion = store.openSuggestionForItem(ep.id);
-      if (!suggestion || store.pendingReviewForItem(ep.id) || store.activeJobForItem(ep.id)) {
-        skipped += 1;
-        continue;
-      }
-      const result = jobs.enqueue(ep.id, suggestion, { assignedNodeId });
-      if ("id" in result) queued += 1;
-      else skipped += 1;
-    }
-    return c.json({ queued, skipped });
+    return c.json(jobs.enqueueSuggestions(ids, { assignedNodeId }));
   });
 
   app.get("/api/suggestions", (c) => {
@@ -2111,16 +2094,16 @@ export function createApp(opts: AppOptions) {
     }
     if (typeof raw.value !== "string" || !raw.value.trim()) return c.json({ error: "Enter a value to exclude." }, 400);
     const id = store.addExclusion(raw.kind, raw.value.trim());
-    recomputeAllSuggestions();
+    await recomputeAllSuggestions();
     return c.json({ ok: true, id, exclusions: store.listExclusions() });
   });
 
-  app.delete("/api/exclusions/:id", (c) => {
+  app.delete("/api/exclusions/:id", async (c) => {
     if (!store.listExclusions().some((rule) => rule.id === c.req.param("id"))) {
       return c.json({ error: "That exclusion does not exist." }, 404);
     }
     store.deleteExclusion(c.req.param("id"));
-    recomputeAllSuggestions();
+    await recomputeAllSuggestions();
     return c.json({ ok: true, exclusions: store.listExclusions() });
   });
 
@@ -2140,9 +2123,7 @@ export function createApp(opts: AppOptions) {
 
   app.get("/api/jobs", (c) => {
     const { offset, limit } = pageRequest(c.req.query("offset"), c.req.query("limit"));
-    const page = store.jobPage(offset, limit);
-    const activity = store.nodeActivity();
-    return c.json({ ...page, items: page.items.map((job) => publicJob(job, activity)) });
+    return c.json(publicJobPage(offset, limit));
   });
 
   app.post("/api/jobs/:id/assign", async (c) => {
@@ -2409,17 +2390,10 @@ export function createApp(opts: AppOptions) {
 
   app.get("/api/search", (c) => {
     const q = c.req.query("q") ?? "";
-    const hits = store
-      .listItems()
-      .filter((item) => matchesTitleSearch(q, item))
-      .slice(0, 20)
-      .map((item) => ({
-        itemId: item.id,
-        type: item.type,
-        displayTitle: displayTitle(item),
-        instanceName: item.instanceName,
-        href: item.type === "movie" ? `/movies/${item.id}` : `/series/episodes/${item.id}`,
-      }));
+    const hits = store.searchTitles(q, 20).map(({ itemId, type, displayTitle, instanceName }) => ({
+      itemId, type, displayTitle, instanceName,
+      href: type === "movie" ? `/movies/${itemId}` : `/series/episodes/${itemId}`,
+    }));
     return c.json({ items: hits });
   });
 
@@ -2591,8 +2565,8 @@ export function createApp(opts: AppOptions) {
   }
 
   async function refreshLocalNode(): Promise<ClusterNode> {
-    const running = store.listJobs().find((job) => job.status === "running" && job.nodeId === store.localNodeId());
     const id = store.localNodeId();
+    const running = store.listJobs(["running"]).find((job) => job.nodeId === id);
     const existing = store.getNode(id);
     const node: ClusterNode = {
       id,
@@ -2623,7 +2597,7 @@ export function createApp(opts: AppOptions) {
     const av1Before = clusterAv1();
     const node = await refreshLocalNode();
     if (!nodePresenceStopped && (clusterHardware() !== hardwareBefore || clusterAv1() !== av1Before)) {
-      recomputeAllSuggestions();
+      refreshHardwareSuggestions();
     }
     return node;
   }
@@ -2647,39 +2621,51 @@ export function createApp(opts: AppOptions) {
     }
   }
 
-  function publicJob<T extends { assignedNodeId?: string | null; nodeId?: string | null; status: string }>(
-    job: T,
-    activity: ReturnType<Store["nodeActivity"]> = store.nodeActivity(),
-  ) {
-    const assigned = job.assignedNodeId ? store.getNode(job.assignedNodeId) : undefined;
-    const runningOn = job.nodeId ? store.getNode(job.nodeId) : undefined;
-    const node = runningOn ?? assigned;
-    const now = opts.clock?.() ?? Date.now();
-    const load = assigned ? activity.find((row) => row.id === assigned.id) : undefined;
-    const online = assigned ? nodeIsOnline(assigned.lastSeen, now) : true;
-    const busy = Boolean(load && load.running >= load.concurrency);
-    const waiting = (job.status === "queued" || job.status === "held") && Boolean(assigned) && (!online || busy);
-    const playbackHold = (job.status === "queued" || job.status === "held" || job.status === "paused")
-      ? publicPlaybackHold(jobPlaybackDecision(job.assignedNodeId ?? null))
-      : null;
-    const playbackReason = playbackHold?.reason === "playing" ? "playback" as const
-      : playbackHold ? "playback-status" as const
-      : null;
-    return {
-      ...job,
-      assignedNodeName: node?.name ?? null,
-      waitingForNode: waiting,
-      waitingReason: playbackReason ?? (waiting ? (online ? "busy" as const : "offline" as const) : null),
-      playbackHold,
-    };
+  function publicJobPage(offset: number, limit: number) {
+    const page = store.jobPage(offset, limit);
+    const activity = new Map(store.nodeActivity().map((row) => [row.id, row]));
+    const connections = store.getPlaybackSettings();
+    const onlineNodes = [...activity.values()].filter((node) => node.enabled && nodeIsOnline(node.lastSeen, clusterNow()));
+    const decisions = new Map<string | null, PlaybackDecision>();
+    function playbackDecision(id: string | null): PlaybackDecision {
+      const existing = decisions.get(id);
+      if (existing) return existing;
+      const decision = jobPlaybackDecision(id, connections, onlineNodes);
+      decisions.set(id, decision);
+      return decision;
+    }
+    const items = page.items.map((job) => {
+      const assigned = job.assignedNodeId ? activity.get(job.assignedNodeId) : undefined;
+      const runningOn = job.nodeId ? activity.get(job.nodeId) : undefined;
+      const node = runningOn ?? assigned;
+      const now = opts.clock?.() ?? Date.now();
+      const online = assigned ? nodeIsOnline(assigned.lastSeen, now) : true;
+      const busy = Boolean(assigned && assigned.running >= assigned.concurrency);
+      const waiting = (job.status === "queued" || job.status === "held") && Boolean(assigned) && (!online || busy);
+      const playbackHold = (job.status === "queued" || job.status === "held" || job.status === "paused")
+        ? publicPlaybackHold(playbackDecision(job.assignedNodeId ?? null))
+        : null;
+      const playbackReason = playbackHold?.reason === "playing" ? "playback" as const
+        : playbackHold ? "playback-status" as const
+        : null;
+      return {
+        ...job,
+        assignedNodeName: node?.name ?? null,
+        waitingForNode: waiting,
+        waitingReason: playbackReason ?? (waiting ? (online ? "busy" as const : "offline" as const) : null),
+        playbackHold,
+      };
+    });
+    return { ...page, items };
   }
 
-  function jobPlaybackDecision(assignedNodeId: string | null): PlaybackDecision {
-    const connections = store.getPlaybackSettings();
+  function jobPlaybackDecision(
+    assignedNodeId: string | null,
+    connections: ReturnType<Store["getPlaybackSettings"]>,
+    online: Array<{ id: string }>,
+  ): PlaybackDecision {
     if (assignedNodeId) return playbackPolicy.nodeAdmission(assignedNodeId, connections);
     const blocked = new Set(playbackPolicy.blockedNodeIds(connections));
-    const now = opts.clock?.() ?? Date.now();
-    const online = store.listNodes().filter((node) => node.enabled && nodeIsOnline(node.lastSeen, now));
     if (online.length === 0) return playbackPolicy.nodeAdmission(store.localNodeId(), connections);
     if (online.some((node) => !blocked.has(node.id))) return { allowed: true, reason: null, connectionIds: [], connectionNames: [], observedAt: null };
     return playbackPolicy.nodeAdmission(online[0]!.id, connections);
@@ -2704,14 +2690,10 @@ export function createApp(opts: AppOptions) {
       return `Working · ${work.running.displayTitle}`;
     }
     if (work.queued) {
-      const waiting = store.listJobs().find((job) => {
-        if (job.status !== "queued" && job.status !== "held") return false;
-        const node = job.assignedNodeId ? store.getNode(job.assignedNodeId) : undefined;
-        return Boolean(node && !nodeIsOnline(node.lastSeen, opts.clock?.() ?? Date.now()));
-      });
-      if (waiting?.assignedNodeId) {
-        const node = store.getNode(waiting.assignedNodeId);
-        if (node) return `Waiting for ${node.name}`;
+      const nodes = new Map(store.listNodes().map((node) => [node.id, node]));
+      for (const job of store.listJobs(["queued", "held"])) {
+        const node = job.assignedNodeId ? nodes.get(job.assignedNodeId) : undefined;
+        if (node && !nodeIsOnline(node.lastSeen, clusterNow())) return `Waiting for ${node.name}`;
       }
       return `${work.queued} waiting`;
     }

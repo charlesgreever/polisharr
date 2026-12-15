@@ -1,7 +1,7 @@
 import { access, stat } from "node:fs/promises";
 import type { Store } from "./store.ts";
 import type { InspectionReport, LibraryItem } from "./types.ts";
-import { isIsoPath, isMediaFilePath, isoInspectionLooksStale, isoListingLooksUsable, parseFfmpegListing, parseFfprobe, referenceDurationSec, shouldConfirmMediaEnd, truncatedSourceReason, unlistedIsoReport } from "./inspect.ts";
+import { isIsoPath, isoInspectionLooksStale, isoListingLooksUsable, parseFfmpegListing, parseFfprobe, referenceDurationSec, shouldConfirmMediaEnd, truncatedSourceReason, unlistedIsoReport } from "./inspect.ts";
 import { isoInputAttempts, toolLocaleEnv } from "./optimize.ts";
 
 export type InspectionRunnerOptions = {
@@ -53,30 +53,26 @@ export function createInspectionRunner(opts: InspectionRunnerOptions) {
   }
 
   async function walkPending(): Promise<void> {
-    for (;;) {
-      const items = opts.store.listItems();
-      const pending = items
-        .filter((item) => inspectStillOpen(item))
-        .sort((a, b) => Number(priority.has(b.id)) - Number(priority.has(a.id)));
-      if (pending.length === 0) {
-        publishInspect(false, 0, items.length);
-        return;
-      }
-      publishInspect(true, pending.length, items.length);
-      let remaining = pending.length;
-      for (const item of pending) {
-        remaining -= 1;
-        publishInspect(true, remaining, items.length);
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        await inspectItem(item);
-        priority.delete(item.id);
-      }
-      const leftover = leftoverCount();
-      if (leftover === 0 || leftover >= pending.length) {
-        publishInspect(false, leftover, opts.store.listItems().length);
-        return;
-      }
+    const pending = opts.store.pendingInspectionIds();
+    if (priority.size) pending.sort((a, b) => Number(priority.has(b)) - Number(priority.has(a)));
+    const counts = opts.store.inspectionCounts();
+    if (!pending.length) {
+      publishInspect(false, 0, counts);
+      return;
     }
+    let remaining = pending.length;
+    for (const id of pending) {
+      publishInspect(true, --remaining, counts);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const item = opts.store.getItem(id);
+      // An earlier episode may have supplied this file's report while it waited.
+      if (item && inspectStillOpen(item)) {
+        const result = await inspectItem(item);
+        if (!result.ok && opts.store.fileErrorReason(item.path)) counts.failed += 1;
+      }
+      priority.delete(id);
+    }
+    publishInspect(false, leftoverCount(), opts.store.inspectionCounts());
   }
 
   function applyReport(item: LibraryItem, report: InspectionReport): void {
@@ -117,9 +113,10 @@ export function createInspectionRunner(opts: InspectionRunnerOptions) {
         : await pathAccess(item.path);
     } catch (error) {
       const warning = error instanceof Error ? error.message : "The file path could not be checked.";
-      if (!isIsoPath(item.path)) opts.store.setFileError(item.path, item.id, warning);
+      if (opts.store.fileStillCurrent(item) && !isIsoPath(item.path)) opts.store.setFileError(item.path, item.id, warning);
       return { ok: false, warning };
     }
+    if (!opts.store.fileStillCurrent(item)) return { ok: false, warning: "The library file changed during inspection." };
     if (access === "missing") {
       return { ok: false, warning: "This title has no file yet." };
     }
@@ -143,9 +140,10 @@ export function createInspectionRunner(opts: InspectionRunnerOptions) {
               ? await opts.listIso(item.path, item.sizeBytes)
               : await defaultIsoListing(opts.ffmpeg, item.path),
           );
+      const reason = probed ? await truncatedCopyReason(opts, item.path, item.sizeBytes, probed) : null;
+      if (!opts.store.fileStillCurrent(item)) return { ok: false, warning: "The library file changed during inspection." };
       applyReport(item, report);
       applyReportToPathSiblings(item, report);
-      const reason = probed ? await truncatedCopyReason(opts, item.path, item.sizeBytes, probed) : null;
       if (reason) {
         opts.store.setFileError(item.path, item.id, reason);
         opts.store.saveSuggestion(item.id, null);
@@ -155,6 +153,7 @@ export function createInspectionRunner(opts: InspectionRunnerOptions) {
       }
       return { ok: true, report };
     } catch (error) {
+      if (!opts.store.fileStillCurrent(item)) return { ok: false, warning: "The library file changed during inspection." };
       if (isIsoPath(item.path)) {
         const report = unlistedIsoReport(item.path, item.sizeBytes);
         applyReport(item, report);
@@ -184,28 +183,26 @@ export function createInspectionRunner(opts: InspectionRunnerOptions) {
     }
     const report = opts.store.getInspection(itemId);
     if (report?.sourceSig === `${item.path}|${item.sizeBytes}`) return { ok: true, report };
-    const error = opts.store.listErrors().find((row) => row.itemId === itemId);
-    return { ok: false, warning: error?.reason ?? "The promoted file could not be inspected." };
+    return { ok: false, warning: opts.store.fileErrorReason(item.path) ?? "The promoted file could not be inspected." };
   }
 
   function inspectStillOpen(item: LibraryItem): boolean {
     if (!item.path) return false;
-    if (!isMediaFilePath(item.path)) return false;
-    if (isoInspectionLooksStale(opts.store.getInspection(item.id), item.path)) return true;
+    if (isIsoPath(item.path) && isoInspectionLooksStale(opts.store.getInspection(item.id), item.path)) return true;
     if (opts.store.getInspectionSig(item.id) === `${item.path}|${item.sizeBytes}`) return false;
-    return !opts.store.listErrors().some((error) => error.path === item.path);
+    return opts.store.fileErrorReason(item.path) === null;
   }
 
   function leftoverCount(): number {
     return opts.store.countInspectLeftovers();
   }
 
-  function publishInspect(walking: boolean, pending: number, total: number): void {
+  function publishInspect(walking: boolean, pending: number, { total, failed }: { total: number; failed: number }): void {
     opts.store.setInspectState({
       walking,
       pending,
-      inspected: Math.max(0, total - pending - opts.store.listErrors().length),
-      failed: opts.store.listErrors().length,
+      inspected: Math.max(0, total - pending - failed),
+      failed,
     });
   }
 

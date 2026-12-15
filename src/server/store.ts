@@ -33,10 +33,11 @@ import type {
   VideoTarget,
 } from "./types.ts";
 import { PLAYBACK_HISTORY_DAYS, PLAYBACK_HISTORY_MAX } from "./types.ts";
+import { suggestionWorkKey } from "./suggest.ts";
 import { parseFileRevision } from "./file-revision.ts";
 import { parseAudioMix, parseVideoTarget, type AudioMix } from "./types.ts";
 import { normalizeInspection } from "./inspect.ts";
-import { displayTitle, displayTitleForFile, tokenize } from "./titles.ts";
+import { displayTitle, displayTitleForFile, titleSearchText, tokenize } from "./titles.ts";
 import { parseStoredSettings } from "./settings.ts";
 import type { SuggestionFilters } from "./suggestion-filters.ts";
 import { suggestionTrackComparison } from "./tracks.ts";
@@ -71,6 +72,8 @@ export type LibrarySnapshot = {
   error: string | null;
 };
 
+export type FileTitle = Pick<LibraryItem, "id" | "type" | "title" | "showTitle" | "season" | "episode" | "episodeTitle">;
+
 type JobPlan = Suggestion | ExecutablePlan;
 
 export type SeriesSummaryRecord = {
@@ -103,6 +106,7 @@ export class Store {
   constructor(path: string) {
     this.db = new Database(path);
     this.db.pragma("journal_mode = WAL");
+    this.db.function("unicode_lower", { deterministic: true }, (text) => String(text).toLowerCase());
     this.migrate();
   }
 
@@ -290,6 +294,7 @@ export class Store {
         dismissed_at INTEGER NOT NULL
       );
     `);
+    this.ensureColumn("suggestions", "dismissal_key", "TEXT");
     this.ensureColumn("jobs", "position", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("jobs", "phase", "TEXT NOT NULL DEFAULT 'queued'");
     this.ensureColumn("jobs", "progress", "REAL NOT NULL DEFAULT 0");
@@ -394,8 +399,40 @@ export class Store {
     this.ensureColumn("library_items", "tvdb_id", "INTEGER");
     this.ensureColumn("library_items", "title_slug", "TEXT");
     this.ensureColumn("series_preferences", "audio_mix", "TEXT");
+    this.ensureColumn("library_items", "search_text", "TEXT");
+    this.backfillSearchText();
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS suggestions_dismissals ON suggestions(item_id, dismissal_key) WHERE dismissed = 1;
+      CREATE INDEX IF NOT EXISTS suggestions_open_item ON suggestions(item_id) WHERE dismissed = 0;
+      CREATE INDEX IF NOT EXISTS library_file ON library_items(path, instance_id, season, episode, id);
+      CREATE INDEX IF NOT EXISTS library_series ON library_items(instance_id, arr_series_id, season, episode, id)
+        WHERE type = 'episode';
+      CREATE INDEX IF NOT EXISTS jobs_active_item ON jobs(item_id)
+        WHERE status IN ('queued','held','paused','running');
+      CREATE INDEX IF NOT EXISTS jobs_position ON jobs(position);
+      CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status, position);
+      CREATE INDEX IF NOT EXISTS reviews_item ON reviews(item_id);
+      CREATE INDEX IF NOT EXISTS file_errors_item ON file_errors(item_id);
+    `);
     this.migrateSeriesVideoTargets();
     this.db.prepare("DELETE FROM settings WHERE key = 'github_token'").run();
+  }
+
+  private backfillSearchText(): void {
+    const next = this.db.prepare(
+      `SELECT rowid, id, type, title, show_title AS showTitle, episode_title AS episodeTitle, season, episode, quality
+       FROM library_items WHERE rowid > ? AND search_text IS NULL ORDER BY rowid LIMIT 500`,
+    );
+    const save = this.db.prepare("UPDATE library_items SET search_text = ? WHERE id = ?");
+    this.db.transaction(() => {
+      let after = 0;
+      for (;;) {
+        const rows = next.all(after) as Array<FileTitle & { quality: string; rowid: number }>;
+        if (!rows.length) break;
+        for (const row of rows) save.run(titleSearchText(row), row.id);
+        after = rows[rows.length - 1].rowid;
+      }
+    })();
   }
 
   private migrateSeriesVideoTargets(): void {
@@ -547,10 +584,10 @@ export class Store {
     const now = Date.now();
     this.db
       .prepare(
-        `INSERT INTO library_items (id, instance_id, arr_id, arr_series_id, arr_episode_file_id, type, title, show_title, season, episode, episode_title, path, size_bytes, quality, resolution, profile, tags, poster_remote, poster_bytes, size_exempt, first_seen_at, file_changed_at, tmdb_id, tvdb_id, title_slug)
-         VALUES (@id, @instanceId, @arrId, @arrSeriesId, @arrEpisodeFileId, @type, @title, @showTitle, @season, @episode, @episodeTitle, @path, @sizeBytes, @quality, @resolution, @profile, @tags, @posterRemoteUrl, @posterBytes, @sizeExempt, @now, @now, @tmdbId, @tvdbId, @titleSlug)
+        `INSERT INTO library_items (id, instance_id, arr_id, arr_series_id, arr_episode_file_id, type, title, show_title, season, episode, episode_title, path, size_bytes, quality, resolution, profile, tags, poster_remote, poster_bytes, size_exempt, first_seen_at, file_changed_at, tmdb_id, tvdb_id, title_slug, search_text)
+         VALUES (@id, @instanceId, @arrId, @arrSeriesId, @arrEpisodeFileId, @type, @title, @showTitle, @season, @episode, @episodeTitle, @path, @sizeBytes, @quality, @resolution, @profile, @tags, @posterRemoteUrl, @posterBytes, @sizeExempt, @now, @now, @tmdbId, @tvdbId, @titleSlug, @searchText)
          ON CONFLICT(instance_id, type, arr_id) DO UPDATE SET
-           title=excluded.title, show_title=excluded.show_title, season=excluded.season, episode=excluded.episode,
+           search_text=excluded.search_text, title=excluded.title, show_title=excluded.show_title, season=excluded.season, episode=excluded.episode,
            episode_title=excluded.episode_title, path=excluded.path, size_bytes=excluded.size_bytes, quality=excluded.quality,
            resolution=excluded.resolution, profile=excluded.profile, tags=excluded.tags, poster_remote=excluded.poster_remote,
            poster_bytes=COALESCE(excluded.poster_bytes, poster_bytes),
@@ -563,6 +600,7 @@ export class Store {
       .run({
         ...item,
         tags: JSON.stringify(item.tags),
+        searchText: titleSearchText(item),
         sizeExempt: item.sizeExempt ? 1 : 0,
         posterBytes: item.posterBytes ?? null,
         tmdbId: item.tmdbId ?? null,
@@ -570,7 +608,9 @@ export class Store {
         titleSlug: item.titleSlug ?? null,
         now,
       });
-    if (previous && previous.path !== item.path) {
+    if (previous && (previous.path !== item.path || previous.sizeBytes !== item.sizeBytes)) {
+      this.deleteInspection(item.id);
+      this.saveSuggestion(item.id, null);
       this.clearFileError(previous.path);
       this.clearFileErrorsForItem(item.id);
     }
@@ -582,6 +622,12 @@ export class Store {
       `SELECT i.*, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id WHERE i.id = ?`,
     ).get(id) as Record<string, unknown> | undefined;
     return row ? mapItem(row) : undefined;
+  }
+
+  fileStillCurrent(item: Pick<LibraryItem, "id" | "path" | "sizeBytes">): boolean {
+    return Boolean(this.db.prepare(
+      "SELECT 1 FROM library_items WHERE id = ? AND path = ? AND size_bytes = ?",
+    ).get(item.id, item.path, item.sizeBytes));
   }
 
   itemsForPath(path: string, instanceId: string): LibraryItem[] {
@@ -614,6 +660,41 @@ export class Store {
     return rows.map(mapItem);
   }
 
+  fileTitles(itemIds: string[]): Map<string, FileTitle[]> {
+    const files = new Map<string, FileTitle[]>();
+    if (!itemIds.length) return files;
+    const rows = this.db.prepare(
+      `SELECT i.id AS itemId, f.id, f.type, f.title, f.show_title AS showTitle,
+              f.season, f.episode, f.episode_title AS episodeTitle
+       FROM library_items i JOIN library_items f ON f.path = i.path AND f.instance_id = i.instance_id
+       WHERE i.id IN (SELECT value FROM json_each(?)) AND i.path != ''`,
+    ).all(JSON.stringify(itemIds)) as Array<FileTitle & { itemId: string }>;
+    for (const row of rows) {
+      const titles = files.get(row.itemId) ?? [];
+      titles.push(row);
+      files.set(row.itemId, titles);
+    }
+    return files;
+  }
+
+  activePlanReasons(itemIds: string[]): Map<string, string[]> {
+    if (!itemIds.length) return new Map();
+    const rows = this.db.prepare(
+      `SELECT item_id, plan FROM jobs WHERE item_id IN (SELECT value FROM json_each(?))
+       AND status IN ('queued','held','paused','running')`,
+    ).all(JSON.stringify(itemIds)) as Array<{ item_id: string; plan: string }>;
+    return new Map(rows.map((row) => [row.item_id, stringList(JSON.parse(row.plan)?.reasons)]));
+  }
+
+  private pageTitles(rows: Record<string, unknown>[]) {
+    const files = this.fileTitles(rows.map((row) => String(row.item_id)));
+    return (row: Record<string, unknown>) => {
+      const itemId = String(row.item_id);
+      const titles = files.get(itemId);
+      return titles ? displayTitleForFile(titles) : joinedDisplayTitle(row, itemId);
+    };
+  }
+
   fileDisplayTitle(itemId: string): string | undefined {
     const item = this.getItem(itemId);
     if (!item) return undefined;
@@ -622,7 +703,9 @@ export class Store {
 
   removeItemsNotIn(instanceId: string, type: "movie" | "episode", keepIds: string[]): void {
     const keep = new Set(keepIds);
-    for (const item of this.listItems(type).filter((row) => row.instanceId === instanceId)) {
+    const rows = this.db.prepare("SELECT id FROM library_items WHERE instance_id = ? AND type = ?")
+      .all(instanceId, type) as { id: string }[];
+    for (const item of rows) {
       if (keep.has(item.id)) continue;
       this.deleteLibraryItem(item.id);
     }
@@ -644,9 +727,11 @@ export class Store {
   }
 
   listSeriesEpisodes(instanceId: string, arrSeriesId: number): LibraryItem[] {
-    return this.listItems("episode").filter(
-      (episode) => episode.instanceId === instanceId && episode.arrSeriesId === arrSeriesId,
-    );
+    const rows = this.db.prepare(
+      `SELECT i.*, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id
+       WHERE i.type = 'episode' AND i.instance_id = ? AND i.arr_series_id = ? ORDER BY i.season, i.episode, i.id`,
+    ).all(instanceId, arrSeriesId) as Record<string, unknown>[];
+    return rows.map(mapItem);
   }
 
   deleteSeries(instanceId: string, arrSeriesId: number): LibraryItem[] {
@@ -668,6 +753,30 @@ export class Store {
       : `SELECT i.*, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id`;
     const rows = type ? this.db.prepare(sql).all(type) : this.db.prepare(sql).all();
     return (rows as Record<string, unknown>[]).map(mapItem);
+  }
+
+  searchTitles(query: string, limit: number) {
+    const rows = this.db.prepare(
+      `WITH sources AS MATERIALIZED (
+         SELECT id, name, unicode_lower(name) AS search_name FROM instances
+       ), terms AS MATERIALIZED (SELECT value FROM json_each(?))
+       SELECT i.id, i.type, i.title, i.show_title AS showTitle, i.season, i.episode,
+              i.episode_title AS episodeTitle, i.quality, n.name AS instanceName,
+              COALESCE(json_extract(ins.report, '$.sizeBytes'), i.size_bytes) AS sizeBytes,
+              json_extract(ins.report, '$.videoCodec') AS codec
+       FROM library_items i JOIN sources n ON n.id = i.instance_id
+       LEFT JOIN inspections ins ON ins.item_id = i.id
+       WHERE NOT EXISTS (
+         SELECT 1 FROM terms WHERE instr(i.search_text, value) = 0 AND instr(n.search_name, value) = 0
+       )
+       ORDER BY i.rowid LIMIT ?`,
+    ).all(JSON.stringify(tokenize(query)), limit) as Array<FileTitle & {
+      quality: string; instanceName: string; sizeBytes: number; codec: string | null;
+    }>;
+    return rows.map((row) => ({
+      itemId: row.id, type: row.type, displayTitle: displayTitle(row), instanceName: row.instanceName,
+      quality: row.quality, sizeBytes: row.sizeBytes, codec: row.codec,
+    }));
   }
 
   libraryPage(opts: {
@@ -913,7 +1022,33 @@ export class Store {
     return row?.source_sig;
   }
 
-  saveSuggestion(itemId: string, suggestion: Suggestion | null): Suggestion | undefined {
+  forInspectedBatch(after: string, limit: number, visit: (id: string) => void): string | null {
+    if (!this.db.open) return null;
+    const rows = this.db.prepare(
+      "SELECT item_id FROM inspections WHERE item_id > ? ORDER BY item_id LIMIT ?",
+    ).all(after, limit) as Array<{ item_id: string }>;
+    this.db.transaction(() => {
+      for (const row of rows) visit(row.item_id);
+    })();
+    return rows.length === limit ? rows[rows.length - 1].item_id : null;
+  }
+
+  updateOpenJobWarnings(itemId: string, warning: string | null): void {
+    this.db.prepare(
+      `UPDATE jobs SET warning = ? WHERE item_id = ? AND status IN ('queued','held','paused','running')
+       AND warning IS NOT ?`,
+    ).run(warning, itemId, warning);
+  }
+
+  saveSuggestion(itemId: string, suggestion: Suggestion | null, origin: "automatic" | "manual" = "automatic"): Suggestion | undefined {
+    if (suggestion && origin === "automatic") {
+      const key = suggestionWorkKey(suggestion);
+      const dismissed = this.db.prepare(
+        `SELECT 1 FROM suggestions s JOIN library_items i ON i.id = s.item_id
+         WHERE s.item_id = ? AND s.dismissed = 1 AND s.dismissal_key = i.path || '|' || i.size_bytes || '|' || ?`,
+      ).get(itemId, key);
+      if (dismissed) suggestion = null;
+    }
     this.db.prepare("DELETE FROM suggestions WHERE item_id = ? AND dismissed = 0").run(itemId);
     if (!suggestion) return undefined;
     const id = suggestion.id || randomUUID();
@@ -922,8 +1057,12 @@ export class Store {
     return stored;
   }
 
-  dismissSuggestion(id: string): void {
-    this.db.prepare("UPDATE suggestions SET dismissed = 1 WHERE id = ?").run(id);
+  dismissSuggestion(id: string, reason: "user" | "custom-plan" = "user"): void {
+    const suggestion = this.getSuggestion(id);
+    if (!suggestion || suggestion.dismissed) return;
+    const item = this.getItem(suggestion.itemId);
+    const key = reason === "user" && item ? `${item.path}|${item.sizeBytes}|${suggestionWorkKey(suggestion)}` : null;
+    this.db.prepare("UPDATE suggestions SET dismissed = 1, dismissal_key = ? WHERE id = ?").run(key, id);
   }
 
   getSuggestion(id: string): Suggestion | undefined {
@@ -1216,43 +1355,57 @@ export class Store {
     return row ? (row.log ?? "") : null;
   }
 
-  listJobs(): Array<Job & { plan: JobPlan }> {
+  queueBatch<T>(insert: () => T): T {
+    return this.db.transaction(insert)();
+  }
+
+  seriesSuggestionIds(instanceId: string, seriesId: number): Array<string | null> {
+    const rows = this.db.prepare(
+      `SELECT s.id FROM library_items i LEFT JOIN suggestions s ON s.item_id = i.id AND s.dismissed = 0
+       WHERE i.type = 'episode' AND i.instance_id = ? AND i.arr_series_id = ? ORDER BY i.season, i.episode, i.id`,
+    ).all(instanceId, seriesId) as Array<{ id: string | null }>;
+    return rows.map((row) => row.id);
+  }
+
+  listJobs(statuses: JobStatus[] = []): Array<Job & { plan: JobPlan }> {
+    const filter = statuses.length ? ` AND status IN (${statuses.map(() => "?").join(",")})` : "";
     return (this.db.prepare(
-      `SELECT ${JOB_ROW_COLUMNS} FROM jobs WHERE queue_visible = 1 ORDER BY position ASC`,
-    ).all() as Record<string, unknown>[]).map(mapJob);
+      `SELECT ${JOB_ROW_COLUMNS} FROM jobs WHERE queue_visible = 1${filter} ORDER BY position ASC`,
+    ).all(...statuses) as Record<string, unknown>[]).map(mapJob);
+  }
+
+  queuedJobsForNode(nodeId: string): Array<Job & { plan: JobPlan }> {
+    return (this.db.prepare(
+      `SELECT ${JOB_ROW_COLUMNS} FROM jobs WHERE queue_visible = 1 AND status = 'queued'
+       AND (assigned_node_id IS NULL OR assigned_node_id = '' OR assigned_node_id = ?) ORDER BY position`,
+    ).all(nodeId) as Record<string, unknown>[]).map(mapJob);
+  }
+
+  applyQueueWindow(inWindow: boolean): void {
+    if (!inWindow) {
+      this.db.prepare(
+        "UPDATE jobs SET status = 'held', phase = 'held' WHERE status = 'queued' AND run_now = 0 AND queue_visible = 1",
+      ).run();
+    }
+    this.db.prepare(
+      "UPDATE jobs SET status = 'queued', phase = 'queued' WHERE status = 'held' AND (? OR run_now = 1) AND queue_visible = 1",
+    ).run(inWindow ? 1 : 0);
+  }
+
+  pendingInspectionIds(): string[] {
+    const rows = this.db.prepare(`SELECT i.id ${PENDING_INSPECTIONS}`).all(...MEDIA_PATTERNS) as Array<{ id: string }>;
+    return rows.map((row) => row.id);
   }
 
   countInspectLeftovers(): number {
-    const media = MEDIA_FILE_SUFFIXES.map(() => "lower(i.path) LIKE ?").join(" OR ");
-    const suffixes = MEDIA_FILE_SUFFIXES.map((suffix) => `%${suffix}`);
-    const isoStale = `(
-      lower(i.path) LIKE '%.iso'
-      AND (
-        n.item_id IS NULL
-        OR IFNULL(json_extract(n.report, '$.sourceMethod'), '') != 'iso_ffmpeg'
-      )
-    )`;
-    const sigMismatch = `IFNULL(n.source_sig, '') != (i.path || '|' || i.size_bytes)
-      AND NOT EXISTS (
-        SELECT 1 FROM file_errors e
-        WHERE e.path = i.path AND ${currentFileErrorSql("e")}
-      )`;
-    return Number((this.db.prepare(
-      `SELECT COUNT(*) AS n
-       FROM library_items i
-       LEFT JOIN inspections n ON n.item_id = i.id
-       WHERE i.path != ''
-         AND (${media})
-         AND (
-           ${isoStale}
-           OR (lower(i.path) NOT LIKE '%.iso' AND ${sigMismatch})
-           OR (
-             lower(i.path) LIKE '%.iso'
-             AND IFNULL(json_extract(n.report, '$.sourceMethod'), '') = 'iso_ffmpeg'
-             AND ${sigMismatch}
-           )
-         )`,
-    ).get(...suffixes) as { n: number }).n);
+    return Number(this.db.prepare(`SELECT COUNT(*) ${PENDING_INSPECTIONS}`).pluck().get(...MEDIA_PATTERNS));
+  }
+
+  inspectionCounts(): { total: number; failed: number } {
+    return this.db.prepare(
+      `SELECT (SELECT COUNT(*) FROM library_items) AS total,
+              (SELECT COUNT(*) FROM file_errors e WHERE ${currentFileErrorSql("e")}) AS failed`,
+    ).get() as { total: number; failed: number };
   }
 
   jobPage(offset: number, limit: number): Page<Job & { plan: JobPlan }> {
@@ -1276,12 +1429,13 @@ export class Store {
        CASE WHEN j.status IN ('succeeded','failed','cancelled') THEN COALESCE(j.finished_at, j.created_at) ELSE 0 END DESC
        LIMIT ? OFFSET ?`,
     ).all(limit, offset) as Record<string, unknown>[];
+    const title = this.pageTitles(rows);
     return {
       ...page(rows.map((row) => {
         const itemId = String(row.item_id);
         return {
           ...mapJob(row),
-          displayTitle: this.fileDisplayTitle(itemId) ?? joinedDisplayTitle(row, itemId),
+          displayTitle: title(row),
           href: row.item_type == null ? undefined : itemHref(row.item_type, itemId),
         };
       }), total, offset, limit),
@@ -1346,6 +1500,16 @@ export class Store {
     ).run(now).changes;
   }
 
+  claimLocalJob(id: string, nodeId: string, now: number): boolean {
+    const result = this.db.prepare(
+      `UPDATE jobs SET status = 'running', phase = 'muxing', progress = 0.05, node_id = ?,
+         started_at = COALESCE(started_at, ?)
+       WHERE id = ? AND status = 'queued'
+         AND (assigned_node_id IS NULL OR assigned_node_id = '' OR assigned_node_id = ?)`,
+    ).run(nodeId, now, id, nodeId);
+    return result.changes === 1;
+  }
+
   claimQueuedJobs(nodeId: string, limit: number, now: number, leaseMs: number, excludePeerNodeIds: Iterable<string> = [], excludeJobIds: ReadonlySet<string> = new Set()): Array<(Job & { plan: JobPlan; leaseToken: string })> {
     const node = this.getNode(nodeId);
     if (!node?.enabled) return [];
@@ -1384,14 +1548,13 @@ export class Store {
       const remaining = limit - claimed.length;
       if (remaining <= 0) return claimed;
       const pool = this.db.prepare(
-        "SELECT id FROM jobs WHERE status = 'queued' AND (assigned_node_id IS NULL OR assigned_node_id = '') ORDER BY position ASC",
-      ).all() as Array<{ id: string }>;
+        "SELECT id, plan FROM jobs WHERE status = 'queued' AND (assigned_node_id IS NULL OR assigned_node_id = '') ORDER BY position ASC",
+      ).all() as Array<{ id: string; plan: string }>;
       const capable: Array<{ id: string; need: EncodeNeed }> = [];
       for (const row of pool) {
         if (excludeJobIds.has(row.id)) continue;
-        const job = this.getJob(row.id);
-        if (!job) continue;
-        const need = encodeNeedFromPlan("video" in job.plan ? job.plan : null);
+        const plan = JSON.parse(row.plan) as JobPlan;
+        const need = encodeNeedFromPlan("video" in plan ? plan : null);
         if (!nodeCanEncode(node, need)) continue;
         capable.push({ id: row.id, need });
       }
@@ -1511,6 +1674,14 @@ export class Store {
     ).run().changes;
   }
 
+  finishJobWithReview(row: ReviewItem): void {
+    this.db.transaction(() => {
+      this.insertReview(row);
+      this.updateJob(row.jobId, { status: "succeeded", phase: "idle", progress: 1 });
+      this.releaseJobLease(row.jobId);
+    })();
+  }
+
   insertReview(row: ReviewItem): void {
     this.db
       .prepare(
@@ -1558,8 +1729,9 @@ export class Store {
        FROM reviews r LEFT JOIN library_items i ON i.id = r.item_id
        ORDER BY r.id LIMIT ? OFFSET ?`,
     ).all(limit, offset) as Record<string, unknown>[];
+    const title = this.pageTitles(rows);
     return {
-      ...page(rows.map((row) => ({ ...mapReview(row), displayTitle: this.fileDisplayTitle(String(row.item_id)) ?? joinedDisplayTitle(row, String(row.item_id)) })), total, offset, limit),
+      ...page(rows.map((row) => ({ ...mapReview(row), displayTitle: title(row) })), total, offset, limit),
       pendingCount: this.pendingReviewCount(),
       waitingCount: this.reviewCountByStatus("waiting"),
       keepingCount: this.reviewCountByStatus("keeping"),
@@ -1860,13 +2032,19 @@ export class Store {
     jobs: Array<{ id: string; title: string; phase: JobPhase; progress: number; href?: string }>;
   }> {
     const nodes = this.listNodes();
-    const jobs = this.listJobs();
+    const jobs = this.db.prepare(
+      `SELECT id, item_id, node_id, phase, progress FROM jobs
+       WHERE queue_visible = 1 AND status = 'running' ORDER BY position`,
+    ).all() as Array<{ id: string; item_id: string; node_id: string; phase: JobPhase; progress: number }>;
+    const files = this.fileTitles(jobs.map((row) => row.item_id));
+    const counts = this.db.prepare(
+      `SELECT assigned_node_id, count(*) AS n FROM jobs
+       WHERE queue_visible = 1 AND status IN ('queued','held','paused') GROUP BY assigned_node_id`,
+    ).all() as Array<{ assigned_node_id: string; n: number }>;
+    const waitingByNode = new Map(counts.map((row) => [row.assigned_node_id, row.n]));
     return nodes.map((node) => {
-      const runningJobs = jobs.filter((job) => job.status === "running" && job.nodeId === node.id);
-      const waiting = jobs.filter(
-        (job) =>
-          (job.status === "queued" || job.status === "held" || job.status === "paused") && job.assignedNodeId === node.id,
-      ).length;
+      const runningJobs = jobs.filter((job) => job.node_id === node.id);
+      const waiting = waitingByNode.get(node.id) ?? 0;
       return {
         id: node.id,
         name: node.name,
@@ -1876,10 +2054,11 @@ export class Store {
         running: runningJobs.length,
         waiting,
         jobs: runningJobs.map((job) => {
-          const item = this.getItem(job.itemId);
+          const titles = files.get(job.item_id) ?? [];
+          const item = titles.find((row) => row.id === job.item_id);
           return {
             id: job.id,
-            title: this.fileDisplayTitle(job.itemId) ?? job.displayTitle,
+            title: displayTitleForFile(titles),
             phase: job.phase,
             progress: job.progress,
             href: item ? itemHref(item.type, item.id) : undefined,
@@ -2957,6 +3136,18 @@ function emptyOutcomes(): ActivityOutcomes {
 }
 
 const MEDIA_FILE_SUFFIXES = [".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".ts", ".m2ts", ".mts", ".iso", ".mk3d", ".webm"];
+
+const MEDIA_PATTERNS = MEDIA_FILE_SUFFIXES.map((suffix) => `%${suffix}`);
+const PENDING_INSPECTIONS = `
+  FROM library_items i LEFT JOIN inspections n ON n.item_id = i.id
+  WHERE i.path != '' AND (
+    (lower(substr(i.path, -4)) = '.iso' AND IFNULL(json_extract(n.report, '$.sourceMethod'), '') != 'iso_ffmpeg')
+    OR (
+      IFNULL(n.source_sig, '') != (i.path || '|' || i.size_bytes)
+      AND (${MEDIA_PATTERNS.map(() => "lower(i.path) LIKE ?").join(" OR ")})
+      AND NOT EXISTS (SELECT 1 FROM file_errors e WHERE e.path = i.path AND ${currentFileErrorSql("e")})
+    )
+  )`;
 
 const JOB_ROW_COLUMNS = `
   id, item_id, suggestion_id, status, phase, progress, error, warning, run_now, position, plan, created_at,

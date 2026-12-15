@@ -18,6 +18,7 @@ export type LibrarySyncOptions = {
   fetch: typeof fetch;
   decrypt: (packed: string) => string;
   inspectPending: () => Promise<void>;
+  metadataChanged?: (itemId: string) => void;
   intervalMs?: number;
 };
 
@@ -170,14 +171,28 @@ export class LibrarySync {
     this.options.store.removeItemsNotIn(instance.id, "episode", episodeIds);
   }
 
+  private storeItem(item: Omit<Parameters<Store["upsertItem"]>[0], "sizeExempt">): void {
+    const previous = this.options.store.getItem(item.id);
+    const sameFile = previous && previous.path === item.path && previous.sizeBytes === item.sizeBytes;
+    const changed = !previous || previous.title !== item.title || previous.showTitle !== item.showTitle
+      || previous.quality !== item.quality || previous.resolution !== item.resolution
+      || previous.profile !== item.profile || previous.arrSeriesId !== item.arrSeriesId
+      || JSON.stringify(previous.tags) !== JSON.stringify(item.tags);
+    if (sameFile && !changed && previous.episodeTitle === item.episodeTitle
+      && previous.season === item.season && previous.episode === item.episode
+      && previous.arrEpisodeFileId === item.arrEpisodeFileId && previous.posterRemoteUrl === item.posterRemoteUrl
+      && previous.tmdbId === item.tmdbId && previous.tvdbId === item.tvdbId && previous.titleSlug === item.titleSlug) return;
+    this.options.store.upsertItem({ ...item, sizeExempt: previous?.sizeExempt ?? false });
+    if (sameFile && changed) this.options.metadataChanged?.(item.id);
+  }
+
   private storeMovie(instance: StoredInstance, movie: ArrMovie): string {
     const id = `${instance.id}:movie:${movie.id}`;
-    this.options.store.upsertItem({
+    this.storeItem({
       id, instanceId: instance.id, arrId: movie.id, arrSeriesId: null, arrEpisodeFileId: null, type: "movie",
       title: movie.title, showTitle: null, season: null, episode: null, episodeTitle: null, path: movie.path,
       sizeBytes: movie.size, quality: movie.quality, resolution: movie.resolution, profile: movie.profile,
       tags: movie.tags, posterRemoteUrl: movie.posterUrl,
-      sizeExempt: this.options.store.getItem(id)?.sizeExempt ?? false,
       tmdbId: movie.tmdbId, tvdbId: movie.tvdbId, titleSlug: movie.titleSlug,
     });
     return id;
@@ -185,13 +200,13 @@ export class LibrarySync {
 
   private storeEpisode(instance: StoredInstance, episode: ArrEpisode): string {
     const id = `${instance.id}:episode:${episode.id}`;
-    this.options.store.upsertItem({
+    this.storeItem({
       id, instanceId: instance.id, arrId: episode.id, arrSeriesId: episode.seriesId,
       arrEpisodeFileId: episode.episodeFileId, type: "episode", title: episode.seriesTitle,
       showTitle: episode.seriesTitle, season: episode.season, episode: episode.episode,
       episodeTitle: episode.episodeTitle, path: episode.path, sizeBytes: episode.size, quality: episode.quality,
       resolution: episode.resolution, profile: episode.profile, tags: episode.tags,
-      posterRemoteUrl: episode.posterUrl, sizeExempt: this.options.store.getItem(id)?.sizeExempt ?? false,
+      posterRemoteUrl: episode.posterUrl,
       tmdbId: episode.tmdbId, tvdbId: episode.tvdbId, titleSlug: episode.titleSlug,
     });
     return id;

@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { readFileRevision } from "./file-revision.ts";
 import { JobService } from "./jobs.ts";
 import { stagedBackupPath, stagedNewPath } from "./promote.ts";
 import { KEEP_INTERRUPTED, LIBRARY_SOURCE_GONE, SIDECAR_GONE } from "./review-recovery.ts";
@@ -70,6 +71,101 @@ describe("interrupted Keep recovery", () => {
     ]);
     expect(ctx.store.getItem(ctx.itemId)?.sizeBytes).toBe(10);
     expect(ctx.store.getItem(ctx.itemId)?.keptSizeBytes).toBe(10);
+    ctx.close();
+  });
+
+  it("keeps the completed rename when a crash leaves the backup behind", async () => {
+    const ctx = setup();
+    writeFileSync(ctx.sourcePath, "ORIGINAL!");
+    writeFileSync(ctx.sidecarPath, "ENCODE");
+    ctx.store.insertReview({
+      id: "rev-1", jobId: "job-1", itemId: ctx.itemId, displayTitle: "Film",
+      status: "keeping", flagged: false, flagReason: null, error: null,
+      sourcePath: ctx.sourcePath, sidecarPath: ctx.sidecarPath, ...compare(9, 6),
+    });
+    renameSync(ctx.sourcePath, stagedBackupPath(ctx.sourcePath));
+    renameSync(ctx.sidecarPath, ctx.sourcePath);
+    await ctx.jobs.recoverInterruptedKeeps();
+    await ctx.jobs.recoverInterruptedKeeps();
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ENCODE");
+    expect(existsSync(stagedBackupPath(ctx.sourcePath))).toBe(false);
+    expect(ctx.store.getReview("rev-1")).toBeUndefined();
+    expect(ctx.store.savings()).toMatchObject({ filesOptimized: 1, spaceSavedBytes: 3 });
+    ctx.close();
+  });
+
+  it("recognizes an equal-size rename from the finished file identity", async () => {
+    const ctx = setup();
+    writeFileSync(ctx.sourcePath, "SOURCE");
+    writeFileSync(ctx.sidecarPath, "ENCODE");
+    ctx.store.insertReview({
+      id: "rev-1", jobId: "job-1", itemId: ctx.itemId, displayTitle: "Film",
+      status: "keeping", flagged: false, flagReason: null, error: null, mutationStarted: true,
+      sourceRevision: readFileRevision(ctx.sourcePath), sidecarRevision: readFileRevision(ctx.sidecarPath),
+      sourcePath: ctx.sourcePath, sidecarPath: ctx.sidecarPath, ...compare(6, 6),
+    });
+    renameSync(ctx.sourcePath, stagedBackupPath(ctx.sourcePath));
+    renameSync(ctx.sidecarPath, ctx.sourcePath);
+    await ctx.jobs.recoverInterruptedKeeps();
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ENCODE");
+    expect(ctx.store.getReview("rev-1")).toBeUndefined();
+    expect(ctx.store.savings().filesOptimized).toBe(1);
+    ctx.close();
+  });
+
+  it("does not mistake an upgrade for a completed Keep before replacement started", async () => {
+    const ctx = setup();
+    writeFileSync(ctx.sourcePath, "ORIGINAL!");
+    writeFileSync(ctx.sidecarPath, "ENCODE");
+    ctx.store.insertReview({
+      id: "rev-1", jobId: "job-1", itemId: ctx.itemId, displayTitle: "Film",
+      status: "keeping", flagged: false, flagReason: null, error: null, mutationStarted: false,
+      sourceRevision: readFileRevision(ctx.sourcePath), sidecarRevision: readFileRevision(ctx.sidecarPath),
+      sourcePath: ctx.sourcePath, sidecarPath: ctx.sidecarPath, ...compare(9, 6),
+    });
+    writeFileSync(ctx.sourcePath, "NEW-HD");
+    await ctx.jobs.recoverInterruptedKeeps();
+    expect(ctx.store.getReview("rev-1")).toMatchObject({ status: "pending", error: expect.stringContaining("original file changed") });
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("NEW-HD");
+    expect(readFileSync(ctx.sidecarPath, "utf8")).toBe("ENCODE");
+    expect(ctx.store.savings().filesOptimized).toBe(0);
+    ctx.close();
+  });
+
+  it("restores the backup when an interrupted copy allocated the full destination size", async () => {
+    const ctx = setup();
+    writeFileSync(stagedBackupPath(ctx.sourcePath), "ORIGINAL!");
+    writeFileSync(ctx.sourcePath, "BAD...");
+    writeFileSync(ctx.sidecarPath, "ENCODE");
+    ctx.store.insertReview({
+      id: "rev-1", jobId: "job-1", itemId: ctx.itemId, displayTitle: "Film",
+      status: "keeping", flagged: false, flagReason: null, error: null,
+      sourcePath: ctx.sourcePath, sidecarPath: ctx.sidecarPath, ...compare(9, 6),
+    });
+    await ctx.jobs.recoverInterruptedKeeps();
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
+    expect(readFileSync(ctx.sidecarPath, "utf8")).toBe("ENCODE");
+    expect(ctx.store.getReview("rev-1")?.status).toBe("pending");
+    ctx.close();
+  });
+
+  it("preserves the source and Review copy if an MP4 conversion stopped during the MKV copy", async () => {
+    const ctx = setup();
+    const mp4 = join(ctx.dir, "movie.mp4");
+    ctx.store.updateItemFile(ctx.itemId, mp4, 9);
+    writeFileSync(mp4, "ORIGINAL!");
+    writeFileSync(ctx.sourcePath, "BAD...");
+    writeFileSync(ctx.sidecarPath, "ENCODE");
+    ctx.store.insertReview({
+      id: "rev-1", jobId: "job-1", itemId: ctx.itemId, displayTitle: "Film",
+      status: "keeping", flagged: false, flagReason: null, error: null,
+      sourcePath: mp4, sidecarPath: ctx.sidecarPath, ...compare(9, 6),
+    });
+    await ctx.jobs.recoverInterruptedKeeps();
+    expect(ctx.store.getReview("rev-1")?.status).toBe("pending");
+    expect(readFileSync(mp4, "utf8")).toBe("ORIGINAL!");
+    expect(readFileSync(ctx.sidecarPath, "utf8")).toBe("ENCODE");
+    expect(ctx.store.savings().filesOptimized).toBe(0);
     ctx.close();
   });
 
@@ -184,17 +280,20 @@ describe("interrupted Keep recovery", () => {
     writeFileSync(ctx.sourcePath, "ORIGINAL!");
     const pendingIds = ["rev-a", "rev-b"];
     for (const [index, id] of pendingIds.entries()) {
+      const sourcePath = join(ctx.dir, `movie-${index}.mkv`);
+      ctx.store.upsertItem({ ...ctx.store.getItem(ctx.itemId)!, id, arrId: 20 + index, path: sourcePath });
+      writeFileSync(sourcePath, "ORIGINAL!");
       const sidecar = join(ctx.dir, `sidecar-${index}.mkv`);
       writeFileSync(sidecar, `SIDE${index}`);
       ctx.store.insertReview({
         id,
         jobId: "job-1",
-        itemId: ctx.itemId,
+        itemId: id,
         displayTitle: "Film",
         status: "pending",
         flagged: false,
         flagReason: null,
-        sourcePath: ctx.sourcePath,
+        sourcePath,
         sidecarPath: sidecar,
         ...compare(9, 6),
         error: null,
@@ -218,6 +317,41 @@ describe("interrupted Keep recovery", () => {
     expect(result).toEqual({ accepted: 2, skipped: 0, started: 2, waiting: 0 });
     await vi.waitFor(() => expect(pendingIds.every((id) => ctx.store.getReview(id) === undefined)).toBe(true));
     expect(ctx.store.getReview("rev-keeping")?.status).toBe("keeping");
+    ctx.close();
+  });
+
+  it("preserves an upgrade that arrives while another Keep occupies the copy slot", async () => {
+    const ctx = setup({ concurrency: 1 });
+    const other = join(ctx.dir, "other.mkv");
+    const first = join(ctx.dir, "first.mkv");
+    ctx.store.upsertItem({ ...ctx.store.getItem(ctx.itemId)!, id: "other", arrId: 11, path: other });
+    for (const [itemId, sourcePath, sidecarPath] of [["other", other, first], [ctx.itemId, ctx.sourcePath, ctx.sidecarPath]]) {
+      writeFileSync(sourcePath, "ORIGINAL!");
+      writeFileSync(sidecarPath, "ENCODE");
+      ctx.store.insertReview({
+        id: itemId, jobId: "job-1", itemId, sourcePath, sidecarPath, displayTitle: "Film",
+        status: "pending", flagged: false, flagReason: null, error: null, ...compare(9, 6),
+      });
+    }
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    const jobs = new JobService({
+      ...ctx.base,
+      reinspectChangedItem: async (id) => {
+        if (id === "other") await blocked;
+        return { ok: true };
+      },
+    });
+    await jobs.keep("other");
+    await vi.waitFor(() => expect(readFileSync(other, "utf8")).toBe("ENCODE"));
+    expect(await jobs.keep(ctx.itemId)).toMatchObject({ accepted: true });
+    writeFileSync(ctx.sourcePath, "UPGRADED FILE");
+    release();
+    await vi.waitFor(() => expect(ctx.store.getReview(ctx.itemId)?.status).not.toBe("keeping"));
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("UPGRADED FILE");
+    expect(readFileSync(ctx.sidecarPath, "utf8")).toBe("ENCODE");
+    expect(ctx.store.getReview(ctx.itemId)).toMatchObject({ status: "pending", error: expect.stringMatching(/original file changed/) });
+    jobs.stop();
     ctx.close();
   });
 

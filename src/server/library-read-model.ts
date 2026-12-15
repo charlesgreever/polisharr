@@ -1,5 +1,4 @@
-import type { Store, LibrarySnapshot } from "./store.ts";
-import type { LibraryItem } from "./types.ts";
+import type { Store, LibrarySnapshot, FileTitle } from "./store.ts";
 import { displayTitle, sharedFileLabel } from "./titles.ts";
 import { audioTrackLabel, subtitleTrackLabel } from "./tracks.ts";
 import { arrLinkForLibraryItem } from "./external-links.ts";
@@ -66,7 +65,7 @@ export function createLibraryReadModel(store: Store) {
         snapshot,
         detail,
         store.itemsForPath(snapshot.item.path, snapshot.item.instanceId),
-        customPlanReasons(store, snapshot.item.id),
+        store.activePlanReasons([id]).get(id),
       );
     },
   };
@@ -78,23 +77,19 @@ function presentPage(
   offset: number,
   limit: number,
 ): Page<ReturnType<typeof presentLibraryItem>> {
+  const ids = page.rows.map((row) => row.item.id);
+  const files = store.fileTitles(ids);
+  const reasons = store.activePlanReasons(ids);
   return {
     items: page.rows.map((row) => presentLibraryItem(
       row,
       false,
-      store.itemsForPath(row.item.path, row.item.instanceId),
-      customPlanReasons(store, row.item.id),
+      files.get(row.item.id),
+      reasons.get(row.item.id),
     )),
     nextOffset: nextOffset(offset, limit, page.total),
     total: page.total,
   };
-}
-
-function customPlanReasons(store: Store, itemId: string): string[] {
-  const job = store.activeJobForItem(itemId);
-  const plan = job?.plan;
-  if (!plan || typeof plan !== "object" || !("reasons" in plan) || !Array.isArray(plan.reasons)) return [];
-  return plan.reasons.filter((reason): reason is string => typeof reason === "string");
 }
 
 function nextOffset(offset: number, limit: number, total: number): number | null {
@@ -105,7 +100,7 @@ function nextOffset(offset: number, limit: number, total: number): number | null
 export function presentLibraryItem(
   snapshot: LibrarySnapshot,
   detail = false,
-  siblings: LibraryItem[] = [],
+  siblings: FileTitle[] = [],
   customReasons: string[] = [],
 ) {
   const { item, report, suggestion } = snapshot;

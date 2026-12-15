@@ -247,6 +247,15 @@ export function buildSuggestion(input: SuggestInput): Suggestion | null {
   };
 }
 
+// Warnings, display labels and estimates can change without changing what the operator declined.
+export function suggestionWorkKey(plan: Suggestion): string {
+  return JSON.stringify([
+    [...plan.actions].sort(), plan.after.codec, plan.after.sizeBytes, plan.after.sizePerHourGb,
+    plan.mustEncode, plan.stereoSource, plan.keepAudio, plan.stripAudio, plan.keepAudioLanguages ?? {},
+    plan.keepSubs, plan.stripSubs, plan.keepSubsLanguages ?? {},
+  ]);
+}
+
 export function shouldSuggestStereo(opts: {
   audio: InspectionReport["audio"];
   lang: string;

@@ -397,6 +397,39 @@ describe("inspection runner", () => {
     store.close();
   });
 
+  it("ignores a failed probe from an older version and inspects the upgrade at the same path", async () => {
+    const store = new Store(":memory:");
+    const instanceId = store.upsertInstance({ kind: "radarr", name: "Movies", url: "http://radarr", enabled: true });
+    const id = "film";
+    const path = "/movies/film.mkv";
+    store.upsertItem({
+      id, instanceId, path, arrId: 1, arrSeriesId: null, arrEpisodeFileId: null, type: "movie",
+      title: "Film", showTitle: null, season: null, episode: null, episodeTitle: null, sizeBytes: 10,
+      quality: "HD", resolution: "1080", profile: "HD", tags: [], posterRemoteUrl: null, sizeExempt: false,
+    });
+    const sizes: number[] = [];
+    const runner = createInspectionRunner({
+      store, ffmpeg: "ffmpeg", ffprobe: "ffprobe", readable: async () => true,
+      probe: async (_, size) => {
+        sizes.push(size);
+        if (size === 10) {
+          store.upsertItem({ ...store.getItem(id)!, sizeBytes: 20 });
+          void runner.inspectPending();
+          throw new Error("The previous file disappeared.");
+        }
+        return { format: { duration: "20" }, streams: [{ codec_type: "video", codec_name: "hevc" }] };
+      },
+      recomputeSuggestion: () => undefined,
+    });
+    await runner.inspectPending();
+    expect(sizes).toEqual([10, 20]);
+    await runner.inspectPending();
+    expect(sizes).toEqual([10, 20]);
+    expect(store.getInspection(id)?.sourceSig).toBe(`${path}|20`);
+    expect(store.getInspectState()).toMatchObject({ pending: 0, inspected: 1, failed: 0 });
+    store.close();
+  });
+
   it("probes a shared episode file once and copies the report to the sibling", async () => {
     const dir = mkdtempSync(join(tmpdir(), "opt-shared-inspect-"));
     const store = new Store(join(dir, "polisharr.db"));

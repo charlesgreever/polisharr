@@ -63,21 +63,16 @@ export function seriesGroupKey(item: Pick<LibraryItem, "instanceId" | "arrSeries
   return `${item.instanceId}::${item.showTitle || item.title}`;
 }
 
+export function titleSearchText(item: TitleFields & { quality: string }): string {
+  return [
+    item.title, item.showTitle, item.episodeTitle, displayTitle(item), item.quality, seasonEpisodeTokens(item),
+  ].join(" ").toLowerCase();
+}
+
 export function matchesTitleSearch(query: string, item: LibraryItem): boolean {
-  const q = query.trim().toLowerCase();
-  if (!q) return true;
-  const hay = [
-    item.title,
-    item.showTitle ?? "",
-    item.episodeTitle ?? "",
-    displayTitle(item),
-    item.quality,
-    item.instanceName,
-    seasonEpisodeTokens(item),
-  ]
-    .join(" ")
-    .toLowerCase();
-  return tokenize(q).every((token) => hay.includes(token) || hay.includes(normalizeEpisodeToken(token)));
+  const text = titleSearchText(item);
+  const instance = item.instanceName.toLowerCase();
+  return tokenize(query).every((token) => text.includes(token) || instance.includes(token));
 }
 
 export function tokenize(query: string): string[] {
@@ -96,7 +91,7 @@ export function normalizeEpisodeToken(token: string): string {
   return compact;
 }
 
-function seasonEpisodeTokens(item: LibraryItem): string {
+function seasonEpisodeTokens(item: TitleFields): string {
   if (item.type !== "episode") return "";
   const s = String(item.season ?? 0).padStart(2, "0");
   const e = String(item.episode ?? 0).padStart(2, "0");

@@ -46,6 +46,40 @@ describe("store schema migration", () => {
     expect(jobs[0]?.id).toBe("job-1");
   });
 
+  it("searches existing titles after migration and remembers dismissals after restart", () => {
+    const path = join(mkdtempSync(join(tmpdir(), "opt-search-")), "polisharr.db");
+    const initial = new Store(path);
+    const instanceId = initial.upsertInstance({ kind: "radarr", name: "Films", url: "http://radarr", enabled: true });
+    initial.close();
+    const legacy = new Database(path);
+    legacy.exec("ALTER TABLE library_items DROP COLUMN search_text");
+    const add = legacy.prepare(
+      "INSERT INTO library_items (id, instance_id, arr_id, type, title, path, size_bytes) VALUES (?, ?, ?, 'movie', ?, ?, 42)",
+    );
+    legacy.transaction(() => {
+      for (let i = 1; i <= 501; i++) add.run(`m${i}`, instanceId, i, `Title ${i}`, `/movies/${i}.mkv`);
+    })();
+    legacy.close();
+
+    const migrated = new Store(path);
+    expect(migrated.searchTitles("films title 501", 20)).toMatchObject([{ itemId: "m501" }]);
+    const suggestion: Suggestion = {
+      id: "s1", itemId: "m501", actions: ["tracks"], reasons: [], warning: null, category: "movie1080p",
+      estimatedSavingsBytes: null, dismissed: false, keepAudio: [1], stripAudio: [2], keepSubs: [], stripSubs: [],
+      now: { codec: "hevc", quality: "HD", sizeBytes: 42, sizePerHourGb: 1 },
+      after: { codec: "hevc", quality: null, sizeBytes: null, sizePerHourGb: null },
+    };
+    migrated.saveSuggestion("m501", suggestion);
+    migrated.dismissSuggestion("s1");
+    migrated.close();
+
+    const reopened = new Store(path);
+    stores.push(reopened);
+    reopened.saveSuggestion("m501", { ...suggestion, id: "s2" });
+    expect(reopened.openSuggestionForItem("m501")).toBeUndefined();
+    expect(reopened.searchTitles("501", 20)).toMatchObject([{ itemId: "m501" }]);
+  });
+
   it("defaults an existing settings row to sidecar write mode", () => {
     const dir = mkdtempSync(join(tmpdir(), "opt-settings-"));
     const path = join(dir, "polisharr.db");

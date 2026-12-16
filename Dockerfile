@@ -24,8 +24,9 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/* /root/.cache/pip
 
 RUN python3 -m venv /opt/fsrcnn \
+  && /opt/fsrcnn/bin/pip install --no-cache-dir -U pip \
   && /opt/fsrcnn/bin/pip install --no-cache-dir numpy==2.3.5 av==16.1.0 tensorflow-protobuf==2.11.0 \
-  && /opt/fsrcnn/bin/pip install --no-cache-dir torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128 \
+  && /opt/fsrcnn/bin/pip install --no-cache-dir "https://download-r2.pytorch.org/whl/cu128/torch-2.11.0%2Bcu128-cp311-cp311-manylinux_2_28_x86_64.whl#sha256=c9a7ca4c74fae10a58e6175b4b2cea953f9322bb6562bbf339ad6a05f52190ad" \
   && curl -fsSL https://raw.githubusercontent.com/Saafke/FSRCNN_Tensorflow/6a4812c4ef1c4f5947d79beafa32a05a6eb4a94d/models/FSRCNN_x2.pb -o /opt/fsrcnn/FSRCNN_x2.pb \
   && echo "366b33f0084c7b3f2bf6724f0a2c77bca94fcec9d7b6d72389d330073b380d5c  /opt/fsrcnn/FSRCNN_x2.pb" | sha256sum -c -
 COPY docker/fsrcnn.py /opt/fsrcnn/fsrcnn.py

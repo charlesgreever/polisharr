@@ -684,6 +684,7 @@ describe("ffmpeg encode arguments", () => {
     });
     expect(args).toContain("hevc_qsv");
     expect(args.join(" ")).toContain("-fps_mode:v passthrough -enc_time_base:v demux");
+    expect(args.join(" ")).not.toContain("vpp_qsv");
   });
 
   it("downloads CUDA frames after scale so ffmpeg 7 can rebuild the graph when color tags arrive late", () => {

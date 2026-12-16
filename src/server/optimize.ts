@@ -1023,7 +1023,8 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
     args.push("-isync", "0", "-i", "pipe:0");
   }
   args.push("-map", restoration === "06" ? "1:v:0" : videoMap, "-map", "0:a?", "-map", "0:s?", "-map", "0:t?");
-  if (req.report.height > 0 && req.report.height <= 576) {
+  const sd = req.report.height > 0 && req.report.height <= 576;
+  if (sd) {
     // A DVD transfer can report 20 fps while individual frames last 33 or 50 ms.
     // Keep the input clock so the encoder can represent both intervals.
     args.push("-fps_mode:v", "passthrough", "-enc_time_base:v", "demux");
@@ -1033,7 +1034,10 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
   } else if (qsv) {
     const format = tenBit ? "p010le" : "nv12";
     if (qsvDecode) {
-      args.push("-vf", qsvVideoFilter(downscale, tenBit));
+      // Even a format-only QSV filter rounds variable DVD timestamps to the nominal frame rate.
+      if (!sd || downscale || tenBit !== (sourceBitDepth >= 10)) {
+        args.push("-vf", qsvVideoFilter(downscale, tenBit));
+      }
     } else {
       const filters = [`format=${format}`, "hwupload=extra_hw_frames=64"];
       if (downscale) filters.push(qsvVideoFilter(true, tenBit));

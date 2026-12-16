@@ -672,6 +672,20 @@ describe("ffmpeg encode arguments", () => {
     expect(args).not.toContain("yuv420p");
   });
 
+  it("keeps the source clock on automatic SD transcodes without a restoration preset", () => {
+    const args = encodeArgs(source, "/tmp/out.mkv", {
+      sourcePath: source, reviewDir: "/tmp/review",
+      plan: planFromSuggestion({ ...suggestion, actions: ["transcode"] }),
+      report: { sourceSig: "p|1", sourceMethod: "ffprobe", listingState: "complete", durationSec: 1320,
+        sizeBytes: 800_000_000, sizePerHourGb: 2, videoCodec: "hevc", width: 720, height: 480, bitDepth: 8,
+        hdr: "none", audio: [], subtitles: [], hasChapters: false, hasAttachments: false },
+      target: "hevc", backend: "vaapi", qsv: true, ffmpeg: "ffmpeg", ffprobe: "ffprobe",
+      mkvmerge: "mkvmerge", conservative: false,
+    });
+    expect(args).toContain("hevc_qsv");
+    expect(args.join(" ")).toContain("-fps_mode:v passthrough -enc_time_base:v demux");
+  });
+
   it("downloads CUDA frames after scale so ffmpeg 7 can rebuild the graph when color tags arrive late", () => {
     const plan = planFromSuggestion({ ...suggestion, actions: ["transcode"] });
     const args = encodeArgs(source, "/tmp/out.mkv", {

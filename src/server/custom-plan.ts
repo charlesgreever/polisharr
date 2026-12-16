@@ -1,3 +1,4 @@
+import { restorationLabels, restorationOptions } from "../restoration.ts";
 import { isIsoPath, isUntaggedLanguage } from "./inspect.ts";
 import { languageDisplayName } from "./language-id.ts";
 import { is4k, sizeCategory } from "./suggest.ts";
@@ -34,7 +35,20 @@ export function validateCustomPlan(input: CustomPlanInput): CustomPlanResult {
   const listed = report.listingState === "complete";
   const iso = isIsoPath(item.path);
   const videoDraft = draft.video ?? { mode: "copy" as const };
-  const write = resolveWriteMode(settings.writeMode, draft.writeMode);
+  const restoration = videoDraft.restoration;
+  if (restoration !== undefined) {
+    if (videoDraft.mode !== "quality" && videoDraft.mode !== "size") {
+      errors.push({ field: "video.mode", message: "Choose a file size or encoder quality to restore video." });
+    }
+    const codec = videoDraft.mode === "copy" ? undefined : videoDraft.codec;
+    if (iso || (codec && codec !== "hevc") || videoDraft.downscale1080p || !restorationOptions(report).includes(restoration)) {
+      errors.push({ field: "video.restoration", message: "Choose a restoration option available for this file." });
+    }
+    if (draft.writeMode === "direct") {
+      errors.push({ field: "writeMode", message: "Send restored video to Review so you can compare it with the original." });
+    }
+  }
+  const write = resolveWriteMode(settings.writeMode, restoration ? "sidecar" : draft.writeMode);
   const writeMode = write.writeMode;
 
   if (!listed && draft.audio?.some((c) => c.action !== "keep")) {
@@ -47,6 +61,11 @@ export function validateCustomPlan(input: CustomPlanInput): CustomPlanResult {
   const audioOps = listed ? buildAudioOps(report, draft.audio ?? [], errors) : report.audio.map(keepAudioOp);
   const subOps = listed ? buildSubtitleOps(report, draft.subtitles ?? [], errors) : report.subtitles.map(keepSubtitleOp);
   const video = buildVideo(item, report, hardware, videoDraft, errors, av1Available);
+
+  if (video.kind !== "copy" && restoration) {
+    video.restoration = restoration;
+    video.bitDepth = 10;
+  }
 
   const remux = iso && (draft.remuxToMkv !== false);
   const trackWork = audioOps.some((op) => op.op !== "keep") || subOps.some((op) => op.op !== "keep");
@@ -80,6 +99,7 @@ export function validateCustomPlan(input: CustomPlanInput): CustomPlanResult {
 export function estimateOutputBytes(report: InspectionReport, video: VideoIntent): number | null {
   if (video.kind === "copy") return report.sizeBytes;
   if (video.kind === "size") return video.targetBytes;
+  if (video.restoration) return null;
   const pixels = Math.max(1, report.width * report.height);
   const sourcePixels = pixels;
   const outPixels = video.downscale1080p ? Math.min(pixels, 1920 * 1080) : pixels;
@@ -226,6 +246,9 @@ function planReasons(input: {
   if (input.video.kind === "quality") {
     reasons.push(`Encode video to ${input.video.codec.toUpperCase()} with encoder quality ${input.video.quality}.`);
     if (input.video.downscale1080p) reasons.push("Downscale 4K video to 1080p.");
+  }
+  if (input.video.kind !== "copy" && input.video.restoration) {
+    reasons.push(`${restorationLabels[input.video.restoration]}. Compare motion and fine detail in Review before you keep the file.`);
   }
   for (const op of input.audio) {
     const track = input.report.audio.find((t) => t.index === op.index);

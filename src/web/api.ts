@@ -179,6 +179,12 @@ export const api = {
       `/api/library/series/${encodeURIComponent(instanceId)}/${seriesId}/audio-mix`,
       { method: "POST", body: JSON.stringify({ audioMix }) },
     ),
+  restoreSeries: (instanceId: string, seriesId: number, preset: import("../restoration").Restoration, preview: boolean) =>
+    req<{ eligible: number; queued: number; skipped: number; shared: number; busy: number }>(
+      `/api/library/series/${encodeURIComponent(instanceId)}/${seriesId}/restore`, {
+        method: "POST",
+        body: JSON.stringify({ preset, preview }),
+      }),
   optimizeShow: (instanceId: string, seriesId: number, assignedNodeId?: string) =>
     req(`/api/library/series/${encodeURIComponent(instanceId)}/${seriesId}/optimize`, {
       method: "POST",
@@ -262,6 +268,7 @@ export type SeriesSummary = {
 export type FirstRun = { hasAdmin: boolean; languageConfirmed: boolean; hasReviewPath: boolean; hasArr: boolean; complete: boolean };
 export type HardwareBackend = "cuda" | "vaapi" | "videotoolbox" | "none";
 export type Hardware = {
+  restoration?: import("../restoration").Restoration;
   backend: HardwareBackend;
   cuda: boolean;
   vaapi: boolean;

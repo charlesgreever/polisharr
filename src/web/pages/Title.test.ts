@@ -2,8 +2,21 @@ import { createElement } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { PlaybackTitleSummary } from "./Title";
+import { PlaybackTitleSummary, RestorationSelect } from "./Title";
 import type { PlaybackTitleSummary as Summary } from "../api";
+
+describe("title restoration", () => {
+  it("offers only the two DVD presets on SD transfers", () => {
+    const render = (height: number) => renderToStaticMarkup(createElement(RestorationSelect, {
+      report: { width: height * 4 / 3, height, listingState: "complete", hdr: "none" },
+      value: undefined, onChange: () => {},
+    }));
+    expect(render(480)).toContain("03");
+    expect(render(480)).toContain("06");
+    expect(render(1080)).toBe("");
+    expect(render(2160)).toBe("");
+  });
+});
 
 describe("title playback summary", () => {
   it("names Direct Play after Keep and links to Playback", () => {

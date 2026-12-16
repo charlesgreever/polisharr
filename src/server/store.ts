@@ -1538,11 +1538,13 @@ export class Store {
         if (job) claimed.push({ ...job, leaseToken: token });
       };
       const pinned = this.db.prepare(
-        "SELECT id FROM jobs WHERE status = 'queued' AND assigned_node_id = ? ORDER BY position ASC",
-      ).all(nodeId) as Array<{ id: string }>;
+        "SELECT id, plan FROM jobs WHERE status = 'queued' AND assigned_node_id = ? ORDER BY position ASC",
+      ).all(nodeId) as Array<{ id: string; plan: string }>;
       for (const row of pinned) {
         if (claimed.length >= limit) break;
         if (excludeJobIds.has(row.id)) continue;
+        const plan = JSON.parse(row.plan) as JobPlan;
+        if (!nodeCanEncode(node, encodeNeedFromPlan("video" in plan ? plan : null))) continue;
         takeOne(row.id, takePinned, nodeId);
       }
       const remaining = limit - claimed.length;

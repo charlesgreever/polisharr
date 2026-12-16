@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseFfprobe } from "./inspect.ts";
 import { createApp } from "./app.ts";
 import { loadEnv } from "./env.ts";
 import { isoListedFfmpeg } from "./fixtures/index.ts";
@@ -183,6 +184,47 @@ describe("public HTTP behavior", () => {
     }
     apps.length = 0;
     vi.useRealTimers();
+  });
+
+  it.each(["03", "06"])("previews and queues one Review copy per eligible series file with preset %s", async (preset) => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    const { store } = ctx;
+    store.saveSettings({ ...store.getSettings(), writeMode: "direct" });
+    const post = (body: unknown) => ctx.app.app.request("/api/library/series/radarr-a/1/restore", {
+      method: "POST", headers, body: JSON.stringify(body),
+    });
+    for (let n = 1; n <= 6; n++) {
+      const id = `part-${n}`;
+      const path = `/show/${n === 2 ? 1 : n}.mkv`;
+      seedSuggestion(ctx, { id, path, arrId: n, title: "Show", type: "episode", episode: n, season: 1, savings: null });
+      store.dismissSuggestion(`sug-${id}`);
+      if (n === 5) continue;
+      store.saveInspection(id, parseFfprobe(path, n === 6 ? 999 : 1000, {
+        format: { duration: "3600" },
+        streams: [
+          { codec_type: "video", codec_name: "mpeg2video", width: 720, height: n === 4 ? 1080 : 480, index: 0 },
+          { codec_type: "audio", codec_name: "ac3", channels: 6, index: 1 },
+        ],
+      }));
+    }
+    expect((await post({ preset: "other", preview: false })).status).toBe(400);
+    expect((await post({ preset, preview: false })).status).toBe(400);
+    const local = store.getNode(store.localNodeId())!;
+    store.upsertNode({ ...local, hardware: { ...local.hardware, restoration: "06" } });
+    expect((await post({ preset })).status).toBe(400);
+    expect(await (await post({ preset, preview: true })).json()).toMatchObject({ eligible: 2, queued: 0, shared: 1, skipped: 3 });
+    expect(store.listJobs()).toHaveLength(0);
+    expect(await (await post({ preset, preview: false })).json()).toMatchObject({ queued: 2 });
+    expect(await (await post({ preset, preview: false })).json()).toMatchObject({ queued: 0, busy: 2 });
+    expect(store.listJobs()).toHaveLength(2);
+    for (const job of store.listJobs()) {
+      expect(job).toMatchObject({ writeMode: "sidecar", plan: {
+        writeModeLocked: true, audio: [{ op: "keep" }],
+        video: { kind: "quality", quality: 18, codec: "hevc", bitDepth: 10, restoration: preset },
+      } });
+    }
   });
 
   it("boots health without secrets", async () => {

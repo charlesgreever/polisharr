@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { encodeArgs } from "./optimize.ts";
 import { estimateOutputBytes, validateCustomPlan } from "./custom-plan.ts";
 import { DEFAULT_SETTINGS, planHasVideoTranscode } from "./types.ts";
 import type { HardwareInfo, InspectionReport, LibraryItem } from "./types.ts";
@@ -64,6 +65,56 @@ function check(draft: Parameters<typeof validateCustomPlan>[0]["draft"], over: {
 }
 
 describe("custom plan validation", () => {
+  it("locks restoration to Review and keeps the chosen filter on hardware encodes", () => {
+    const result = check({
+      video: { mode: "quality", quality: 21, restoration: "03" },
+    }, { report: report({ width: 720, height: 480 }), settings: { ...DEFAULT_SETTINGS, writeMode: "direct" } });
+    expect(result).toMatchObject({ ok: true, plan: {
+      video: { restoration: "03" }, writeMode: "sidecar", writeModeLocked: true,
+      estimatedOutputBytes: null, reasons: expect.arrayContaining([expect.stringMatching(/03.*1080p/i)]),
+    } });
+  });
+
+  it("rejects restoration on copy, direct write, unsupported formats and unknown filters", () => {
+    const dvd = { report: report({ width: 720, height: 480 }) };
+    const video = { mode: "quality", quality: 18, restoration: "06" } as const;
+    expect(check({ video }, dvd).ok).toBe(true);
+    expect(check({ video: { mode: "copy", restoration: "03" }, subtitles: [{ index: 3, action: "remove" }] }, dvd).ok).toBe(false);
+    expect(check({ video, writeMode: "direct" }, dvd).ok).toBe(false);
+    expect(check({ video: { ...video, codec: "av1" } }, dvd).ok).toBe(false);
+    expect(check({ video }).ok).toBe(false);
+    expect(check({ video }, { report: { ...dvd.report, hdr: "hdr10" } }).ok).toBe(false);
+    expect(check({ video: JSON.parse('{"mode":"quality","quality":22,"restoration":"other"}') }, dvd).ok).toBe(false);
+  });
+
+  it.each([
+    ["cuda", false, "hevc_nvenc"], ["vaapi", false, "hevc_vaapi"],
+    ["vaapi", true, "hevc_qsv"], ["videotoolbox", false, "hevc_videotoolbox"],
+  ] as const)("filters DVD frames before the %s hardware encoder with QSV %s", (backend, qsv, encoder) => {
+    const dvd = report({ width: 720, height: 480 });
+    const argsFor = (restoration: "03" | "06", input = dvd) => {
+      const result = check({ video: { mode: "quality", quality: 22, restoration } }, { report: input });
+      if (!result.ok) throw new Error(result.errors[0].message);
+      const args = encodeArgs(movie.path, "result.mkv", {
+        plan: result.plan, report: input, backend, qsv, sourcePath: movie.path, reviewDir: "/review",
+        target: "hevc", ffmpeg: "ffmpeg", ffprobe: "ffprobe", mkvmerge: "mkvmerge", conservative: false,
+      });
+      expect(args).toContain(encoder);
+      expect(args).not.toContain("-hwaccel");
+      expect(args).not.toContain("-r");
+      expect(args[args.indexOf("-fps_mode:v") + 1]).toBe("passthrough");
+      expect(args).toContain("-vf");
+      expect(args[args.indexOf("-map") + 1]).toBe(restoration === "06" ? "1:v:0" : "0:v:0");
+      expect(args.includes("pipe:0")).toBe(restoration === "06");
+      return args[args.indexOf("-vf") + 1];
+    };
+    const filter = argsFor("03");
+    expect(filter).toMatch(/^bwdif=mode=send_frame.*scale=.*dar.*1080.*lanczos.*setsar=1/);
+    if (backend === "vaapi") expect(filter).toContain("p010le,hwupload");
+    if (backend === "cuda") expect(argsFor("06")).toMatch(/^scale=.*lanczos/);
+    else expect(() => argsFor("06")).toThrow(/NVIDIA/);
+  });
+
   it("rejects a do-nothing MKV plan", () => {
     const result = check({});
     expect(result.ok).toBe(false);

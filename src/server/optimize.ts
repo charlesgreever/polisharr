@@ -1,3 +1,4 @@
+import { restorationOptions, type Restoration } from "../restoration.ts";
 import { execFile, spawn } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { mkdir, readdir, rm, rmdir, stat, statfs, unlink, writeFile } from "node:fs/promises";
@@ -386,11 +387,19 @@ export function ffmpegOptimizer(options: { capacity?: CapacityProbe } = {}): Opt
           const encodePlan = sizePlanForWorkingFile(
             plan.video.kind === "copy"
               ? plan
-              : { ...plan, video: { ...plan.video, bitDepth: encodeReport.bitDepth || plan.video.bitDepth } },
+              : { ...plan, video: { ...plan.video, bitDepth: plan.video.restoration ? 10 : encodeReport.bitDepth || plan.video.bitDepth } },
             durationReport,
           );
           const durationSec = Math.max(durationReport.durationSec, 1);
-          await run(req.ffmpeg, encodeArgs(current, encoded, { ...req, plan: encodePlan, report: durationReport }), {
+          const args = encodeArgs(current, encoded, { ...req, plan: encodePlan, report: durationReport });
+          let binary = req.ffmpeg;
+          if (encodePlan.video.kind !== "copy" && encodePlan.video.restoration === "06") {
+            const dir = process.env.POLISHARR_FSRCNN_DIR;
+            if (!dir) throw new Error("Install the AI restoration helper on this node to use preset 06.");
+            binary = join(dir, "bin/python");
+            args.unshift(join(dir, "fsrcnn.py"), current, String(durationReport.videoIndex ?? ""), req.ffmpeg);
+          }
+          await run(binary, args, {
             onLog: (text) => {
               noteSourceRead(sourceRead, text);
               req.onLog?.(text);
@@ -446,6 +455,9 @@ function assertTrackIntegrity(plan: ExecutablePlan, output: InspectionReport): v
   }
   if (plan.video.kind !== "copy" && !new RegExp(plan.video.codec === "av1" ? "av1" : "hevc|h265", "i").test(output.videoCodec)) {
     throw new Error(`The finished file has ${output.videoCodec} video; the plan requested ${plan.video.codec.toUpperCase()}.`);
+  }
+  if (plan.video.kind !== "copy" && plan.video.restoration && output.height !== 1080) {
+    throw new Error("Polisharr expected 1080 lines after upscaling. Check the source and encoder.");
   }
   const expectedAudio = plan.audio.filter((op) => op.op !== "remove").length;
   const expectedSubtitles = plan.subtitles.filter((op) => op.op === "keep").length;
@@ -953,6 +965,15 @@ export function videotoolboxQuality(cq: number): number {
   return Math.max(1, Math.min(100, Math.round(100 - cq * 1.5)));
 }
 
+function restorationFilter(mode: Restoration, upload: boolean, tenBit: boolean): string {
+  const filters: string[] = [];
+  // The AI helper deinterlaces before it doubles the picture.
+  if (mode === "03") filters.push("bwdif=mode=send_frame:parity=auto:deint=all");
+  filters.push("scale=w=round(540*dar)*2:h=1080:flags=lanczos", "setsar=1");
+  if (upload) filters.push(tenBit ? "format=p010le" : "format=nv12", "hwupload=extra_hw_frames=64");
+  return filters.join(",");
+}
+
 export function encodeArgs(source: string, dest: string, req: OptimizeRequest): string[] {
   const plan = req.plan ?? (req.suggestion ? planFromSuggestion(req.suggestion) : undefined);
   const video = plan?.video;
@@ -961,11 +982,15 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
   const encoder = videoEncoder(req.backend, codec, qsv);
   const tenBit = (video && video.kind !== "copy" ? video.bitDepth : req.report.bitDepth) >= 10;
   const downscale = video?.kind !== "copy" && Boolean(video?.downscale1080p);
+  const restoration = video && video.kind !== "copy" ? video.restoration : undefined;
+  if (restoration && !restorationOptions(req.report).includes(restoration)) {
+    throw new Error("The current video no longer supports this restoration option. Inspect it again before encoding.");
+  }
   const sourceBitDepth = req.report.bitDepth;
-  const nvdec = usesNvdec(req.backend, req.report.videoCodec, sourceBitDepth);
-  const vaapiDecode = !qsv && usesVaapiDecode(req.backend, req.report.videoCodec, sourceBitDepth);
-  const qsvDecode = usesQsvDecode(qsv, req.report.videoCodec, sourceBitDepth);
-  const videotoolboxDecode = usesVideotoolboxDecode(req.backend, req.report.videoCodec, sourceBitDepth);
+  const nvdec = !restoration && usesNvdec(req.backend, req.report.videoCodec, sourceBitDepth);
+  const vaapiDecode = !restoration && !qsv && usesVaapiDecode(req.backend, req.report.videoCodec, sourceBitDepth);
+  const qsvDecode = !restoration && usesQsvDecode(qsv, req.report.videoCodec, sourceBitDepth);
+  const videotoolboxDecode = !restoration && usesVideotoolboxDecode(req.backend, req.report.videoCodec, sourceBitDepth);
   const args = ["-hide_banner", "-nostdin", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y"];
   if (qsv) {
     const device = req.vaapiDevice || "/dev/dri/renderD128";
@@ -992,8 +1017,15 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
     args.push("-reinit_filter:v", "0");
   }
   const videoMap = req.report.videoIndex == null ? "0:v:0" : `0:${req.report.videoIndex}`;
-  args.push("-i", source, "-map", videoMap, "-map", "0:a?", "-map", "0:s?", "-map", "0:t?");
-  if (qsv) {
+  args.push("-i", source);
+  if (restoration === "06") {
+    if (req.backend !== "cuda" || qsv) throw new Error("Preset 06 requires an NVIDIA GPU.");
+    args.push("-isync", "0", "-i", "pipe:0");
+  }
+  args.push("-map", restoration === "06" ? "1:v:0" : videoMap, "-map", "0:a?", "-map", "0:s?", "-map", "0:t?");
+  if (restoration) {
+    args.push("-vf", restorationFilter(restoration, qsv || req.backend === "vaapi", tenBit), "-fps_mode:v", "passthrough");
+  } else if (qsv) {
     const format = tenBit ? "p010le" : "nv12";
     if (qsvDecode) {
       args.push("-vf", qsvVideoFilter(downscale, tenBit));
@@ -1023,6 +1055,10 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
     if (codec !== "av1") args.push("-tag:v", "hvc1");
   }
   if (tenBit && codec !== "av1") args.push("-profile:v", "main10");
+  if (restoration && req.backend === "cuda") {
+    args.push("-preset", "p4");
+    if (video?.kind === "quality") args.push("-b:v", "0");
+  }
   if (video?.kind === "quality") {
     if (qsv) args.push("-global_quality", String(video.quality));
     else if (req.backend === "vaapi") args.push("-qp", String(video.quality));

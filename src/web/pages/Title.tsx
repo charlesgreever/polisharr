@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { restorationLabels, restorationOptions, restorationVideo, supportsRestoration, type Restoration } from "../../restoration";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, formatSize, type ClusterNode, type ExecutablePlan, type InspectionReport, type LibraryRow, type PlaybackTitleSummary } from "../api";
 import { PageHead } from "../components/Shell";
@@ -27,6 +28,32 @@ import { arrAppName, replaceSearchConfirm, untrackConfirm } from "../library-rep
 
 type AudioAction = "keep" | "remove" | "replace_aac" | "replace_downmix" | "add_downmix";
 
+export function RestorationSelect({ report, value, onChange }: {
+  report: Pick<InspectionReport, "width" | "height" | "listingState" | "hdr">;
+  value: Restoration | undefined;
+  onChange: (value: Restoration | undefined) => void;
+}) {
+  const options = restorationOptions(report);
+  if (!options.length) return null;
+  return (
+    <div className="space-y-1 text-sm">
+      <label className="block">
+        <span className="mb-1 block font-medium text-muted">DVD restoration</span>
+        <select className="max-w-full" value={value ?? ""} onChange={(event) => {
+          onChange(options.find((option) => option === event.target.value));
+        }}>
+          <option value="">Off</option>
+          {options.map((option) => <option key={option} value={option}>{restorationLabels[option]}</option>)}
+        </select>
+      </label>
+      <p className="help">
+        Both presets deinterlace and scale to 1080p at the original frame rate. They can soften video that already looks smooth.
+      </p>
+      {value && <p className="help">Polisharr processes the full video and saves a separate copy in Review. Compare a moving scene before choosing Keep.</p>}
+    </div>
+  );
+}
+
 export function TitlePage() {
   const { id = "" } = useParams();
   const [params] = useSearchParams();
@@ -47,6 +74,7 @@ export function TitlePage() {
   const [targetGb, setTargetGb] = useState(4);
   const [quality, setQuality] = useState(22);
   const [codec, setCodec] = useState<"hevc" | "av1">("hevc");
+  const [selectedRestoration, setRestoration] = useState<Restoration>();
   const [downscale, setDownscale] = useState(false);
   const [writeMode, setWriteMode] = useState<"default" | "sidecar" | "direct">("default");
   const [audio, setAudio] = useState<Record<number, { action: AudioAction; channels?: number }>>({});
@@ -84,9 +112,12 @@ export function TitlePage() {
   const is4k = (item?.resolution === "2160") || (report?.height ?? 0) >= 2160 || (report?.width ?? 0) >= 3840;
   const iso = (item?.path ?? "").toLowerCase().endsWith(".iso");
   const listed = report?.listingState === "complete";
+  const restoration = !iso && !is4k && report && selectedRestoration
+    && restorationOptions(report).includes(selectedRestoration) ? selectedRestoration : undefined;
   const fileName = fileNameFromPath(item?.path ?? "");
 
   useEffect(() => {
+    setRestoration(undefined);
     void api.title(id).then((r) => {
       setItem(r.item);
       setWriteDefault(r.settings.writeMode);
@@ -127,15 +158,15 @@ export function TitlePage() {
 
   const draft = useMemo(() => ({
     remuxToMkv: iso,
-    video: videoMode === "copy"
+    video: restoration ? restorationVideo(restoration) : videoMode === "copy"
       ? { mode: "copy" }
       : videoMode === "size"
         ? { mode: "size", targetBytes: Math.round(targetGb * 1024 ** 3), codec, downscale1080p: downscale }
         : { mode: "quality", quality, codec, downscale1080p: downscale },
     audio: Object.entries(audio).map(([index, choice]) => ({ index: Number(index), ...choice })),
     subtitles: Object.entries(subs).map(([index, action]) => ({ index: Number(index), action })),
-    writeMode,
-  }), [iso, videoMode, targetGb, quality, codec, downscale, audio, subs, writeMode]);
+    writeMode: restoration ? "sidecar" : writeMode,
+  }), [restoration, iso, videoMode, targetGb, quality, codec, downscale, audio, subs, writeMode]);
 
   useEffect(() => {
     if (!item) return;
@@ -262,7 +293,8 @@ export function TitlePage() {
   if (!item) return <p className="help">{msg || "Loading title…"}</p>;
 
   const locked = titleOptimizeLocked(item);
-  const queueReady = canQueueCustomPlan(plan, errors, locked);
+  const unavailable = restoration && !nodes.some((node) => node.online && node.enabled && supportsRestoration(node.hardware, restoration));
+  const queueReady = !unavailable && canQueueCustomPlan(plan, errors, locked);
   const usableAudio = (report?.audio ?? []).filter((track) => track.channels > 0);
   const onlyWrongLanguage = usableAudio.length === 1
     && (usableAudio[0]?.language ?? "und") !== "und"
@@ -334,6 +366,13 @@ export function TitlePage() {
       <div className="grid gap-5 lg:grid-cols-2">
         <Section title="Video">
           <fieldset disabled={locked} className="space-y-3 border-0 p-0">
+          {!iso && !is4k && report && (
+            <RestorationSelect report={report} value={restoration} onChange={(preset) => {
+              setRestoration(preset);
+              setEncodeNodeId(preset ? "any" : "");
+            }} />
+          )}
+          {restoration ? <p className="help">HEVC · 10-bit · Quality 18</p> : <>
           <div className="grid gap-2 sm:grid-cols-3">
             <ModeChoice name="video-mode" checked={videoMode === "copy"} onChange={() => setVideoMode("copy")} label="Copy / remux" />
             <ModeChoice name="video-mode" checked={videoMode === "size"} onChange={() => setVideoMode("size")} label="Target file size" />
@@ -380,10 +419,11 @@ export function TitlePage() {
               )}
             </div>
           )}
+          </>}
           </fieldset>
         </Section>
         <Section title="Write mode" help={`House default is ${writeDefault}. Direct write replaces the library file after an integrity check.`}>
-          <select value={writeMode} disabled={locked} onChange={(e) => {
+          <select value={restoration ? "sidecar" : writeMode} disabled={locked || Boolean(restoration)} onChange={(e) => {
             const value = e.target.value;
             if (value === "default" || value === "sidecar" || value === "direct") setWriteMode(value);
           }}>
@@ -597,7 +637,7 @@ export function TitlePage() {
             nodes={nodes}
             value={encodeNodeId}
             defaultNodeId={defaultNodeId}
-            need={videoMode === "copy" ? "copy" : codec === "av1" ? "av1" : "hevc"}
+            need={restoration ?? (videoMode === "copy" ? "copy" : codec)}
             disabled={locked}
             onChange={setEncodeNodeId}
           />
@@ -610,6 +650,7 @@ export function TitlePage() {
         >
           Queue this plan
         </button>
+        {unavailable && <p className="help">No online encode node supports preset {restoration}.</p>}
         <Tip label="Queue this plan">Queue stays off until the plan differs from the source. Queue this plan can remux a copy that writes a language tag. Keep then replaces the library file. A sidecar waits in Review until you Keep it.</Tip>
         {onlyWrongLanguage && (
           <button

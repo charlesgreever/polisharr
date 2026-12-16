@@ -1,3 +1,4 @@
+import { isRestoration, restorationVideo } from "../restoration.ts";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
@@ -25,7 +26,7 @@ import { buildSuggestion } from "./suggest.ts";
 import { deleteArrFileAndSearch, deleteArrTrackedTitle } from "./arr-search.ts";
 import { displayTitle } from "./titles.ts";
 import { AlertService, readAlertUpdate, type AlertUpdate } from "./alerts.ts";
-import { JobService } from "./jobs.ts";
+import { JobService, restorationUnavailable } from "./jobs.ts";
 import { ffmpegOptimizer, isoRemuxInputs, isExecutablePlan, planFromSuggestion, toolLocaleEnv, type Optimizer } from "./optimize.ts";
 import { isIsoPath } from "./inspect.ts";
 import {
@@ -2022,6 +2023,48 @@ export function createApp(opts: AppOptions) {
       languageName: languageDisplayName(language),
       item: library.item(item.id, true),
     });
+  });
+
+  app.post("/api/library/series/:instanceId/:seriesId/restore", async (c) => {
+    const blocked = gateOptimize();
+    if (blocked) return c.json({ error: blocked }, 403);
+    const seriesId = Number(c.req.param("seriesId"));
+    const body = await c.req.json<{ preset?: unknown; preview?: unknown }>().catch(() => null);
+    if (!Number.isSafeInteger(seriesId) || seriesId < 0 || !isRestoration(body?.preset) || typeof body?.preview !== "boolean") {
+      return c.json({ error: "Choose a series and restoration preset, then preview or queue the work." }, 400);
+    }
+    const { preset, preview } = body;
+    if (!jobs.restorationAvailable(preset)) return c.json({ error: restorationUnavailable(preset) }, 400);
+    const episodes = store.listSeriesEpisodes(c.req.param("instanceId"), seriesId);
+    const settings = store.getSettings();
+    const exclusions = store.listExclusions();
+    const paths = new Set<string>();
+    const entries = [];
+    let shared = 0;
+    let busy = 0;
+    for (const item of episodes) {
+      if (!item.path || itemExcluded(item, exclusions) || store.fileErrorReason(item.path)) continue;
+      if (paths.has(item.path)) {
+        shared++;
+        continue;
+      }
+      const report = store.getInspection(item.id);
+      if (!report || report.sourceSig !== `${item.path}|${item.sizeBytes}`) continue;
+      const result = validateCustomPlan({
+        item, report, settings, hardware: lastHardware,
+        draft: { video: restorationVideo(preset), writeMode: "sidecar" },
+      });
+      if (!result.ok) continue;
+      paths.add(item.path);
+      if (store.activeJobForPath(item.path, item.instanceId) || store.pendingReviewForPath(item.path, item.instanceId)) {
+        busy++;
+        continue;
+      }
+      entries.push({ itemId: item.id, plan: result.plan });
+    }
+    const eligible = entries.length;
+    const queued = preview ? 0 : jobs.enqueueRestorations(entries);
+    return c.json({ eligible, queued, shared, busy, skipped: episodes.length - shared - (preview ? eligible : queued) });
   });
 
   app.post("/api/library/series/:instanceId/:seriesId/optimize", async (c) => {

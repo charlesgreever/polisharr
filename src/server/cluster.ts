@@ -1,3 +1,4 @@
+import { isRestoration, supportsRestoration, type Restoration } from "../restoration.ts";
 import type { HardwareInfo, PreviewH264Encoder, PreviewRequest } from "./types.ts";
 
 export type { PreviewRequest };
@@ -54,6 +55,7 @@ export function parseHardwareInfo(value: unknown): HardwareInfo {
     av1: raw.av1 === true,
     reason: typeof raw.reason === "string" ? raw.reason : backend === "none" ? "No hardware encoder is visible." : null,
     vaapiDevice: typeof raw.vaapiDevice === "string" ? raw.vaapiDevice : raw.vaapiDevice === null ? null : undefined,
+    restoration: isRestoration(raw.restoration) ? raw.restoration : undefined,
     gpuName: typeof raw.gpuName === "string" ? raw.gpuName : raw.gpuName === null ? null : undefined,
     qsv: raw.qsv === true,
   };
@@ -91,7 +93,7 @@ export function nodeIsOnline(lastSeen: number, now: number): boolean {
   return now - lastSeen <= NODE_STALE_MS;
 }
 
-export type EncodeNeed = "copy" | "hevc" | "av1";
+export type EncodeNeed = Restoration | "copy" | "hevc" | "av1";
 
 export const ANY_OPEN_NODE_ID = "any";
 
@@ -132,12 +134,14 @@ export function pickOpenEncodeNode(
   return capable[0] ? { id: capable[0].id, name: capable[0].name } : null;
 }
 
-export function encodeNeedFromPlan(plan: { video?: { kind?: string; codec?: string } } | null | undefined): EncodeNeed {
+export function encodeNeedFromPlan(plan: { video?: { kind?: string; codec?: string; restoration?: string } } | null | undefined): EncodeNeed {
   if (!plan?.video || plan.video.kind === "copy") return "copy";
+  if (isRestoration(plan.video.restoration)) return plan.video.restoration;
   return plan.video.codec === "av1" ? "av1" : "hevc";
 }
 
 export function nodeCanEncode(node: { enabled?: boolean; hardware: HardwareInfo }, need: EncodeNeed): boolean {
+  if (isRestoration(need)) return supportsRestoration(node.hardware, need);
   if (need === "copy") return true;
   if (node.hardware.backend === "none") return false;
   if (need === "av1") return node.hardware.av1 === true;

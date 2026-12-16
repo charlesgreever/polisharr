@@ -1,3 +1,4 @@
+import { isRestoration, restorationLabels, type Restoration } from "../../restoration";
 import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, type ClusterNode, type LibraryRow, type SeriesSummary } from "../api";
@@ -159,6 +160,34 @@ function SeriesGroup({
   onMsg: (msg: string) => void;
   onPatch: (patch: Partial<SeriesSummary>) => void;
 }) {
+  const [preset, setPreset] = useState<Restoration>("03");
+  const [restoring, setRestoring] = useState(false);
+
+  async function restoreSeries() {
+    setRestoring(true);
+    const request = (preview: boolean) => api.restoreSeries(summary.instanceId, summary.arrSeriesId, preset, preview);
+    try {
+      const counts = await request(true);
+      const skipped = `Polisharr will skip ${counts.skipped} episodes, including ${counts.busy} busy or in Review. Another ${counts.shared} episodes share a file already counted.`;
+      if (!counts.eligible) {
+        onMsg(`No inspected SD files are ready for restoration. ${skipped}`);
+        return;
+      }
+      if (!window.confirm([
+        `Restore ${counts.eligible} SD files from ${summary.showTitle} with ${restorationLabels[preset]}?`,
+        skipped,
+        "This run covers current files only. Each full copy goes to Review. Check free space before you start.",
+      ].join("\n\n"))) return;
+      const result = await request(false);
+      onMsg(`Queued ${result.queued} files for restoration with preset ${preset}. Skipped ${result.skipped} episodes. Another ${result.shared} episodes share a file already counted.`);
+      if (open) await refreshLoaded();
+    } catch (cause) {
+      onMsg(cause instanceof Error ? cause.message : "Could not queue the series.");
+    } finally {
+      setRestoring(false);
+    }
+  }
+
   const [open, setOpen] = useState(Boolean(focusId));
   const [work, setWork] = useState(false);
   const [episodes, setEpisodes] = useState<LibraryRow[]>([]);
@@ -358,6 +387,17 @@ function SeriesGroup({
           Optimize all episodes
         </button>
         <Tip label="Optimize all episodes">Queues that show without expanding it.</Tip>
+        <div className="flex max-w-full flex-wrap items-center gap-2">
+          <select aria-label={`DVD restoration preset for ${summary.showTitle}`} className="max-w-full" disabled={restoring}
+            value={preset} onChange={(event) => {
+              if (isRestoration(event.target.value)) setPreset(event.target.value);
+            }}>
+            {Object.entries(restorationLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select>
+          <button className="btn" type="button" disabled={restoring} onClick={() => void restoreSeries()}>
+            Restore series
+          </button>
+        </div>
         <button
           className="btn-secondary danger whitespace-nowrap"
           type="button"

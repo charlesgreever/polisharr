@@ -1,3 +1,5 @@
+import type { Restoration } from "../restoration.ts";
+
 export type ArrKind = "radarr" | "sonarr";
 export type PlayerKind = "plex" | "jellyfin";
 export type MediaType = "movie" | "episode";
@@ -427,6 +429,7 @@ export type ActivityOutcomes = {
 };
 
 export type HardwareInfo = {
+  restoration?: Restoration;
   backend: HardwareBackend;
   cuda: boolean;
   vaapi: boolean;
@@ -493,6 +496,7 @@ export type VideoSizeTranscode = {
   codec: VideoTarget;
   targetBytes: number;
   downscale1080p: boolean;
+  restoration?: Restoration;
   bitDepth: number;
   /** False: bulk size-cap encode that may be skipped after mux. Missing/true: encode must run (codec, Force, or custom). */
   mustEncode?: boolean;
@@ -502,6 +506,7 @@ export type VideoQualityTranscode = {
   codec: VideoTarget;
   quality: number;
   downscale1080p: boolean;
+  restoration?: Restoration;
   bitDepth: number;
 };
 export type VideoIntent = VideoCopy | VideoSizeTranscode | VideoQualityTranscode;
@@ -568,9 +573,9 @@ export type CustomSubtitleChoice = {
   action: "keep" | "remove";
 };
 export type CustomVideoDraft =
-  | { mode: "copy"; downscale1080p?: boolean }
-  | { mode: "size"; targetBytes: number; codec?: VideoTarget; downscale1080p?: boolean }
-  | { mode: "quality"; quality: number; codec?: VideoTarget; downscale1080p?: boolean };
+  | { mode: "copy"; downscale1080p?: boolean; restoration?: Restoration }
+  | { mode: "size"; targetBytes: number; codec?: VideoTarget; downscale1080p?: boolean; restoration?: Restoration }
+  | { mode: "quality"; quality: number; codec?: VideoTarget; downscale1080p?: boolean; restoration?: Restoration };
 export type CustomPlanDraft = {
   remuxToMkv?: boolean;
   video?: CustomVideoDraft;

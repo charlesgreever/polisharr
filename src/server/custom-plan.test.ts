@@ -103,6 +103,8 @@ describe("custom plan validation", () => {
       expect(args).not.toContain("-hwaccel");
       expect(args).not.toContain("-r");
       expect(args[args.indexOf("-fps_mode:v") + 1]).toBe("passthrough");
+      expect(args).toContain("-enc_time_base:v");
+      expect(args[args.indexOf("-enc_time_base:v") + 1]).toBe("demux");
       expect(args).toContain("-vf");
       expect(args[args.indexOf("-map") + 1]).toBe(restoration === "06" ? "1:v:0" : "0:v:0");
       expect(args.includes("pipe:0")).toBe(restoration === "06");

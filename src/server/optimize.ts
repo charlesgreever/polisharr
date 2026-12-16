@@ -1024,7 +1024,10 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
   }
   args.push("-map", restoration === "06" ? "1:v:0" : videoMap, "-map", "0:a?", "-map", "0:s?", "-map", "0:t?");
   if (restoration) {
-    args.push("-vf", restorationFilter(restoration, qsv || req.backend === "vaapi", tenBit), "-fps_mode:v", "passthrough");
+    // A DVD transfer can report 20 fps while individual frames last 33 or 50 ms.
+    // Keep the input clock so the encoder can represent both intervals.
+    args.push("-vf", restorationFilter(restoration, qsv || req.backend === "vaapi", tenBit),
+      "-fps_mode:v", "passthrough", "-enc_time_base:v", "demux");
   } else if (qsv) {
     const format = tenBit ? "p010le" : "nv12";
     if (qsvDecode) {

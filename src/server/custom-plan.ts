@@ -1,4 +1,4 @@
-import { restorationLabels, restorationOptions } from "../restoration.ts";
+import { restorationHeight, restorationLabels, restorationOptions } from "../restoration.ts";
 import { isIsoPath, isUntaggedLanguage } from "./inspect.ts";
 import { languageDisplayName } from "./language-id.ts";
 import { is4k, sizeCategory } from "./suggest.ts";
@@ -26,6 +26,7 @@ export type CustomPlanInput = {
   hardware: HardwareInfo;
   draft: CustomPlanDraft;
   av1Available?: boolean;
+  restorationTarget?: VideoTarget;
 };
 
 export function validateCustomPlan(input: CustomPlanInput): CustomPlanResult {
@@ -40,8 +41,7 @@ export function validateCustomPlan(input: CustomPlanInput): CustomPlanResult {
     if (videoDraft.mode !== "quality" && videoDraft.mode !== "size") {
       errors.push({ field: "video.mode", message: "Choose a file size or encoder quality to restore video." });
     }
-    const codec = videoDraft.mode === "copy" ? undefined : videoDraft.codec;
-    if (iso || (codec && codec !== "hevc") || videoDraft.downscale1080p || !restorationOptions(report).includes(restoration)) {
+    if (iso || videoDraft.downscale1080p || !restorationOptions(report).includes(restoration)) {
       errors.push({ field: "video.restoration", message: "Choose a restoration option available for this file." });
     }
     if (draft.writeMode === "direct") {
@@ -60,7 +60,9 @@ export function validateCustomPlan(input: CustomPlanInput): CustomPlanResult {
 
   const audioOps = listed ? buildAudioOps(report, draft.audio ?? [], errors) : report.audio.map(keepAudioOp);
   const subOps = listed ? buildSubtitleOps(report, draft.subtitles ?? [], errors) : report.subtitles.map(keepSubtitleOp);
-  const video = buildVideo(item, report, hardware, videoDraft, errors, av1Available);
+  const selected = restoration && input.restorationTarget && videoDraft.mode !== "copy"
+    ? { ...videoDraft, codec: input.restorationTarget } : videoDraft;
+  const video = buildVideo(item, report, hardware, selected, errors, av1Available);
 
   if (video.kind !== "copy" && restoration) {
     video.restoration = restoration;
@@ -248,7 +250,7 @@ function planReasons(input: {
     if (input.video.downscale1080p) reasons.push("Downscale 4K video to 1080p.");
   }
   if (input.video.kind !== "copy" && input.video.restoration) {
-    reasons.push(`${restorationLabels[input.video.restoration]}. Compare motion and fine detail in Review before you keep the file.`);
+    reasons.push(`${restorationLabels[input.video.restoration]} at ${restorationHeight(input.report)}p. Compare motion and fine detail in Review before you keep the file.`);
   }
   for (const op of input.audio) {
     const track = input.report.audio.find((t) => t.index === op.index);

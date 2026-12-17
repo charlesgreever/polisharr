@@ -1,4 +1,4 @@
-import { restorationOptions, type Restoration } from "../restoration.ts";
+import { restorationHeight, restorationOptions, type Restoration } from "../restoration.ts";
 import { execFile, spawn } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { mkdir, readdir, rm, rmdir, stat, statfs, unlink, writeFile } from "node:fs/promises";
@@ -435,7 +435,7 @@ export function ffmpegOptimizer(options: { capacity?: CapacityProbe } = {}): Opt
             : "The finished file is missing duration or is shorter than the original.",
         );
       }
-      assertTrackIntegrity(plan, output);
+      assertTrackIntegrity(plan, output, req.report);
       return { sidecarPath, output };
     } catch (error) {
       await removeReviewArtifact(sidecarPath);
@@ -449,15 +449,15 @@ export function ffmpegOptimizer(options: { capacity?: CapacityProbe } = {}): Opt
   };
 }
 
-function assertTrackIntegrity(plan: ExecutablePlan, output: InspectionReport): void {
+function assertTrackIntegrity(plan: ExecutablePlan, output: InspectionReport, source: InspectionReport): void {
   if (!output.videoCodec || output.videoCodec === "unknown" || output.width <= 0 || output.height <= 0) {
     throw new Error("The finished file has no playable video stream.");
   }
   if (plan.video.kind !== "copy" && !new RegExp(plan.video.codec === "av1" ? "av1" : "hevc|h265", "i").test(output.videoCodec)) {
     throw new Error(`The finished file has ${output.videoCodec} video; the plan requested ${plan.video.codec.toUpperCase()}.`);
   }
-  if (plan.video.kind !== "copy" && plan.video.restoration && output.height !== 1080) {
-    throw new Error("Polisharr expected 1080 lines after upscaling. Check the source and encoder.");
+  if (plan.video.kind !== "copy" && plan.video.restoration && output.height !== restorationHeight(source)) {
+    throw new Error("The restored video has the wrong height. Check the source and encoder.");
   }
   const expectedAudio = plan.audio.filter((op) => op.op !== "remove").length;
   const expectedSubtitles = plan.subtitles.filter((op) => op.op === "keep").length;
@@ -965,11 +965,15 @@ export function videotoolboxQuality(cq: number): number {
   return Math.max(1, Math.min(100, Math.round(100 - cq * 1.5)));
 }
 
-function restorationFilter(mode: Restoration, upload: boolean, tenBit: boolean): string {
+function restorationFilter(mode: Restoration, report: InspectionReport, upload: boolean, tenBit: boolean): string {
   const filters: string[] = [];
   // The AI helper deinterlaces before it doubles the picture.
   if (mode === "03") filters.push("bwdif=mode=send_frame:parity=auto:deint=all");
-  filters.push("scale=w=round(540*dar)*2:h=1080:flags=lanczos", "setsar=1");
+  if (restorationHeight(report) === report.height) {
+    filters.push(`scale=w=${report.width}:h=${report.height}:flags=lanczos`);
+  } else {
+    filters.push("scale=w=round(540*dar)*2:h=1080:flags=lanczos", "setsar=1");
+  }
   if (upload) filters.push(tenBit ? "format=p010le" : "format=nv12", "hwupload=extra_hw_frames=64");
   return filters.join(",");
 }
@@ -1024,13 +1028,13 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
   }
   args.push("-map", restoration === "06" ? "1:v:0" : videoMap, "-map", "0:a?", "-map", "0:s?", "-map", "0:t?");
   const sd = req.report.height > 0 && req.report.height <= 576;
-  if (sd) {
+  if (sd || restoration) {
     // A DVD transfer can report 20 fps while individual frames last 33 or 50 ms.
     // Keep the input clock so the encoder can represent both intervals.
     args.push("-fps_mode:v", "passthrough", "-enc_time_base:v", "demux");
   }
   if (restoration) {
-    args.push("-vf", restorationFilter(restoration, qsv || req.backend === "vaapi", tenBit));
+    args.push("-vf", restorationFilter(restoration, req.report, qsv || req.backend === "vaapi", tenBit));
   } else if (qsv) {
     const format = tenBit ? "p010le" : "nv12";
     if (qsvDecode) {

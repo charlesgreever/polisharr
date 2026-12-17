@@ -86,7 +86,7 @@ async function queuedItemIds(ctx: Awaited<ReturnType<typeof setup>>, headers: { 
   return body.items.map((item) => item.itemId);
 }
 
-async function setup(options: { importQueueDelayMs?: number } = {}) {
+async function setup(options: { importQueueDelayMs?: number; scanInterlace?: import("./interlace.ts").InterlaceProbe } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "opt-"));
   const env = loadEnv({ CONFIG_DIR: dir, PORT: "7373" });
   let probeCalls = 0;
@@ -102,6 +102,7 @@ async function setup(options: { importQueueDelayMs?: number } = {}) {
   const created = createApp({
     env,
     importQueueDelayMs: options.importQueueDelayMs,
+    scanInterlace: options.scanInterlace,
     hardware: async () => hw,
     readable: async () => true,
     probe: async () => {
@@ -187,7 +188,8 @@ describe("public HTTP behavior", () => {
   });
 
   it.each(["03", "06"])("previews and queues one Review copy per eligible series file with preset %s", async (preset) => {
-    const ctx = await setup();
+    const probe = vi.fn(async (path: string) => path === "/show/3.mkv" ? "progressive" as const : "interlaced" as const);
+    const ctx = await setup({ scanInterlace: probe });
     apps.push(ctx);
     const headers = await readyToQueue(ctx);
     const { store } = ctx;
@@ -204,7 +206,7 @@ describe("public HTTP behavior", () => {
       store.saveInspection(id, parseFfprobe(path, n === 6 ? 999 : 1000, {
         format: { duration: "3600" },
         streams: [
-          { codec_type: "video", codec_name: "mpeg2video", width: 720, height: n === 4 ? 1080 : 480, index: 0 },
+          { codec_type: "video", codec_name: "mpeg2video", width: n === 4 ? 3840 : 720, height: n === 4 ? 2160 : 480, index: 0 },
           { codec_type: "audio", codec_name: "ac3", channels: 6, index: 1 },
         ],
       }));
@@ -212,19 +214,91 @@ describe("public HTTP behavior", () => {
     expect((await post({ preset: "other", preview: false })).status).toBe(400);
     expect((await post({ preset, preview: false })).status).toBe(400);
     const local = store.getNode(store.localNodeId())!;
+    store.saveSettings({ ...store.getSettings(), tvVideoTarget: preset === "03" ? "av1" : "hevc" });
+    if (preset === "06") store.setSeriesVideoTarget("radarr-a", 1, "av1");
     store.upsertNode({ ...local, hardware: { ...local.hardware, restoration: "06" } });
+    expect((await post({ preset, preview: true })).status).toBe(400);
+    store.upsertNode({ ...local, hardware: { ...local.hardware, restoration: "06", av1: true } });
     expect((await post({ preset })).status).toBe(400);
-    expect(await (await post({ preset, preview: true })).json()).toMatchObject({ eligible: 2, queued: 0, shared: 1, skipped: 3 });
+    expect(await (await post({ preset, preview: true })).json()).toMatchObject({ eligible: 2, queued: 0, shared: 1, skipped: 3, progressive: 1, codec: "av1" });
     expect(store.listJobs()).toHaveLength(0);
     expect(await (await post({ preset, preview: false })).json()).toMatchObject({ queued: 2 });
     expect(await (await post({ preset, preview: false })).json()).toMatchObject({ queued: 0, busy: 2 });
-    expect(store.listJobs()).toHaveLength(2);
+    expect(probe).toHaveBeenCalledTimes(3);
+    expect(store.listJobs().map((job) => job.itemId).sort()).toEqual(["part-1", "part-4"]);
     for (const job of store.listJobs()) {
       expect(job).toMatchObject({ writeMode: "sidecar", plan: {
         writeModeLocked: true, audio: [{ op: "keep" }],
-        video: { kind: "quality", quality: 18, codec: "hevc", bitDepth: 10, restoration: preset },
+        video: { kind: "quality", quality: 18, codec: "av1", bitDepth: 10, restoration: preset },
       } });
     }
+  });
+
+  it("scans SD and HD titles, rejects progressive sources and uses the movie override for restoration", async () => {
+    const ctx = await setup({ scanInterlace: async (path) => path.includes("clean") ? "progressive" : "interlaced" });
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    const { store } = ctx;
+    const node = store.getNode(store.localNodeId())!;
+    store.upsertNode({ ...node, hardware: { ...node.hardware, av1: true, restoration: "03" } });
+    for (const [id, height] of [["clean", 480], ["combed", 1080]] as const) {
+      const path = `/movies/${id}.mkv`;
+      seedSuggestion(ctx, { id, path, arrId: height, title: id, savings: null });
+      store.setItemVideoTarget(id, "av1");
+      store.saveInspection(id, parseFfprobe(path, 1000, {
+        format: { duration: "3600" },
+        streams: [{ codec_type: "video", codec_name: "h264", width: height === 480 ? 720 : 1920, height, index: 0 },
+          { codec_type: "audio", codec_name: "aac", channels: 2, index: 1 }],
+      }));
+      const post = (action: string) => ctx.app.app.request(`/api/library/items/${id}/${action}`, {
+        method: "POST", headers,
+        body: JSON.stringify({ draft: { video: { mode: "quality", quality: 18, codec: "hevc", restoration: "03" } } }),
+      });
+      expect(await (await post("interlace")).json()).toMatchObject({ result: id === "clean" ? "progressive" : "interlaced" });
+      if (id === "clean") {
+        expect((await post("queue")).status).toBe(400);
+      } else {
+        for (const action of ["plan", "queue"]) {
+          expect(await (await post(action)).json()).toMatchObject({ plan: { video: { codec: "av1", restoration: "03" } } });
+        }
+      }
+    }
+    expect(store.listJobs()).toHaveLength(1);
+  });
+
+  it("never queues partial scans, inconclusive results or unreadable video, and honors a series HEVC override", async () => {
+    const probe = vi.fn(async (path: string) => {
+      if (path.includes("broken")) throw new Error("read failed");
+      return path.includes("static") ? "inconclusive" as const : "interlaced" as const;
+    });
+    const ctx = await setup({ scanInterlace: probe });
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    const { store } = ctx;
+    const local = store.getNode(store.localNodeId())!;
+    store.upsertNode({ ...local, hardware: { ...local.hardware, restoration: "03" } });
+    store.saveSettings({ ...store.getSettings(), tvVideoTarget: "av1" });
+    store.setSeriesVideoTarget("radarr-a", 1, "hevc");
+    const post = (preview: boolean) => ctx.app.app.request("/api/library/series/radarr-a/1/restore", {
+      method: "POST", headers, body: JSON.stringify({ preset: "03", preview }),
+    });
+    for (const [n, id] of ["broken", "static", "a", "b", "c"].entries()) {
+      const path = `/show/${id}.mkv`;
+      seedSuggestion(ctx, { id, path, arrId: n + 1, title: "Show", type: "episode", episode: n + 1, season: 1, savings: null });
+      store.saveInspection(id, parseFfprobe(path, 1000, {
+        format: { duration: "3600" },
+        streams: [
+          { codec_type: "video", codec_name: "h264", width: 1920, height: 1080, index: 0 },
+          { codec_type: "audio", codec_name: "aac", channels: 2, index: 1 },
+        ],
+      }));
+    }
+    expect(await (await post(true)).json()).toMatchObject({ pending: 1, codec: "hevc" });
+    expect((await post(false)).status).toBe(409);
+    expect(store.listJobs()).toHaveLength(0);
+    expect(await (await post(true)).json()).toMatchObject({ pending: 0, eligible: 3, failed: 1, inconclusive: 1 });
+    expect(await (await post(false)).json()).toMatchObject({ queued: 3 });
+    expect(probe).toHaveBeenCalledTimes(5);
   });
 
   it("boots health without secrets", async () => {

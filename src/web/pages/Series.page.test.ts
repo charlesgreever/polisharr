@@ -18,22 +18,26 @@ it("previews the entire collapsed series and queues preset 06 only on confirmati
       showTitle: "Voyager", episodeCount: 172, healthyCount: 172, suggestionCount: 0 }],
     nextOffset: null, total: 1,
   });
-  const restore = vi.spyOn(api, "restoreSeries").mockImplementation(async (_, __, ___, preview) =>
-    ({ eligible: 66, queued: preview ? 0 : 66, shared: 0, busy: 0, skipped: 106 }));
+  const counts = { eligible: 66, queued: 0, shared: 0, busy: 0, skipped: 106, codec: "av1" as const,
+    pending: 0, progressive: 102, inconclusive: 3, failed: 1 };
+  const restore = vi.spyOn(api, "restoreSeries").mockResolvedValueOnce({ ...counts, pending: 12 })
+    .mockImplementation(async (_, __, ___, preview) => ({ ...counts, queued: preview ? 0 : 66 }));
   const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
   const host = document.createElement("div");
   const root = createRoot(host);
   try {
     await act(async () => root.render(createElement(MemoryRouter, null, createElement(SeriesPage))));
-    const select = host.querySelector<HTMLSelectElement>('select[aria-label*="DVD restoration"]')!;
+    const select = host.querySelector<HTMLSelectElement>('select[aria-label*="Restoration preset"]')!;
     const button = [...host.querySelectorAll("button")].find((item) => item.textContent === "Restore series")!;
     await act(async () => {
       select.value = "06";
       select.dispatchEvent(new Event("change", { bubbles: true }));
     });
     await act(async () => button.click());
-    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/66 SD files.*Voyager.*06/));
-    expect(restore.mock.calls).toEqual([["tv", 7, "06", true]]);
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/66 interlaced files.*Voyager.*06.*AV1/));
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm.mock.calls[0][0]).toContain("102 progressive");
+    expect(restore.mock.calls).toEqual([["tv", 7, "06", true], ["tv", 7, "06", true]]);
     await act(async () => button.click());
     expect(restore).toHaveBeenLastCalledWith("tv", 7, "06", false);
     expect(host.textContent).toContain("Queued 66 files");

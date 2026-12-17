@@ -1,6 +1,7 @@
 """Stream timestamped FSRCNN frames to the hardware encoder without an intermediate file."""
 from fractions import Fraction
 import hashlib
+from itertools import chain
 from pathlib import Path
 import signal
 import subprocess
@@ -65,12 +66,17 @@ def upscale(frame, layers):
 
 
 def deinterlace(source, video):
+    # Some decoders expose the pixel format only after decoding the first frame.
+    frames = source.decode(video)
+    first = next(frames, None)
+    if first is None:
+        raise ValueError("The video has no readable frames.")
     graph = av.filter.Graph()
-    graph.link_nodes(graph.add_buffer(template=video),
+    graph.link_nodes(graph.add_buffer(template=first),
                      graph.add("bwdif", "mode=send_frame:parity=auto:deint=all"),
                      graph.add("buffersink"))
     graph.configure()
-    for frame in source.decode(video):
+    for frame in chain((first,), frames):
         graph.push(frame)
         while True:
             try:
@@ -91,8 +97,8 @@ def process(path, index, command):
     layers = load_model()
     with av.open(path) as source:
         video = source.streams[int(index)] if index else source.streams.video[0]
-        if not (16 <= video.width <= 1024 and 16 <= video.height <= 576):
-            raise ValueError("FSRCNN requires a standard-definition source.")
+        if min(video.width, video.height) < 16 or video.width % 2 or video.height % 2:
+            raise ValueError("FSRCNN requires even video dimensions of at least 16 pixels.")
         # NUT carries the original timestamps, including variable frame durations.
         # Raw NUT video can lose anamorphic pixel geometry between libraries.
         sar = video.sample_aspect_ratio or 1

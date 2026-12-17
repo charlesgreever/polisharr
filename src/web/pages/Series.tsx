@@ -162,28 +162,40 @@ function SeriesGroup({
 }) {
   const [preset, setPreset] = useState<Restoration>("03");
   const [restoring, setRestoring] = useState(false);
+  const [remaining, setRemaining] = useState<number>();
+  const scanning = useRef(false);
+  useEffect(() => () => { scanning.current = false; }, []);
 
   async function restoreSeries() {
     setRestoring(true);
+    setRemaining(undefined);
+    scanning.current = true;
     const request = (preview: boolean) => api.restoreSeries(summary.instanceId, summary.arrSeriesId, preset, preview);
     try {
-      const counts = await request(true);
-      const skipped = `Polisharr will skip ${counts.skipped} episodes, including ${counts.busy} busy or in Review. Another ${counts.shared} episodes share a file already counted.`;
+      let counts = await request(true);
+      while (scanning.current && counts.pending > 0) {
+        setRemaining(counts.pending);
+        counts = await request(true);
+      }
+      if (!scanning.current) return;
+      const skipped = `Skipped ${counts.skipped} episodes, including ${counts.progressive} progressive, ${counts.inconclusive} inconclusive, ${counts.failed} failed scans and ${counts.busy} busy or in Review. Shared files account for ${counts.shared} additional episodes.`;
       if (!counts.eligible) {
-        onMsg(`No inspected SD files are ready for restoration. ${skipped}`);
+        onMsg(`No interlaced files are ready for restoration. ${skipped}`);
         return;
       }
       if (!window.confirm([
-        `Restore ${counts.eligible} SD files from ${summary.showTitle} with ${restorationLabels[preset]}?`,
+        `Restore ${counts.eligible} interlaced files from ${summary.showTitle} with ${restorationLabels[preset]} in ${counts.codec.toUpperCase()}?`,
         skipped,
         "This run covers current files only. Each full copy goes to Review. Check free space before you start.",
       ].join("\n\n"))) return;
+      scanning.current = false;
       const result = await request(false);
       onMsg(`Queued ${result.queued} files for restoration with preset ${preset}. Skipped ${result.skipped} episodes. Another ${result.shared} episodes share a file already counted.`);
       if (open) await refreshLoaded();
     } catch (cause) {
       onMsg(cause instanceof Error ? cause.message : "Could not queue the series.");
     } finally {
+      scanning.current = false;
       setRestoring(false);
     }
   }
@@ -388,15 +400,18 @@ function SeriesGroup({
         </button>
         <Tip label="Optimize all episodes">Queues that show without expanding it.</Tip>
         <div className="flex max-w-full flex-wrap items-center gap-2">
-          <select aria-label={`DVD restoration preset for ${summary.showTitle}`} className="max-w-full" disabled={restoring}
+          <select aria-label={`Restoration preset for ${summary.showTitle}`} className="max-w-full" disabled={restoring}
             value={preset} onChange={(event) => {
               if (isRestoration(event.target.value)) setPreset(event.target.value);
             }}>
             {Object.entries(restorationLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select>
           <button className="btn" type="button" disabled={restoring} onClick={() => void restoreSeries()}>
-            Restore series
+            {restoring ? (remaining == null ? "Checking video…" : `Checking ${remaining} remaining…`) : "Restore series"}
           </button>
+          {restoring && scanning.current && (
+            <button type="button" className="btn" onClick={() => { scanning.current = false; }}>Stop scan</button>
+          )}
         </div>
         <button
           className="btn-secondary danger whitespace-nowrap"

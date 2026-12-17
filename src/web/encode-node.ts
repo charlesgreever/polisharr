@@ -1,13 +1,13 @@
-import { isRestoration, supportsRestoration, type Restoration } from "../restoration.ts";
+import { isRestoration, supportsRestoration, restorationNeed, type RestorationNeed } from "../restoration.ts";
 import type { ClusterNode } from "./api";
 
-export type EncodeNeed = Restoration | "copy" | "hevc" | "av1";
+export type EncodeNeed = RestorationNeed | "copy" | "hevc" | "av1";
 
 export const ANY_OPEN_NODE_ID = "any";
 
 export function encodeNeedFromPlan(plan: { video?: { kind?: string; codec?: string; restoration?: string } } | null | undefined): EncodeNeed {
   if (!plan?.video || plan.video.kind === "copy") return "copy";
-  if (isRestoration(plan.video.restoration)) return plan.video.restoration;
+  if (isRestoration(plan.video.restoration)) return restorationNeed(plan.video.restoration, plan.video.codec === "av1" ? "av1" : "hevc");
   return plan.video.codec === "av1" ? "av1" : "hevc";
 }
 
@@ -18,7 +18,7 @@ export function encodeNeedFromAfterCodec(codec: string | null | undefined): Enco
 }
 
 export function nodeCanEncode(node: ClusterNode, need: EncodeNeed): boolean {
-  if (isRestoration(need)) return supportsRestoration(node.hardware, need);
+  if (typeof need === "object") return supportsRestoration(node.hardware, need);
   if (need === "copy") return true;
   if (node.hardware.backend === "none") return false;
   if (need === "av1") return node.hardware.av1 === true;

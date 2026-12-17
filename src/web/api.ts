@@ -54,6 +54,8 @@ export const api = {
     pgsOcr?: { available?: boolean };
     playback?: PlaybackTitleSummary;
   }>(`/api/library/items/${id}`),
+  scanInterlace: (id: string) => req<{ result: import("../restoration").InterlaceResult }>(
+    `/api/library/items/${encodeURIComponent(id)}/interlace`, { method: "POST" }),
   previewPlan: async (id: string, draft: Record<string, unknown>) => {
     const res = await fetch(`/api/library/items/${id}/plan`, {
       method: "POST",
@@ -180,7 +182,8 @@ export const api = {
       { method: "POST", body: JSON.stringify({ audioMix }) },
     ),
   restoreSeries: (instanceId: string, seriesId: number, preset: import("../restoration").Restoration, preview: boolean) =>
-    req<{ eligible: number; queued: number; skipped: number; shared: number; busy: number }>(
+    req<{ eligible: number; queued: number; skipped: number; shared: number; busy: number;
+      codec: "hevc" | "av1"; pending: number; progressive: number; inconclusive: number; failed: number }>(
       `/api/library/series/${encodeURIComponent(instanceId)}/${seriesId}/restore`, {
         method: "POST",
         body: JSON.stringify({ preset, preview }),

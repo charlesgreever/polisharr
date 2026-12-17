@@ -1,4 +1,4 @@
-import { isRestoration, restorationLabels, type Restoration } from "../restoration.ts";
+import { restorationNeed, restorationLabels, type RestorationNeed } from "../restoration.ts";
 import { randomUUID } from "node:crypto";
 import { access } from "node:fs/promises";
 import type { Store } from "./store.ts";
@@ -215,9 +215,9 @@ export class JobService {
     return { id };
   }
 
-  restorationAvailable(preset: Restoration, id?: string | null): boolean {
+  restorationAvailable(need: RestorationNeed, id?: string | null): boolean {
     return this.opts.store.listNodes().some((node) =>
-      (!id || node.id === id) && node.enabled && nodeIsOnline(node.lastSeen, this.now()) && nodeCanEncode(node, preset));
+      (!id || node.id === id) && node.enabled && nodeIsOnline(node.lastSeen, this.now()) && nodeCanEncode(node, need));
   }
 
   enqueueCustom(
@@ -254,9 +254,9 @@ export class JobService {
     if (busy) return busy;
     const options = typeof runNowOrOpts === "boolean" ? { runNow: runNowOrOpts } : runNowOrOpts;
     const need = encodeNeedFromPlan(plan);
-    const requested = options.assignedNodeId || (isRestoration(need) ? "any" : undefined);
+    const requested = options.assignedNodeId || (typeof need === "object" ? "any" : undefined);
     const assignedNodeId = this.assignedNodeId(requested);
-    if (isRestoration(need) && !this.restorationAvailable(need, assignedNodeId)) {
+    if (typeof need === "object" && !this.restorationAvailable(need, assignedNodeId)) {
       return { error: restorationUnavailable(need), status: 400 };
     }
     if (assignedNodeId) {
@@ -279,7 +279,7 @@ export class JobService {
       writeMode: plan.writeMode,
       promoteError: null,
       plan,
-      assignedNodeId: isRestoration(need) ? assignedNodeId : this.pinLeastLoadedNode(plan, assignedNodeId),
+      assignedNodeId: typeof need === "object" ? assignedNodeId : this.pinLeastLoadedNode(plan, assignedNodeId),
     });
     return { id };
   }
@@ -1188,8 +1188,8 @@ export class JobService {
       ? previous.video.bitDepth
       : 8;
     const restoration = previous && previous.video.kind !== "copy" ? previous.video.restoration : undefined;
-    if (restoration && !this.restorationAvailable(restoration)) {
-      return { error: restorationUnavailable(restoration), status: 400 };
+    if (restoration && !this.restorationAvailable(restorationNeed(restoration, codec))) {
+      return { error: restorationUnavailable(restorationNeed(restoration, codec)), status: 400 };
     }
     const discarded = await this.discard(reviewId);
     if ("error" in discarded) return discarded;
@@ -1225,8 +1225,8 @@ export class JobService {
       return { error: ENCODE_AGAIN_JOB_GONE, status: 409 };
     }
     if (!(await fileExists(item.path))) return { error: LIBRARY_SOURCE_GONE, status: 409 };
-    if (plan.video.kind !== "copy" && plan.video.restoration && !this.restorationAvailable(plan.video.restoration)) {
-      return { error: restorationUnavailable(plan.video.restoration), status: 400 };
+    if (plan.video.kind !== "copy" && plan.video.restoration && !this.restorationAvailable(restorationNeed(plan.video.restoration, plan.video.codec))) {
+      return { error: restorationUnavailable(restorationNeed(plan.video.restoration, plan.video.codec)), status: 400 };
     }
     const sourceRemains = await fileExists(review.sourcePath);
     if (!sourceRemains && filePathsEqual(review.sourcePath, item.path)) {
@@ -1501,8 +1501,8 @@ function appendWarning(current: string | null, next: string | null): string | nu
   return `${current} ${next}`;
 }
 
-export function restorationUnavailable(preset: Restoration) {
+export function restorationUnavailable({ preset, codec }: RestorationNeed) {
   return preset === "06"
-    ? "Preset 06 needs an online NVIDIA node with the AI restoration helper."
-    : "Preset 03 needs an online encode node with DVD restoration support.";
+    ? `Preset 06 needs an online NVIDIA node with the AI restoration helper and ${codec.toUpperCase()} encoding.`
+    : `Preset 03 needs an online node with DVD restoration and ${codec.toUpperCase()} encoding.`;
 }

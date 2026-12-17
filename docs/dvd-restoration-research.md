@@ -26,9 +26,17 @@ Look for a repeating pattern of duplicated fields and consistent field order. Tr
 
 For an original DVD transfer, restore motion first. Then [scale using the display aspect ratio](https://ffmpeg.org/ffmpeg-filters.html#scale). A 4:3 picture at 1080 lines occupies 1440 square pixels across. Preserve existing black side bars when they already fill a 1920×1080 frame. Avoid stretching the active picture to widescreen.
 
+## How Polisharr Checks for Interlacing
+
+Polisharr uses FFmpeg’s `idet` filter on the selected video stream at 15%, 50% and 85% of the running time. For clips under 20 seconds it starts at the beginning. Each sample requests 96 frames. The detector works on the original image at any resolution.
+
+The scan requires at least 24 observations. It considers the file interlaced when at least 12 frames and 20% of all observations show interlacing. Consistent field flags on at least 80% of frames also qualify when fewer than 20% look progressive. If at least half the observations look progressive and fewer than 5% show interlacing, Polisharr classifies the file as progressive. Other results remain inconclusive.
+
+These thresholds are estimates. A short sample can miss combing in another scene, and a previous upscale can blend both fields. Check the restored copy in Review.
+
 ## Polisharr Custom Plans
 
-Both presets run BWDIF in `send_frame` mode. Each source frame yields one output frame. This keeps the original timing and can lose motion detail in true interlaced footage. The final [Lanczos scale](https://ffmpeg.org/ffmpeg-scaler.html) calculates an even width from the display aspect ratio.
+Both presets run BWDIF in `send_frame` mode. Each source frame yields one output frame. This keeps the original timing and can lose motion detail in true interlaced footage. For smaller pictures the final [Lanczos scale](https://ffmpeg.org/ffmpeg-scaler.html) calculates an even width from the display aspect ratio. HD and UHD sources at or above the output dimensions keep their size. Both presets use the selected hardware codec directly.
 
 **03** goes directly from BWDIF to the final scale. **06** first doubles the resolution with [FSRCNN x2](https://github.com/Saafke/FSRCNN_Tensorflow). The network processes brightness on the NVIDIA GPU. Bicubic interpolation expands the color planes. The helper streams timestamped frames to FFmpeg, which copies the other tracks from the source.
 

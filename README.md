@@ -117,14 +117,16 @@ Add stereo on a row still works for one episode. Queue still writes a sidecar. K
 
 ## DVD Restoration
 
-For one file, open the title and choose **DVD restoration** under **Video**. For a whole show, open **Series**, choose a preset beside **Restore series**, then click that button. Check the file count and available space before confirming. This run includes current episodes with or without suggestions. New imports keep their normal settings.
+Open a title and click **Check for interlacing** under **Video**. Polisharr samples the picture even if the file says it is progressive. When it finds interlacing, choose a preset.
+
+For a whole show, choose a preset on **Series** and click **Restore series**. Polisharr checks the current episodes in small batches. You can stop the scan before it finishes. Check the eligible count, output codec and free space before confirming. New imports keep their normal settings.
 
 - **03** uses BWDIF to remove comb-like lines on moving edges, then scales the picture with Lanczos.
-- **06** uses the same deinterlacing step, then runs [FSRCNN](https://github.com/Saafke/FSRCNN_Tensorflow) on an NVIDIA GPU before the final scale. The Docker image includes the model. The node needs CUDA compute and NVENC video access.
+- **06** uses the same deinterlacing step and runs [FSRCNN](https://github.com/Saafke/FSRCNN_Tensorflow) before the final scale. The Docker image includes the model. This preset needs even video dimensions and an NVIDIA GPU with CUDA and NVENC.
 
-Both presets preserve the source frame rate and picture shape. A 4:3 picture becomes 1440×1080. Polisharr encodes 10-bit HEVC at quality 18. Series restoration keeps the audio and subtitle tracks and processes shared episode files once.
+Both presets encode once at 10-bit quality 18. Polisharr uses the movie or series encode target when you set one. Otherwise it uses the Movies or TV target in Settings. If you choose AV1, a single online node must support both AV1 and the preset. Polisharr preserves timing, scales smaller pictures to 1080 lines and keeps the dimensions of videos already at least 1920 pixels wide or 1080 lines tall.
 
-Polisharr accepts inspected standard-definition SDR files up to 1024×576. Preset 06 needs even dimensions. Series runs skip disc images, exclusions, files with errors, active jobs and files awaiting Review. An earlier HD conversion can already have blended the fields together. Use the SD transfer where available.
+Polisharr checks inspected SDR files at any resolution. It skips progressive video, uncertain results, scan failures and disc images. Series runs also skip exclusions, active jobs and files awaiting Review. They keep audio and subtitles and count shared episode files once.
 
 Each full copy goes to **Review**, even with direct write enabled. Compare motion and fine detail before choosing **Keep**. Deinterlacing can soften progressive video. See [Restoring DVD Transfers](docs/dvd-restoration-research.md) for details.
 

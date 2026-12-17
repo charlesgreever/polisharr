@@ -40,12 +40,16 @@ describe("cluster node identity", () => {
     const intel = { hardware: parseHardwareInfo({ backend: "vaapi", restoration: "03" }) };
     const ai = { hardware: parseHardwareInfo({ backend: "cuda", restoration: "06" }) };
     const need = encodeNeedFromPlan({ video: { kind: "quality", codec: "hevc", restoration: "06" } });
-    expect(nodeCanEncode(legacy, "03")).toBe(false);
+    expect(nodeCanEncode(legacy, { preset: "03", codec: "hevc" })).toBe(false);
     expect(nodeCanEncode(legacy, need)).toBe(false);
-    expect(nodeCanEncode(intel, "03")).toBe(true);
+    expect(nodeCanEncode(intel, { preset: "03", codec: "hevc" })).toBe(true);
     expect(nodeCanEncode(intel, need)).toBe(false);
-    expect(nodeCanEncode(ai, "03")).toBe(true);
+    expect(nodeCanEncode(ai, { preset: "03", codec: "hevc" })).toBe(true);
     expect(nodeCanEncode(ai, need)).toBe(true);
+    const av1 = encodeNeedFromPlan({ video: { kind: "quality", codec: "av1", restoration: "06" } });
+    expect(nodeCanEncode(ai, av1)).toBe(false);
+    expect(nodeCanEncode({ hardware: { ...intel.hardware, av1: true } }, av1)).toBe(false);
+    expect(nodeCanEncode({ hardware: { ...ai.hardware, av1: true } }, av1)).toBe(true);
   });
 
   it("parses a stored hardware probe without inventing CUDA", () => {

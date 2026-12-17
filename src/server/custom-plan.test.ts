@@ -82,9 +82,25 @@ describe("custom plan validation", () => {
     expect(check({ video: { mode: "copy", restoration: "03" }, subtitles: [{ index: 3, action: "remove" }] }, dvd).ok).toBe(false);
     expect(check({ video, writeMode: "direct" }, dvd).ok).toBe(false);
     expect(check({ video: { ...video, codec: "av1" } }, dvd).ok).toBe(false);
-    expect(check({ video }).ok).toBe(false);
+    expect(check({ video }).ok).toBe(true);
     expect(check({ video }, { report: { ...dvd.report, hdr: "hdr10" } }).ok).toBe(false);
     expect(check({ video: JSON.parse('{"mode":"quality","quality":22,"restoration":"other"}') }, dvd).ok).toBe(false);
+  });
+
+  it.each(["03", "06"] as const)("encodes preset %s directly to AV1 and keeps UHD resolution", (restoration) => {
+    const input = report({ width: 3840, height: 2160 });
+    const result = check({ video: { mode: "quality", quality: 18, codec: "av1", restoration } },
+      { report: input, hardware: { ...hw, av1: true } });
+    if (!result.ok) throw new Error(result.errors[0].message);
+    const args = encodeArgs(movie.path, "result.mkv", {
+      plan: result.plan, report: input, backend: "cuda", sourcePath: movie.path, reviewDir: "/review",
+      target: "hevc", ffmpeg: "ffmpeg", ffprobe: "ffprobe", mkvmerge: "mkvmerge", conservative: false,
+    });
+    expect(args.filter((arg) => arg === "-c:v")).toHaveLength(1);
+    expect(args).toContain("av1_nvenc");
+    expect(args).not.toContain("hevc_nvenc");
+    expect(args).toContain("demux");
+    expect(args[args.indexOf("-vf") + 1]).toContain("h=2160");
   });
 
   it.each([

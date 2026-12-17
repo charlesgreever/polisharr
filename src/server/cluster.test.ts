@@ -46,6 +46,9 @@ describe("cluster node identity", () => {
     expect(nodeCanEncode(intel, need)).toBe(false);
     expect(nodeCanEncode(ai, { preset: "03", codec: "hevc" })).toBe(true);
     expect(nodeCanEncode(ai, need)).toBe(true);
+    const upscale = encodeNeedFromPlan({ video: { kind: "quality", codec: "hevc", restoration: "06", restorationMode: "upscale" } });
+    expect(nodeCanEncode(ai, upscale)).toBe(false);
+    expect(nodeCanEncode({ hardware: parseHardwareInfo({ backend: "cuda", restoration: "06", upscaleOnly: true }) }, upscale)).toBe(true);
     const av1 = encodeNeedFromPlan({ video: { kind: "quality", codec: "av1", restoration: "06" } });
     expect(nodeCanEncode(ai, av1)).toBe(false);
     expect(nodeCanEncode({ hardware: { ...intel.hardware, av1: true } }, av1)).toBe(false);

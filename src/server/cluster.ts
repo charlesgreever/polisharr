@@ -55,6 +55,7 @@ export function parseHardwareInfo(value: unknown): HardwareInfo {
     av1: raw.av1 === true,
     reason: typeof raw.reason === "string" ? raw.reason : backend === "none" ? "No hardware encoder is visible." : null,
     vaapiDevice: typeof raw.vaapiDevice === "string" ? raw.vaapiDevice : raw.vaapiDevice === null ? null : undefined,
+    upscaleOnly: raw.upscaleOnly === true ? true : undefined,
     restoration: isRestoration(raw.restoration) ? raw.restoration : undefined,
     gpuName: typeof raw.gpuName === "string" ? raw.gpuName : raw.gpuName === null ? null : undefined,
     qsv: raw.qsv === true,
@@ -134,9 +135,9 @@ export function pickOpenEncodeNode(
   return capable[0] ? { id: capable[0].id, name: capable[0].name } : null;
 }
 
-export function encodeNeedFromPlan(plan: { video?: { kind?: string; codec?: string; restoration?: string } } | null | undefined): EncodeNeed {
+export function encodeNeedFromPlan(plan: { video?: { kind?: string; codec?: string; restoration?: string; restorationMode?: string } } | null | undefined): EncodeNeed {
   if (!plan?.video || plan.video.kind === "copy") return "copy";
-  if (isRestoration(plan.video.restoration)) return restorationNeed(plan.video.restoration, plan.video.codec === "av1" ? "av1" : "hevc");
+  if (isRestoration(plan.video.restoration)) return restorationNeed(plan.video.restoration, plan.video.codec === "av1" ? "av1" : "hevc", plan.video.restorationMode);
   return plan.video.codec === "av1" ? "av1" : "hevc";
 }
 

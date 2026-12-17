@@ -295,7 +295,7 @@ export function detectHardware(ffmpeg = "ffmpeg", devices: () => EncodeDevices =
       const info = chooseBackend(parseEncoders(`${stdout}\n${stderr}`), devices());
       const dir = process.env.POLISHARR_FSRCNN_DIR;
       const ai = info.backend === "cuda" && dir && await (aiProbe ??= probeRestoration(dir));
-      return { ...info, restoration: ai ? "06" : "03", gpuName: await probeGpuName() };
+      return { ...info, upscaleOnly: true, restoration: ai ? "06" : "03", gpuName: await probeGpuName() };
     } catch (error) {
       return {
         backend: "none",

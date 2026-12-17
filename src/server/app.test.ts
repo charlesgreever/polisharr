@@ -220,10 +220,13 @@ describe("public HTTP behavior", () => {
     expect((await post({ preset, preview: true })).status).toBe(400);
     store.upsertNode({ ...local, hardware: { ...local.hardware, restoration: "06", av1: true } });
     expect((await post({ preset })).status).toBe(400);
-    expect(await (await post({ preset, preview: true })).json()).toMatchObject({ eligible: 2, queued: 0, shared: 1, skipped: 3, progressive: 1, codec: "av1" });
+    expect(await (await post({ preset, depth: "deep", preview: true })).json()).toMatchObject({ pending: 1, queued: 0 });
+    expect((await post({ preset, depth: "deep", preview: false })).status).toBe(409);
+    expect(await (await post({ preset, depth: "deep", preview: true })).json()).toMatchObject({ pending: 0, eligible: 2, queued: 0, shared: 1, skipped: 3, progressive: 1, codec: "av1" });
     expect(store.listJobs()).toHaveLength(0);
-    expect(await (await post({ preset, preview: false })).json()).toMatchObject({ queued: 2 });
-    expect(await (await post({ preset, preview: false })).json()).toMatchObject({ queued: 0, busy: 2 });
+    expect(await (await post({ preset, depth: "deep", preview: false })).json()).toMatchObject({ queued: 2 });
+    expect(await (await post({ preset, depth: "deep", preview: false })).json()).toMatchObject({ queued: 0, busy: 2 });
+    expect(probe).toHaveBeenCalledWith("/show/4.mkv", expect.anything(), "deep");
     expect(probe).toHaveBeenCalledTimes(3);
     expect(store.listJobs().map((job) => job.itemId).sort()).toEqual(["part-1", "part-4"]);
     for (const job of store.listJobs()) {
@@ -235,7 +238,7 @@ describe("public HTTP behavior", () => {
   });
 
   it("scans SD and HD titles, rejects progressive sources and uses the movie override for restoration", async () => {
-    const ctx = await setup({ scanInterlace: async (path) => path.includes("clean") ? "progressive" : "interlaced" });
+    const ctx = await setup({ scanInterlace: async (path, _report, depth) => depth !== "deep" || path.includes("clean") ? "progressive" : "interlaced" });
     apps.push(ctx);
     const headers = await readyToQueue(ctx);
     const { store } = ctx;
@@ -250,14 +253,18 @@ describe("public HTTP behavior", () => {
         streams: [{ codec_type: "video", codec_name: "h264", width: height === 480 ? 720 : 1920, height, index: 0 },
           { codec_type: "audio", codec_name: "aac", channels: 2, index: 1 }],
       }));
-      const post = (action: string) => ctx.app.app.request(`/api/library/items/${id}/${action}`, {
+      const post = (action: string, depth = "deep") => ctx.app.app.request(`/api/library/items/${id}/${action}`, {
         method: "POST", headers,
-        body: JSON.stringify({ draft: { video: { mode: "quality", quality: 18, codec: "hevc", restoration: "03" } } }),
+        body: JSON.stringify({ depth, draft: { video: { mode: "quality", quality: 18, codec: "hevc", restoration: "03", scanDepth: depth } } }),
       });
+      expect((await post("interlace", "unknown")).status).toBe(400);
+      expect(await (await post("interlace", "quick")).json()).toMatchObject({ result: "progressive" });
+      expect((await post("queue")).status).toBe(400);
       expect(await (await post("interlace")).json()).toMatchObject({ result: id === "clean" ? "progressive" : "interlaced" });
       if (id === "clean") {
         expect((await post("queue")).status).toBe(400);
       } else {
+        expect((await post("queue", "quick")).status).toBe(400);
         for (const action of ["plan", "queue"]) {
           expect(await (await post(action)).json()).toMatchObject({ plan: { video: { codec: "av1", restoration: "03" } } });
         }
@@ -299,6 +306,49 @@ describe("public HTTP behavior", () => {
     expect(await (await post(true)).json()).toMatchObject({ pending: 0, eligible: 3, failed: 1, inconclusive: 1 });
     expect(await (await post(false)).json()).toMatchObject({ queued: 3 });
     expect(probe).toHaveBeenCalledTimes(5);
+  });
+
+  it.each(["force", "upscale"] as const)("queues %s without scanning and preserves Review and codec rules", async (mode) => {
+    const probe = vi.fn(async () => "progressive" as const);
+    const ctx = await setup({ scanInterlace: probe });
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    const { store } = ctx;
+    store.saveSettings({ ...store.getSettings(), writeMode: "direct", tvVideoTarget: "av1" });
+    const node = store.getNode(store.localNodeId())!;
+    store.upsertNode({ ...node, hardware: { ...node.hardware, av1: true, restoration: "06", upscaleOnly: true } });
+    for (const [id, height] of [["sd", 480], ["hd", 1080], ["single", 576]] as const) {
+      const path = `/show/${id}.mkv`;
+      seedSuggestion(ctx, { id, path, title: "Show", type: "episode", season: 1, episode: height, arrId: height, savings: null });
+      store.saveInspection(id, parseFfprobe(path, 1000, {
+        format: { duration: "3600" },
+        streams: [
+          { codec_type: "video", codec_name: "h264", width: height === 1080 ? 1920 : 720, height, index: 0 },
+          { codec_type: "audio", codec_name: "aac", channels: 2, index: 1 },
+        ],
+      }));
+    }
+    const request = (path: string, body: unknown) => ctx.app.app.request("/api/library/" + path, {
+      method: "POST", headers, body: JSON.stringify(body),
+    });
+    const single = (id: string, restorationMode: string, writeMode = "sidecar") => request(`items/${id}/queue`, {
+      draft: { video: { mode: "quality", quality: 18, restoration: "03", restorationMode }, writeMode },
+    });
+    expect((await single("single", "unsupported")).status).toBe(400);
+    expect((await single("single", mode, "direct")).status).toBe(400);
+    expect((await single("hd", "upscale")).status).toBe(400);
+    expect((await single("single", mode)).status).toBe(200);
+    const series = (preview: boolean, value: string = mode) =>
+      request("series/radarr-a/1/restore", { preset: "06", mode: value, preview });
+    expect((await series(true, "unsupported")).status).toBe(400);
+    const count = mode === "upscale" ? 1 : 2;
+    expect(await (await series(true)).json()).toMatchObject({ eligible: count, busy: 1, pending: 0, queued: 0 });
+    expect(await (await series(false)).json()).toMatchObject({ queued: count });
+    expect(await (await series(false)).json()).toMatchObject({ queued: 0 });
+    expect(probe).not.toHaveBeenCalled();
+    for (const job of store.listJobs()) {
+      expect(job.plan).toMatchObject({ video: { codec: "av1", restorationMode: mode }, writeMode: "sidecar", writeModeLocked: true });
+    }
   });
 
   it("boots health without secrets", async () => {

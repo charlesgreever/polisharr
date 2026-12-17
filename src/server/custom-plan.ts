@@ -1,4 +1,4 @@
-import { restorationHeight, restorationLabels, restorationOptions } from "../restoration.ts";
+import { isRestorationMode, isScanDepth, restorationHeight, restorationLabels, restorationOptions } from "../restoration.ts";
 import { isIsoPath, isUntaggedLanguage } from "./inspect.ts";
 import { languageDisplayName } from "./language-id.ts";
 import { is4k, sizeCategory } from "./suggest.ts";
@@ -37,7 +37,16 @@ export function validateCustomPlan(input: CustomPlanInput): CustomPlanResult {
   const iso = isIsoPath(item.path);
   const videoDraft = draft.video ?? { mode: "copy" as const };
   const restoration = videoDraft.restoration;
+  if (videoDraft.restorationMode !== undefined && (!restoration || !isRestorationMode(videoDraft.restorationMode))) {
+    errors.push({ field: "video.restorationMode", message: "Choose a valid restoration preset and mode." });
+  }
+  if (videoDraft.scanDepth !== undefined && !isScanDepth(videoDraft.scanDepth)) {
+    errors.push({ field: "video.scanDepth", message: "Choose a quick or deep scan." });
+  }
   if (restoration !== undefined) {
+    if (videoDraft.restorationMode === "upscale" && restorationHeight(report) <= report.height) {
+      errors.push({ field: "video.restorationMode", message: "Upscale only requires a picture smaller than 1080p." });
+    }
     if (videoDraft.mode !== "quality" && videoDraft.mode !== "size") {
       errors.push({ field: "video.mode", message: "Choose a file size or encoder quality to restore video." });
     }
@@ -66,6 +75,7 @@ export function validateCustomPlan(input: CustomPlanInput): CustomPlanResult {
 
   if (video.kind !== "copy" && restoration) {
     video.restoration = restoration;
+    video.restorationMode = videoDraft.restorationMode ?? "auto";
     video.bitDepth = 10;
   }
 
@@ -250,7 +260,11 @@ function planReasons(input: {
     if (input.video.downscale1080p) reasons.push("Downscale 4K video to 1080p.");
   }
   if (input.video.kind !== "copy" && input.video.restoration) {
-    reasons.push(`${restorationLabels[input.video.restoration]} at ${restorationHeight(input.report)}p. Compare motion and fine detail in Review before you keep the file.`);
+    const label = input.video.restorationMode === "upscale"
+      ? `Upscale only with preset ${input.video.restoration} without deinterlacing`
+      : restorationLabels[input.video.restoration];
+    if (input.video.restorationMode === "force") reasons.push("Forced deinterlacing can soften progressive video.");
+    reasons.push(`${label} at ${restorationHeight(input.report)}p. Compare motion and fine detail in Review before you keep the file.`);
   }
   for (const op of input.audio) {
     const track = input.report.audio.find((t) => t.index === op.index);

@@ -65,12 +65,8 @@ def upscale(frame, layers):
     return out
 
 
-def deinterlace(source, video):
+def deinterlace(first, frames):
     # Some decoders expose the pixel format only after decoding the first frame.
-    frames = source.decode(video)
-    first = next(frames, None)
-    if first is None:
-        raise ValueError("The video has no readable frames.")
     graph = av.filter.Graph()
     graph.link_nodes(graph.add_buffer(template=first),
                      graph.add("bwdif", "mode=send_frame:parity=auto:deint=all"),
@@ -92,13 +88,18 @@ def deinterlace(source, video):
 
 
 @torch.inference_mode()
-def process(path, index, command):
+def process(path, index, command, upscale_only):
     torch.set_num_threads(2)
     layers = load_model()
     with av.open(path) as source:
         video = source.streams[int(index)] if index else source.streams.video[0]
         if min(video.width, video.height) < 16 or video.width % 2 or video.height % 2:
             raise ValueError("FSRCNN requires even video dimensions of at least 16 pixels.")
+        frames = source.decode(video)
+        first = next(frames, None)
+        if first is None:
+            raise ValueError("The video has no readable frames.")
+        frames = chain((first,), frames) if upscale_only else deinterlace(first, frames)
         # NUT carries the original timestamps, including variable frame durations.
         # Raw NUT video can lose anamorphic pixel geometry between libraries.
         sar = video.sample_aspect_ratio or 1
@@ -111,7 +112,7 @@ def process(path, index, command):
                 stream.width, stream.height = video.width * 2, video.height * 2
                 stream.pix_fmt = "yuv420p10le"
                 stream.codec_context.time_base = video.time_base
-                for frame in deinterlace(source, video):
+                for frame in frames:
                     mux.mux(stream.encode(upscale(frame, layers)))
                 mux.mux(stream.encode(None))
             encoder.stdin.close()
@@ -130,4 +131,8 @@ if __name__ == "__main__":
         sample.pts, sample.time_base = 0, Fraction(1, 1000)
         upscale(sample, load_model())
     else:
-        process(sys.argv[1], sys.argv[2], sys.argv[3:])
+        args = sys.argv[1:]
+        upscale_only = args[0] == "--upscale-only"
+        if upscale_only:
+            args = args[1:]
+        process(args[0], args[1], args[2:], upscale_only)

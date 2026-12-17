@@ -1188,14 +1188,15 @@ export class JobService {
       ? previous.video.bitDepth
       : 8;
     const restoration = previous && previous.video.kind !== "copy" ? previous.video.restoration : undefined;
-    if (restoration && !this.restorationAvailable(restorationNeed(restoration, codec))) {
-      return { error: restorationUnavailable(restorationNeed(restoration, codec)), status: 400 };
+    const restorationMode = previous && previous.video.kind !== "copy" ? previous.video.restorationMode : undefined;
+    if (restoration && !this.restorationAvailable(restorationNeed(restoration, codec, restorationMode))) {
+      return { error: restorationUnavailable(restorationNeed(restoration, codec, restorationMode)), status: 400 };
     }
     const discarded = await this.discard(reviewId);
     if ("error" in discarded) return discarded;
     return this.enqueueCustom(item.id, {
       origin: "custom",
-      video: { kind: "size", codec, targetBytes, downscale1080p, bitDepth, restoration },
+      video: { kind: "size", codec, targetBytes, downscale1080p, bitDepth, restoration, restorationMode },
       audio: previous?.audio ?? [],
       subtitles: previous?.subtitles ?? [],
       container: "mkv",
@@ -1225,8 +1226,8 @@ export class JobService {
       return { error: ENCODE_AGAIN_JOB_GONE, status: 409 };
     }
     if (!(await fileExists(item.path))) return { error: LIBRARY_SOURCE_GONE, status: 409 };
-    if (plan.video.kind !== "copy" && plan.video.restoration && !this.restorationAvailable(restorationNeed(plan.video.restoration, plan.video.codec))) {
-      return { error: restorationUnavailable(restorationNeed(plan.video.restoration, plan.video.codec)), status: 400 };
+    if (plan.video.kind !== "copy" && plan.video.restoration && !this.restorationAvailable(restorationNeed(plan.video.restoration, plan.video.codec, plan.video.restorationMode))) {
+      return { error: restorationUnavailable(restorationNeed(plan.video.restoration, plan.video.codec, plan.video.restorationMode)), status: 400 };
     }
     const sourceRemains = await fileExists(review.sourcePath);
     if (!sourceRemains && filePathsEqual(review.sourcePath, item.path)) {
@@ -1501,7 +1502,8 @@ function appendWarning(current: string | null, next: string | null): string | nu
   return `${current} ${next}`;
 }
 
-export function restorationUnavailable({ preset, codec }: RestorationNeed) {
+export function restorationUnavailable({ preset, codec, upscaleOnly }: RestorationNeed) {
+  if (upscaleOnly) return `No online node supports upscale only with preset ${preset} and ${codec.toUpperCase()} encoding.`;
   return preset === "06"
     ? `Preset 06 needs an online NVIDIA node with the AI restoration helper and ${codec.toUpperCase()} encoding.`
     : `Preset 03 needs an online node with DVD restoration and ${codec.toUpperCase()} encoding.`;

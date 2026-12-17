@@ -5,9 +5,12 @@ export type EncodeNeed = RestorationNeed | "copy" | "hevc" | "av1";
 
 export const ANY_OPEN_NODE_ID = "any";
 
-export function encodeNeedFromPlan(plan: { video?: { kind?: string; codec?: string; restoration?: string } } | null | undefined): EncodeNeed {
+export function encodeNeedFromPlan(plan: { video?: { kind?: string; codec?: string; restoration?: string; restorationMode?: string } } | null | undefined): EncodeNeed {
   if (!plan?.video || plan.video.kind === "copy") return "copy";
-  if (isRestoration(plan.video.restoration)) return restorationNeed(plan.video.restoration, plan.video.codec === "av1" ? "av1" : "hevc");
+  if (isRestoration(plan.video.restoration)) {
+    return restorationNeed(plan.video.restoration, plan.video.codec === "av1" ? "av1" : "hevc",
+      plan.video.restorationMode);
+  }
   return plan.video.codec === "av1" ? "av1" : "hevc";
 }
 

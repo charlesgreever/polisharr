@@ -1,9 +1,10 @@
-import { isRestoration, restorationLabels, type Restoration } from "../../restoration";
+import { isRestoration, restorationLabels, type Restoration, type RestorationMode, type ScanDepth } from "../../restoration";
 import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, type ClusterNode, type LibraryRow, type SeriesSummary } from "../api";
 import { EncodeNodeSelect } from "../components/EncodeNodeSelect";
 import { PageHead } from "../components/Shell";
+import { forceRestorationWarning, RestorationModeSelect, restorationPresetLabel, ScanDepthSelect } from "../components/RestorationControls";
 import { RefreshLibrary } from "../components/RefreshLibrary";
 import { AudioMixSelect } from "../components/AudioMixSelect";
 import { EncodeTargetSelect } from "../components/EncodeTargetSelect";
@@ -161,43 +162,65 @@ function SeriesGroup({
   onPatch: (patch: Partial<SeriesSummary>) => void;
 }) {
   const [preset, setPreset] = useState<Restoration>("03");
-  const [restoring, setRestoring] = useState(false);
+  const [mode, setMode] = useState<RestorationMode>("auto");
+  const [depth, setDepth] = useState<ScanDepth>("quick");
+  const [restoreStatus, setRestoreStatus] = useState<"idle" | "scanning" | "preparing">("idle");
+  const restoring = restoreStatus !== "idle";
+  const scanning = restoreStatus === "scanning";
   const [remaining, setRemaining] = useState<number>();
-  const scanning = useRef(false);
-  useEffect(() => () => { scanning.current = false; }, []);
+  const previewRequest = useRef<AbortController>(undefined);
+  useEffect(() => () => previewRequest.current?.abort(), []);
 
   async function restoreSeries() {
-    setRestoring(true);
+    const controller = new AbortController();
+    previewRequest.current = controller;
+    setRestoreStatus(mode === "auto" ? "scanning" : "preparing");
     setRemaining(undefined);
-    scanning.current = true;
-    const request = (preview: boolean) => api.restoreSeries(summary.instanceId, summary.arrSeriesId, preset, preview);
+    const request = (preview: boolean, retryFailures?: boolean) => api.restoreSeries(summary.instanceId, summary.arrSeriesId,
+      { preset, preview, mode, depth, retryFailures }, preview ? controller.signal : undefined);
     try {
-      let counts = await request(true);
-      while (scanning.current && counts.pending > 0) {
+      let counts = await request(true, mode === "auto" ? true : undefined);
+      while (!controller.signal.aborted && counts.pending > 0) {
         setRemaining(counts.pending);
         counts = await request(true);
       }
-      if (!scanning.current) return;
-      const skipped = `Skipped ${counts.skipped} episodes, including ${counts.progressive} progressive, ${counts.inconclusive} inconclusive, ${counts.failed} failed scans and ${counts.busy} busy or in Review. Shared files account for ${counts.shared} additional episodes.`;
+      if (controller.signal.aborted) return;
+      setRestoreStatus("preparing");
+      const scans = mode === "auto"
+        ? ` Scans found ${counts.progressive} progressive files and ${counts.inconclusive} inconclusive files. ${counts.failed} scans failed.`
+        : "";
+      const skipped = `Skipped ${counts.skipped} episodes. ${counts.busy} files are busy or in Review. ${counts.shared} additional episodes share files already counted.${scans}`;
       if (!counts.eligible) {
-        onMsg(`No interlaced files are ready for restoration. ${skipped}`);
+        const files = mode === "auto" ? "interlaced files" : "eligible files";
+        onMsg(`No ${files} are ready for restoration. ${skipped}`);
         return;
       }
+      const action = mode === "upscale" ? "Upscale" : "Restore";
+      const files = mode === "auto" ? "interlaced files" : "files";
+      const warning = mode === "force" ? forceRestorationWarning : "";
       if (!window.confirm([
-        `Restore ${counts.eligible} interlaced files from ${summary.showTitle} with ${restorationLabels[preset]} in ${counts.codec.toUpperCase()}?`,
+        `${action} ${counts.eligible} ${files} from ${summary.showTitle} with ${restorationPresetLabel(preset, mode)} in ${counts.codec.toUpperCase()}?`,
         skipped,
+        warning,
         "This run covers current files only. Each full copy goes to Review. Check free space before you start.",
-      ].join("\n\n"))) return;
-      scanning.current = false;
+      ].filter(Boolean).join("\n\n"))) return;
       const result = await request(false);
-      onMsg(`Queued ${result.queued} files for restoration with preset ${preset}. Skipped ${result.skipped} episodes. Another ${result.shared} episodes share a file already counted.`);
+      onMsg(`Queued ${result.queued} files with preset ${preset} in ${result.codec.toUpperCase()}. Skipped ${result.skipped} episodes. ${result.shared} additional episodes share files already counted.`);
       if (open) await refreshLoaded();
     } catch (cause) {
-      onMsg(cause instanceof Error ? cause.message : "Could not queue the series.");
+      if (!controller.signal.aborted) onMsg(cause instanceof Error ? cause.message : "Could not queue the series.");
     } finally {
-      scanning.current = false;
-      setRestoring(false);
+      if (previewRequest.current === controller) {
+        setRestoreStatus("idle");
+      }
     }
+  }
+
+  function cancelScan() {
+    previewRequest.current?.abort();
+    previewRequest.current = undefined;
+    setRestoreStatus("idle");
+    onMsg("Canceled the interlace scan.");
   }
 
   const [open, setOpen] = useState(Boolean(focusId));
@@ -399,20 +422,6 @@ function SeriesGroup({
           Optimize all episodes
         </button>
         <Tip label="Optimize all episodes">Queues that show without expanding it.</Tip>
-        <div className="flex max-w-full flex-wrap items-center gap-2">
-          <select aria-label={`Restoration preset for ${summary.showTitle}`} className="max-w-full" disabled={restoring}
-            value={preset} onChange={(event) => {
-              if (isRestoration(event.target.value)) setPreset(event.target.value);
-            }}>
-            {Object.entries(restorationLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-          </select>
-          <button className="btn" type="button" disabled={restoring} onClick={() => void restoreSeries()}>
-            {restoring ? (remaining == null ? "Checking video…" : `Checking ${remaining} remaining…`) : "Restore series"}
-          </button>
-          {restoring && scanning.current && (
-            <button type="button" className="btn" onClick={() => { scanning.current = false; }}>Stop scan</button>
-          )}
-        </div>
         <button
           className="btn-secondary danger whitespace-nowrap"
           type="button"
@@ -429,6 +438,29 @@ function SeriesGroup({
           Remove this series from Sonarr
         </button>
         <Tip label="Remove this series from Sonarr">Deletes its files and stops Sonarr from keeping the show.</Tip>
+      </div>
+      <div className="space-y-2 px-3 pb-3">
+        <div className="flex max-w-full flex-wrap items-end gap-2">
+          <RestorationModeSelect mode={mode} onChange={setMode} disabled={restoring} />
+          {mode === "auto" && <ScanDepthSelect depth={depth} onChange={setDepth} disabled={restoring} />}
+          <label className="block">
+            <span className="mb-1 block text-sm font-medium text-muted">Restoration preset</span>
+            <select aria-label={`Restoration preset for ${summary.showTitle}`} className="max-w-full" disabled={restoring}
+              value={preset} onChange={(event) => {
+                if (isRestoration(event.target.value)) setPreset(event.target.value);
+              }}>
+              {Object.keys(restorationLabels).filter(isRestoration).map((id) =>
+                <option key={id} value={id}>{restorationPresetLabel(id, mode)}</option>)}
+            </select>
+          </label>
+          <button className="btn" type="button" disabled={restoring} onClick={() => void restoreSeries()}>
+            {scanning ? (remaining == null ? "Checking video…" : `Checking ${remaining} remaining…`)
+              : restoring ? "Preparing restoration…" : "Restore series"}
+          </button>
+          {scanning && <button type="button" className="btn-secondary" onClick={cancelScan}>Cancel scan</button>}
+        </div>
+        {mode === "force" && <p className="help text-warn">{forceRestorationWarning}</p>}
+        {mode === "upscale" && <p className="help">Polisharr scales eligible smaller files to 1080p without deinterlacing.</p>}
       </div>
       {open && (
         <div className="series-table-wrap">

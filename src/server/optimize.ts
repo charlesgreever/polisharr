@@ -290,7 +290,7 @@ export function resolvePlan(value: Suggestion | ExecutablePlan | undefined, writ
 
 export function shouldSkipSizeEncode(plan: ExecutablePlan, working: InspectionReport): boolean {
   if (plan.video.kind !== "size") return false;
-  if (plan.video.mustEncode !== false) return false;
+  if (plan.video.mustEncode !== false || plan.video.restorationMode === "upscale") return false;
   const durationSec = Math.max(working.durationSec, 1);
   const hours = durationSec / 3600;
   const capGbPerHour = hours > 0 ? plan.video.targetBytes / 1024 ** 3 / hours : 0;
@@ -397,7 +397,9 @@ export function ffmpegOptimizer(options: { capacity?: CapacityProbe } = {}): Opt
             const dir = process.env.POLISHARR_FSRCNN_DIR;
             if (!dir) throw new Error("Install the AI restoration helper on this node to use preset 06.");
             binary = join(dir, "bin/python");
-            args.unshift(join(dir, "fsrcnn.py"), current, String(durationReport.videoIndex ?? ""), req.ffmpeg);
+            const helperArgs = [join(dir, "fsrcnn.py")];
+            if (encodePlan.video.restorationMode === "upscale") helperArgs.push("--upscale-only");
+            args.unshift(...helperArgs, current, String(durationReport.videoIndex ?? ""), req.ffmpeg);
           }
           await run(binary, args, {
             onLog: (text) => {
@@ -965,10 +967,14 @@ export function videotoolboxQuality(cq: number): number {
   return Math.max(1, Math.min(100, Math.round(100 - cq * 1.5)));
 }
 
-function restorationFilter(mode: Restoration, report: InspectionReport, upload: boolean, tenBit: boolean): string {
+function restorationFilter(
+  preset: Restoration,
+  report: InspectionReport,
+  { deinterlace, upload, tenBit }: { deinterlace: boolean; upload: boolean; tenBit: boolean },
+): string {
   const filters: string[] = [];
-  // The AI helper deinterlaces before it doubles the picture.
-  if (mode === "03") filters.push("bwdif=mode=send_frame:parity=auto:deint=all");
+  // Preset 06 handles deinterlacing before it doubles the picture in the AI helper.
+  if (preset === "03" && deinterlace) filters.push("bwdif=mode=send_frame:parity=auto:deint=all");
   if (restorationHeight(report) === report.height) {
     filters.push(`scale=w=${report.width}:h=${report.height}:flags=lanczos`);
   } else {
@@ -987,8 +993,12 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
   const tenBit = (video && video.kind !== "copy" ? video.bitDepth : req.report.bitDepth) >= 10;
   const downscale = video?.kind !== "copy" && Boolean(video?.downscale1080p);
   const restoration = video && video.kind !== "copy" ? video.restoration : undefined;
+  const upscaleOnly = video?.kind !== "copy" && video?.restorationMode === "upscale";
   if (restoration && !restorationOptions(req.report).includes(restoration)) {
     throw new Error("The current video no longer supports this restoration option. Inspect it again before encoding.");
+  }
+  if (upscaleOnly && (!restoration || restorationHeight(req.report) <= req.report.height)) {
+    throw new Error("Upscale only requires a restoration preset that increases the video height.");
   }
   const sourceBitDepth = req.report.bitDepth;
   const nvdec = !restoration && usesNvdec(req.backend, req.report.videoCodec, sourceBitDepth);
@@ -1034,7 +1044,11 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
     args.push("-fps_mode:v", "passthrough", "-enc_time_base:v", "demux");
   }
   if (restoration) {
-    args.push("-vf", restorationFilter(restoration, req.report, qsv || req.backend === "vaapi", tenBit));
+    args.push("-vf", restorationFilter(restoration, req.report, {
+      deinterlace: !upscaleOnly,
+      upload: qsv || req.backend === "vaapi",
+      tenBit,
+    }));
   } else if (qsv) {
     const format = tenBit ? "p010le" : "nv12";
     if (qsvDecode) {

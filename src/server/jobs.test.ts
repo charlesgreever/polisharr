@@ -77,7 +77,10 @@ describe("job promotion follow-up", () => {
       store,
       optimizer: async () => {
         writeFileSync(sidecarPath, "NEW");
-        return { sidecarPath, output: { ...report, videoCodec: "hevc", sizeBytes: 3 } };
+        return { sidecarPath, videoEncoded: true, output: {
+          ...report, videoCodec: "hevc", sizeBytes: 3, durationSec: 3599, bitDepth: 10,
+          subtitles: [{ language: "eng", codec: "subrip", index: 1, title: "", untagged: false, forced: false, sdh: true }],
+        } };
       },
       hardware: async () => ({ backend: "cuda", cuda: true, vaapi: false, av1: false, reason: null }),
       tools: { ffmpeg: "ffmpeg", ffprobe: "ffprobe", mkvmerge: "mkvmerge" },
@@ -95,6 +98,16 @@ describe("job promotion follow-up", () => {
       await vi.waitFor(() => expect(readFileSync(sourcePath, "utf8")).toBe("NEW"));
       expect(store.getJob(queued.id)?.status).toBe("succeeded");
       expect(store.getJob(queued.id)?.promoteError).toMatch(/Could not list quality profiles/);
+      store.clearFinishedJobs();
+      store.saveInspection(itemId, { ...report, sizeBytes: 42, videoCodec: "av1" });
+      expect(store.historyPage(0, 1).items).toMatchObject([{
+        outcome: "kept", bytesSaved: 5, displayTitle: "Film",
+        comparison: {
+          intentOrigin: "direct",
+          before: { codec: "h264", sizeBytes: 8, durationSec: 3600, bitDepth: 8, subtitles: [] },
+          after: { codec: "hevc", sizeBytes: 3, durationSec: 3599, bitDepth: 10, subtitles: ["eng subrip SDH"], videoEncoded: true },
+        },
+      }]);
     } finally {
       jobs.stop();
       store.close();
@@ -261,7 +274,7 @@ describe("job promotion follow-up", () => {
       displayTitle: "Film",
       status: "pending",
       flagged: true,
-      flagReason: "The sidecar missed the size target or is larger than the original.",
+      flagReason: "The finished copy missed the size target or is larger than the original.",
       sourcePath,
       sidecarPath,
       source: { codec: "h264", quality: "HD", sizeBytes: 10, sizePerHourGb: 1, durationSec: 60, tracks: "" },
@@ -720,6 +733,7 @@ describe("remote worker complete", () => {
     const done = await jobs.completeRemote(queued.id, claimed[0]!.leaseToken, sidecarPath, {
       ...report,
       videoCodec: "hevc",
+      videoEncoded: true,
       sizeBytes: 3,
     });
     expect(done).toEqual({ ok: true });
@@ -727,6 +741,7 @@ describe("remote worker complete", () => {
     await vi.waitFor(() => expect(readFileSync(sourcePath, "utf8")).toBe("NEW"));
     expect(existsSync(`${sourcePath}.opt-old`)).toBe(false);
     expect(store.listReviews()).toHaveLength(0);
+    expect(store.historyPage(0, 1).items[0]?.comparison?.after).toMatchObject({ codec: "hevc", videoEncoded: true });
     expect(arrCalls.some((url) => url.includes("/command") || url.includes("/refresh") || url.includes("/movie"))).toBe(true);
     store.close();
   });
@@ -976,6 +991,7 @@ describe("truncated source file error", () => {
     const message = "The source file ends at 48 minutes. Polisharr's inspection says this title is 126 minutes. Polisharr did not offer this short copy for review.";
     expect(jobs.failRemote(queued.id, claimed[0]!.leaseToken, message)).toEqual({ ok: true });
     expect(store.getJob(queued.id)?.error).toBe(message);
+    expect(store.historyPage(0, 1).items[0]).toMatchObject({ outcome: "failed", bytesSaved: 0, error: message });
     expect(store.fileErrorReason(path)).toBe(message);
     expect(jobs.enqueue(itemId, suggestion, { writeMode: "sidecar" })).toEqual({ error: message, status: 409 });
     store.close();

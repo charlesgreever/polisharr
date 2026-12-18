@@ -4,7 +4,34 @@ function Svg(props: SVGProps<SVGSVGElement>) {
   return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" width="18" height="18" {...props} />;
 }
 
+function lineIcon(path: string) {
+  return (props?: SVGProps<SVGSVGElement>) => (
+    <Svg strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...props}><path d={path} /></Svg>
+  );
+}
+
 export const Icons = {
+  refresh: lineIcon("M20 5v5h-5M4 19v-5h5M20 10a8.2 8.2 0 0 0-15-2M4 14a8.2 8.2 0 0 0 15 2"),
+  more: lineIcon("M5 12h.6m6 0h.6m6 0h.6M5 11v2m7-2v2m7-2v2"),
+  chevron: lineIcon("m9 6 6 6-6 6"),
+  down: lineIcon("m6 9 6 6 6-6"),
+  up: lineIcon("m6 15 6-6 6 6"),
+  arrow: lineIcon("M4 12h16m-6-6 6 6-6 6"),
+  trash: lineIcon("M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"),
+  replace: lineIcon("M3 7h17l-4-4m5 14H4l4 4"),
+  sliders: lineIcon("M4 7h5m4 0h7M4 17h9m4 0h3M9 4h4v6H9zM13 14h4v6h-4z"),
+  pause: lineIcon("M8 5v14m8-14v14"),
+  play: lineIcon("M6 4v16l13-8z"),
+  stop: lineIcon("M5 5h14v14H5z"),
+  close: lineIcon("m6 6 12 12M6 18 18 6"),
+  logs: lineIcon("M4 4h16v16H4zM8 9l3 3-3 3m5 0h3"),
+  node: lineIcon("M4 4h16v6H4zM4 14h16v6H4zM8 7h.1M8 17h.1"),
+  tracks: lineIcon("M4 10v4m4-9v14m4-12v10m4-14v18m4-11v4"),
+  layers: lineIcon("m3 7 9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4"),
+  check: lineIcon("m5 12 4 4 10-10"),
+  film: lineIcon("M3 5h18v14H3zM7 5v14m10-14v14M3 10h4m10 0h4M3 14h4m10 0h4"),
+  flag: lineIcon("M5 21V4c5-4 9 4 15 0v10c-6 4-10-4-15 0"),
+  clear: lineIcon("M4 6h16M4 12h10M4 18h6m5-3 6 6m0-6-6 6"),
   home: (p?: SVGProps<SVGSVGElement>) => (
     <Svg {...p}><path d="M4 11.5 12 4l8 7.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1z" /></Svg>
   ),

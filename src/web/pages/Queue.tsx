@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { api, type ClusterNode, type JobRow } from "../api";
+import { api, formatSize, type ClusterNode, type JobRow } from "../api";
 import { EncodeNodeSelect } from "../components/EncodeNodeSelect";
 import { ANY_OPEN_NODE_ID, encodeNeedFromPlan } from "../encode-node";
-import { Card } from "../components/Card";
+import { ActionMenu, StateLabel } from "../components/ListControls";
+import { Icons } from "../components/icons";
 import { PagedListControls } from "../components/PagedListControls";
 import { PageHead } from "../components/Shell";
 import { Tip } from "../components/ui";
@@ -28,7 +29,6 @@ export function queueNodeLine(job: {
     return "Any open node";
   }
   if (!job.assignedNodeName) return null;
-  if (job.status === "running") return `On ${job.assignedNodeName}`;
   return `On ${job.assignedNodeName}`;
 }
 
@@ -40,7 +40,10 @@ export function queueWaitingStatus(job: {
   status: string;
   playbackHold?: { sentence?: string | null; detail?: string | null; observedAt?: number | null } | null;
 }): string {
+  if (job.status === "paused") return "Paused";
+  if (job.status === "held") return "Waiting for off-peak hours";
   if (job.playbackHold?.sentence) return job.playbackHold.sentence;
+  if (job.waitingReason === "offline" && job.assignedNodeName) return `${job.assignedNodeName} is offline`;
   if (job.waitingReason === "busy" && job.assignedNodeName) return `Waiting for ${job.assignedNodeName} (busy)`;
   if (job.waitingForNode && job.assignedNodeName) return `Waiting for ${job.assignedNodeName}`;
   if (job.assignedNodeId == null && !job.assignedNodeName) return "Any open node";
@@ -86,14 +89,27 @@ export function QueuePage() {
   const items = list.items;
   const [nodes, setNodes] = useState<ClusterNode[]>([]);
   const [defaultNodeId, setDefaultNodeId] = useState("");
+  const [nodeError, setNodeError] = useState(false);
   const [mutationError, setMutationError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [logs, setLogs] = useState<Record<string, string>>({});
   useEffect(() => {
-    void api.nodes().then((payload) => {
-      setNodes(payload.nodes);
-      setDefaultNodeId(payload.defaultEncodeNodeId);
-    }).catch(() => undefined);
+    let stopped = false;
+    let timer: number;
+    async function updateNodes() {
+      try {
+        const payload = await api.nodes();
+        if (stopped) return;
+        setNodes(payload.nodes);
+        setDefaultNodeId(payload.defaultEncodeNodeId);
+        setNodeError(false);
+      } catch {
+        if (!stopped) setNodeError(true);
+      } finally {
+        if (!stopped) timer = window.setTimeout(updateNodes, 8000);
+      }
+    }
+    void updateNodes();
+    return () => { stopped = true; clearTimeout(timer); };
   }, []);
   const { working, waiting, finished } = partitionQueueJobs(items);
   const waitingIds = waiting.map((job) => job.id);
@@ -119,7 +135,7 @@ export function QueuePage() {
     setMutationError("");
     try {
       await action();
-      await list.reload();
+      await list.refresh();
     } catch (cause) {
       setMutationError(cause instanceof Error ? cause.message : "Queue could not be updated.");
     } finally {
@@ -127,72 +143,91 @@ export function QueuePage() {
     }
   }
 
-  const actions = {
-    busy,
-    waitingIds,
-    logs,
-    nodes,
-    defaultNodeId,
-    onMove: moveJob,
-    onMutate: mutate,
-    onReload: list.reload,
-    onLogs: (id: string, log: string) => setLogs((current) => ({ ...current, [id]: log })),
-  };
-
+  const actions = { busy, waitingIds, nodes, defaultNodeId, onMove: moveJob, onMutate: mutate };
+  const activeCount = Math.max(0, list.total - finishedCount);
   return (
-    <section>
-      <PageHead title="Queue" />
-      <div className="mt-3 flex flex-wrap gap-2">
-        {toolbar.cancelAll && (
-          <button className="btn-secondary" type="button" disabled={busy} onClick={() => void mutate(api.cancelAll)}>
-            Cancel all
-          </button>
-        )}
-        {toolbar.clearFinished && (
-          <button className="btn-secondary" type="button" disabled={busy} onClick={() => void mutate(api.clearFinishedJobs)}>
-            Clear finished
-          </button>
-        )}
-      </div>
-      {mutationError && <p className="mt-3 text-sm text-rose-400">{mutationError}</p>}
-      {items.length === 0 && list.loading && <div className="empty">Loading queue…</div>}
-      {items.length === 0 && !list.loading && !list.error && <div className="empty">The queue is idle. Approve a suggestion to add work.</div>}
-      {working.length > 0 && (
-        <div className="mt-5 space-y-3">
-          <h2 className="flex items-center gap-1 text-base font-semibold text-ink">
-            {WORKING_NOW_HEADING}
-            <Tip label="Working now">This is the job that is running. Progress is elapsed media time, updated about once a second. Cancel never replaces the library file. A sidecar waits in Review. Direct write replaces the library file after an integrity check.</Tip>
-          </h2>
-          {working.map((job) => (
-            <WorkingNowCard key={job.id} job={job} actions={actions} />
-          ))}
+    <section className="collection queue-page">
+      <PageHead title="Queue">
+        <div className="button-row">
+          {toolbar.clearFinished && (
+            <button className="btn-secondary" type="button" disabled={busy} onClick={() => void mutate(api.clearFinishedJobs)}>
+              {Icons.clear()} Clear finished
+            </button>
+          )}
+          {toolbar.cancelAll && (
+            <button className="btn-secondary danger" type="button" disabled={busy} onClick={() => {
+              if (window.confirm(`Cancel all ${activeCount} active jobs, including paused jobs? Polisharr will delete unfinished copies and keep the original files.`)) {
+                void mutate(api.cancelAll);
+              }
+            }}>
+              {Icons.stop()} Cancel all
+            </button>
+          )}
         </div>
+      </PageHead>
+      {nodeError ? <p className="form-error">Could not refresh the machine status. Retrying…</p>
+        : nodes.length > 0 && <NodeStatus nodes={nodes} />}
+      {mutationError && <p className="form-error" role="alert">{mutationError}</p>}
+      {!list.loaded && list.loading && <div className="empty">Loading queue…</div>}
+      {list.loaded && items.length === 0 && !list.error && (
+        <div className="empty"><div>The queue is idle. <Link className="text-accent underline" to="/suggestions">Browse suggestions</Link></div></div>
+      )}
+      {working.length > 0 && (
+        <QueueSection label={WORKING_NOW_HEADING} count={working.length}
+          tip="The bar shows progress on the current file. Review lets you check a copy first. Direct write replaces the original after the file passes its checks.">
+          {working.map((job) => <QueueJob key={job.id} job={job} actions={actions} kind="working" />)}
+        </QueueSection>
       )}
       {waiting.length > 0 && (
-        <div className="mt-5">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="flex items-center gap-1 text-base font-semibold text-ink">
-              {WAITING_HEADING}
-              <Tip label="Waiting">Waiting jobs run next. Pause, resume, or reorder them. Cancel never replaces the library file.</Tip>
-            </h2>
-            {nodes.length > 1 && (
-              <button
-                className="btn-secondary"
-                type="button"
-                disabled={busy}
-                onClick={() => void mutate(api.moveWaitingToOpenNodes)}
-              >
-                Move waiting to an open node
-              </button>
-            )}
-          </div>
-          <QueueTable heading={null} jobs={waiting} actions={actions} kind="waiting" />
-        </div>
+        <QueueSection label={WAITING_HEADING} count={activeCount - working.length}
+          tip="Move jobs up or down to change their order. Pause keeps a job in the queue. Cancel leaves the original file in place."
+          action={nodes.length > 1 && (
+            <button className="btn-secondary" type="button" disabled={busy} onClick={() => void mutate(api.moveWaitingToOpenNodes)}>
+              {Icons.replace()} Move waiting jobs to open nodes
+            </button>
+          )}>
+          {waiting.map((job) => <QueueJob key={job.id} job={job} actions={actions} kind="waiting" />)}
+        </QueueSection>
       )}
       {finished.length > 0 && (
-        <QueueTable heading={FINISHED_HEADING} jobs={finished} actions={actions} kind="finished" />
+        <QueueSection label={FINISHED_HEADING} count={finishedCount}
+          tip="Finished means processing ended. Check History for file replacements. Removing jobs from this list preserves History and copies in Review."
+          action={<Link className="section-link" to="/history">View history {Icons.arrow()}</Link>}>
+          {finished.map((job) => <QueueJob key={job.id} job={job} actions={actions} kind="finished" />)}
+        </QueueSection>
       )}
       <PagedListControls loading={list.loading} error={list.error} nextOffset={list.nextOffset} noun="jobs" onLoadMore={list.loadMore} onRetry={list.reload} />
+    </section>
+  );
+}
+
+function NodeStatus({ nodes }: { nodes: ClusterNode[] }) {
+  return (
+    <div className="node-status" aria-label="Encode nodes">
+      {nodes.map((node) => {
+        const running = node.runningCount ?? 0;
+        const state = !node.online ? "Offline" : !node.enabled ? "Drained" : running ? `${running} of ${node.concurrency} busy` : "Idle";
+        return (
+          <span key={node.id}>
+            {Icons.node()} <strong>{node.name}</strong>
+            <StateLabel tone={!node.online || !node.enabled ? "warn" : running ? "accent" : "good"}>{state}</StateLabel>
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+function QueueSection({ label, count, tip, action, children }: {
+  label: string; count: number; tip: string; action?: ReactNode; children: ReactNode;
+}) {
+  return (
+    <section className="queue-section">
+      <div className="queue-heading">
+        <h2>{label} <span>{count.toLocaleString()}</span><Tip label={label}>{tip}</Tip></h2>
+        {action}
+      </div>
+      <div className="list-panel">{children}</div>
     </section>
   );
 }
@@ -200,202 +235,186 @@ export function QueuePage() {
 type JobActions = {
   busy: boolean;
   waitingIds: string[];
-  logs: Record<string, string>;
   nodes: ClusterNode[];
   defaultNodeId: string;
   onMove: (id: string, delta: number) => Promise<void>;
   onMutate: (action: () => Promise<unknown>) => Promise<void>;
-  onReload: () => Promise<void>;
-  onLogs: (id: string, log: string) => void;
 };
 
-function WorkingNowCard({ job, actions }: { job: JobRow; actions: JobActions }) {
-  const nodeLine = queueNodeLine(job);
+type JobKind = "working" | "waiting" | "finished";
+
+const reviewLabels: Record<NonNullable<JobRow["reviewStatus"]>, string> = {
+  pending: "Awaiting review",
+  waiting: "Waiting to replace",
+  keeping: "Replacing original",
+  discarding: "Discarding copy",
+};
+
+function QueueJob({ job, kind, actions }: { job: JobRow; kind: JobKind; actions: JobActions }) {
+  const [log, setLog] = useState<string | null>(null);
+  const [loadingLog, setLoadingLog] = useState(false);
+  const [logError, setLogError] = useState("");
+  async function readLog() {
+    setLoadingLog(true);
+    setLogError("");
+    try {
+      const result = await api.jobLogs(job.id);
+      setLog(result.log || "This job has no log entries.");
+    } catch (cause) {
+      setLogError(cause instanceof Error ? cause.message : "Could not load the log.");
+    } finally {
+      setLoadingLog(false);
+    }
+  }
+
+  const logButton = (
+    <button type="button" className="btn-secondary" disabled={loadingLog} aria-expanded={log != null}
+      onClick={() => log == null ? void readLog() : setLog(null)}>
+      {Icons.logs()} {loadingLog ? "Loading…" : log == null ? "Logs" : "Hide logs"}
+    </button>
+  );
+  const cancel = (
+    <button type="button" className="btn-secondary" disabled={actions.busy} onClick={() => void actions.onMutate(() => api.cancel(job.id))}>
+      {Icons.close()} Cancel
+    </button>
+  );
+  const node = job.assignedNodeName;
   return (
-    <Card
-      title={<JobTitle job={job} />}
-      actions={<JobButtons job={job} actions={actions} kind="working" />}
-    >
-      <p className="m-0 text-sm text-muted">{phaseLabel(job.phase, job.status)}</p>
-      {nodeLine && <p className="mt-1 text-sm text-muted">{nodeLine}</p>}
-      {job.playbackHold?.observedAt != null && (
-        <p className="mt-1 text-sm text-muted">Last check {new Date(job.playbackHold.observedAt).toLocaleString()}</p>
-      )}
-      <p className="mt-1 text-sm text-muted">{planLabel(job)}</p>
-      <div className="job-progress mt-3">
-        <div className="job-progress-bar" style={{ width: `${Math.max(1, Math.round(job.progress * 100))}%` }} />
-        <span>{Math.round(job.progress * 100)}%</span>
+    <article className={`queue-job job-${kind}`}>
+      <div className="job-main">
+        <div className="job-title">
+          {job.href ? <Link to={job.href}>{job.displayTitle}</Link> : job.displayTitle}
+          <small>{planLabel(job)}</small>
+        </div>
+        {kind === "working" && <span className="job-node">{node && <>{Icons.node()} {queueNodeLine(job)}</>}</span>}
+        {kind === "waiting" && <WaitingStatus job={job} />}
+        {kind === "finished" && (
+          <div>
+            {job.status === "succeeded" && job.reviewStatus ? (
+              <Link to="/review" className="section-link">{reviewLabels[job.reviewStatus]} {Icons.arrow()}</Link>
+            ) : (
+              <StateLabel tone={job.status === "failed" ? "bad" : job.status === "succeeded" ? "good" : "neutral"}>
+                {job.status === "succeeded" ? "Completed" : job.status === "failed" ? "Failed" : "Cancelled"}
+              </StateLabel>
+            )}
+            <small>{[node, queueFinishedWhen(job.finishedAt)].filter(Boolean).join(" · ")}</small>
+          </div>
+        )}
+        <div className="button-row job-actions">
+          {kind === "waiting" ? <WaitingActions job={job} actions={actions} logButton={logButton} cancel={cancel} /> : logButton}
+          {kind === "working" && cancel}
+          {kind === "finished" && (
+            <button className="btn-secondary" type="button" disabled={actions.busy} onClick={() => void actions.onMutate(() => api.removeJob(job.id))}>
+              {Icons.trash()} Remove
+            </button>
+          )}
+        </div>
       </div>
-      <JobNotes job={job} log={actions.logs[job.id]} />
-    </Card>
+      {kind === "working" && <JobProgress job={job} />}
+      {job.error && job.error !== "Cancelled." && <p className="job-problem">{job.error}</p>}
+      {job.warning && <p className="job-warning">{job.warning}</p>}
+      {job.promoteError && <p className="job-warning">{job.promoteError}</p>}
+      {logError && <p className="job-problem" role="alert">{logError}</p>}
+      {log != null && (
+        <div className="job-log">
+          <div className="button-row">
+            <strong>Job Log</strong>
+            <button type="button" className="btn-secondary" disabled={loadingLog} onClick={() => void readLog()}>{Icons.refresh()} Refresh</button>
+            <button type="button" className="btn-secondary" onClick={() => setLog(null)}>{Icons.close()} Close</button>
+          </div>
+          <pre>{log}</pre>
+        </div>
+      )}
+    </article>
   );
 }
 
-function QueueTable({
-  heading,
-  jobs,
-  actions,
-  kind,
-}: {
-  heading: string | null;
-  jobs: JobRow[];
-  actions: JobActions;
-  kind: "waiting" | "finished";
-}) {
+function WaitingStatus({ job }: { job: JobRow }) {
+  const status = queueWaitingStatus(job);
+  const waiting = status === "queued" || status === "Any open node";
+  const reason = waiting ? "Waiting for a slot" : status;
+  const node = job.assignedNodeName ?? (job.assignedNodeId == null ? "Any open node" : "");
   return (
-    <div className={heading ? "mt-5" : "mt-3"}>
-      {heading && (
-        <h2 className="flex items-center gap-1 text-base font-semibold text-ink">
-          {heading}
-          {heading === FINISHED_HEADING && (
-            <Tip label="Finished">Finished jobs stay until you remove them.</Tip>
-          )}
-        </h2>
-      )}
-      <div className={`table-card ${heading ? "mt-3" : ""}`}>
-        <table>
-          <thead>
-            <tr>
-              <th>Title</th>
-              <th>Status</th>
-              <th>Plan</th>
-              {kind === "waiting" && <th>Phase</th>}
-              {kind === "finished" && <th>Finished</th>}
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {jobs.map((job) => (
-              <tr key={job.id}>
-                <td className="min-w-44">
-                  <JobTitle job={job} />
-                </td>
-                <td>
-                  <div>{queueWaitingStatus(job)}</div>
-                  {job.playbackHold?.detail && <div className="text-xs text-muted">{job.playbackHold.detail}</div>}
-                  {job.playbackHold?.observedAt != null && (
-                    <div className="text-xs text-muted">Last check {new Date(job.playbackHold.observedAt).toLocaleString()}</div>
-                  )}
-                </td>
-                <td>{planLabel(job)}</td>
-                {kind === "waiting" && <td>{phaseLabel(job.phase, job.status, job.playbackHold)}</td>}
-                {kind === "finished" && <td>{queueFinishedWhen(job.finishedAt)}</td>}
-                <td>
-                  <JobButtons job={job} actions={actions} kind={kind} />
-                  <JobNotes job={job} log={actions.logs[job.id]} />
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+    <div>
+      <StateLabel tone={job.status === "queued" && !job.playbackHold && !job.waitingForNode ? "neutral" : "warn"}>{reason}</StateLabel>
+      {node && !reason.includes(node) && <small>{node}</small>}
+      {job.playbackHold?.detail && <small>{job.playbackHold.detail}</small>}
+      {job.playbackHold?.observedAt != null && <small>Last check {new Date(job.playbackHold.observedAt).toLocaleString()}</small>}
     </div>
   );
 }
 
-function JobTitle({ job }: { job: JobRow }) {
-  if (job.href) {
-    return (
-      <Link className="font-medium text-ink hover:text-accent" to={job.href}>
-        {job.displayTitle}
-      </Link>
-    );
-  }
-  return <span className="font-medium text-ink">{job.displayTitle}</span>;
-}
-
-function JobButtons({ job, actions, kind }: { job: JobRow; actions: JobActions; kind: "working" | "waiting" | "finished" }) {
+function WaitingActions({ job, actions, logButton, cancel }: {
+  job: JobRow; actions: JobActions; logButton: ReactNode; cancel: ReactNode;
+}) {
+  const paused = job.status === "paused";
+  const index = actions.waitingIds.indexOf(job.id);
   return (
     <>
-      {kind === "waiting" && (job.status === "queued" || job.status === "held") && (
-        <button className="btn-secondary ml-1" type="button" onClick={() => void actions.onMutate(() => api.pauseJob(job.id))}>
-          Pause
+      <div className="reorder">
+        <button type="button" className="btn-secondary" disabled={actions.busy || index <= 0}
+          aria-label={`Move ${job.displayTitle} up`} title="Move up" onClick={() => void actions.onMove(job.id, -1)}>{Icons.up()}</button>
+        <button type="button" className="btn-secondary" disabled={actions.busy || index === actions.waitingIds.length - 1}
+          aria-label={`Move ${job.displayTitle} down`} title="Move down" onClick={() => void actions.onMove(job.id, 1)}>{Icons.down()}</button>
+      </div>
+      {job.status === "held" && (
+        <button className="btn" type="button" disabled={actions.busy} onClick={() => void actions.onMutate(() => api.runNow(job.id))}>
+          {Icons.play()} Run now
         </button>
       )}
-      {kind === "waiting" && job.status === "paused" && (
-        <button className="btn ml-1" type="button" onClick={() => void actions.onMutate(() => api.resumeJob(job.id))}>
-          Resume
-        </button>
-      )}
-      {kind === "waiting" && (
-        <>
-          <button className="btn-secondary ml-1" type="button" disabled={actions.waitingIds.indexOf(job.id) <= 0} onClick={() => void actions.onMove(job.id, -1)}>
-            Up
-          </button>
-          <button className="btn-secondary ml-1" type="button" disabled={actions.waitingIds.indexOf(job.id) === actions.waitingIds.length - 1} onClick={() => void actions.onMove(job.id, 1)}>
-            Down
-          </button>
-        </>
-      )}
-      {kind !== "finished" && (
-        <button className="btn-secondary" type="button" onClick={() => void api.cancel(job.id).then(actions.onReload)}>
-          Cancel
-        </button>
-      )}
-      {kind === "waiting" && (
-        <span className="ml-1 inline-block min-w-[10rem] align-middle">
-          <EncodeNodeSelect
-            nodes={actions.nodes}
-            value={job.assignedNodeId === null ? ANY_OPEN_NODE_ID : (job.assignedNodeId ?? actions.defaultNodeId)}
-            defaultNodeId={actions.defaultNodeId}
-            need={encodeNeedFromPlan(job.plan)}
-            disabled={actions.busy}
-            onChange={(nodeId) => void actions.onMutate(() => api.assignJob(job.id, nodeId))}
-          />
-          {actions.nodes.length > 1 && (
-            <button
-              className="btn-secondary ml-1"
-              type="button"
-              disabled={actions.busy}
-              onClick={() => void actions.onMutate(() => api.moveJobToOpenNode(job.id))}
-            >
-              Move to an open node
-            </button>
-          )}
-        </span>
-      )}
-      {kind === "waiting" && job.status === "held" && (
-        <button className="btn ml-1" type="button" onClick={() => void api.runNow(job.id).then(actions.onReload)}>
-          Run now
-        </button>
-      )}
-      <button className="btn-secondary ml-1" type="button" onClick={() => void api.jobLogs(job.id).then((result) => actions.onLogs(job.id, result.log || "(empty)"))}>
-        Logs
+      <button className={paused ? "btn" : "btn-secondary"} type="button" disabled={actions.busy}
+        onClick={() => void actions.onMutate(() => paused ? api.resumeJob(job.id) : api.pauseJob(job.id))}>
+        {paused ? Icons.play() : Icons.pause()} {paused ? "Resume" : "Pause"}
       </button>
-      {kind === "finished" && (
-        <button className="btn-secondary ml-1" type="button" disabled={actions.busy} onClick={() => void actions.onMutate(() => api.removeJob(job.id))}>
-          Remove
-        </button>
-      )}
+      {cancel}
+      <ActionMenu label={`More actions for ${job.displayTitle}`}>
+        {actions.nodes.length > 1 && (
+          <div role="group" aria-label="Machine assignment">
+            <EncodeNodeSelect nodes={actions.nodes}
+              value={job.assignedNodeId === null ? ANY_OPEN_NODE_ID : job.assignedNodeId ?? actions.defaultNodeId}
+              defaultNodeId={actions.defaultNodeId} need={encodeNeedFromPlan(job.plan)} disabled={actions.busy}
+              onChange={(id) => void actions.onMutate(() => api.assignJob(job.id, id))} />
+            <button type="button" className="btn-secondary" disabled={actions.busy}
+              onClick={() => void actions.onMutate(() => api.moveJobToOpenNode(job.id))}>
+              {Icons.replace()} Move to an open node
+            </button>
+          </div>
+        )}
+        <div role="group" aria-label="Job details">{logButton}</div>
+      </ActionMenu>
     </>
   );
 }
 
-function JobNotes({ job, log }: { job: JobRow; log?: string }) {
+function JobProgress({ job }: { job: JobRow }) {
+  const percent = Math.max(0, Math.min(100, Math.round(job.progress * 100)));
+  const [icon, phase] = phaseDisplay(job);
   return (
-    <>
-      {job.error && <div className="text-xs text-rose-400">{job.error}</div>}
-      {job.warning && <div className="text-xs text-amber-300">{job.warning}</div>}
-      {job.promoteError && <div className="text-xs text-amber-300">{job.promoteError}</div>}
-      {log != null && <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap text-xs text-muted">{log}</pre>}
-    </>
+    <div className="progress-block">
+      <div>{icon} {phase}<strong>{percent}%</strong></div>
+      <progress value={percent} max={100} aria-label={`${phase} for ${job.displayTitle}`} />
+    </div>
   );
 }
 
-function planLabel(job: JobRow): string {
-  const mode = job.plan?.video?.kind;
-  const write = job.writeMode ?? job.plan?.writeMode ?? "sidecar";
-  const aim = mode === "size" ? "target size" : mode === "quality" ? "encoder quality" : "copy / remux";
-  return `${aim} · ${write === "direct" ? "direct write" : "sidecar"}`;
+function phaseDisplay(job: JobRow): [ReactNode, string] {
+  switch (job.phase) {
+    case "copying": return [Icons.layers(), "Copying the file"];
+    case "muxing": return [Icons.tracks(), "Combining tracks"];
+    case "creating_stereo": return [Icons.stereo(), "Creating stereo audio"];
+    case "transcoding": return [Icons.film(), job.plan?.video?.codec ? `Encoding to ${job.plan.video.codec.toUpperCase()}` : "Encoding video"];
+    case "finishing": return [Icons.review(), "Checking the finished file"];
+    default: return [Icons.history(), "Preparing the job"];
+  }
 }
 
-function phaseLabel(phase: string, status: string, playbackHold?: { sentence?: string | null } | null): string {
-  if (playbackHold?.sentence && status !== "held") return playbackHold.sentence;
-  if (status === "held") return "Waiting for the off-peak window";
-  if (status === "queued") return "Waiting for a slot";
-  if (phase === "muxing") return "Muxing tracks";
-  if (phase === "creating_stereo") return "Creating stereo audio";
-  if (phase === "transcoding") return "Transcoding video";
-  if (phase === "finishing") return "Checking the finished file";
-  return status;
+export function planLabel(job: JobRow): string {
+  const video = job.plan?.video;
+  const write = job.pendingWriteMode ?? job.dispatchedWriteMode ?? job.writeMode ?? job.plan?.writeMode;
+  const codec = video?.codec?.toUpperCase() ?? "Video";
+  const aim = video?.kind === "size" ? `${codec} · ${video.targetBytes ? formatSize(video.targetBytes) + " target" : "Target size"}`
+    : video?.kind === "quality" ? `${codec} · Quality ${video.quality ?? "target"}`
+    : video?.kind === "copy" ? "Copy video" : null;
+  const mode = write === "direct" ? "Direct write" : write === "sidecar" ? "Review copy" : null;
+  return [video?.restoration && (video.restorationMode === "upscale" ? "Upscale" : "Restore"), aim, mode].filter(Boolean).join(" · ");
 }

@@ -93,7 +93,9 @@ export function parseAudioMix(value: unknown): AudioMix | null {
   return value === "stereo" || value === "surround" ? value : null;
 }
 export type HardwareBackend = "cuda" | "vaapi" | "videotoolbox" | "none";
-export type ActivityOutcome = "kept" | "discarded" | "flagged" | "failed" | "cancelled" | "searched" | "removed";
+export const activityOutcomes = ["kept", "discarded", "flagged", "failed", "cancelled", "searched", "removed"] as const;
+export type ActivityOutcome = typeof activityOutcomes[number];
+export type SeriesSort = "title" | "episodes" | "suggestions";
 export type ExclusionKind = "path" | "profile" | "tag" | "title";
 
 export type SizeCaps = {
@@ -378,6 +380,15 @@ export type ReviewCompareFrame = SuggestionNowAfter & {
   durationSec: number;
   tracks: string;
   audio?: ReviewAudioTrack[];
+  subtitles?: string[];
+  container?: string;
+  width?: number;
+  height?: number;
+  bitDepth?: number;
+  hdr?: InspectionReport["hdr"];
+  videoEncoded?: boolean;
+  restoration?: Restoration;
+  restorationMode?: RestorationMode;
 };
 
 export type ReviewItem = {
@@ -406,11 +417,18 @@ export type ReviewItem = {
   cancellable?: boolean;
 };
 
+export type HistoryComparison = Pick<ReviewItem, "nodeName" | "encodeMs" | "intentOrigin" | "flagReason"> & {
+  before: ReviewCompareFrame;
+  after: ReviewCompareFrame;
+};
+
 export type HistoryRow = {
   id: string;
   itemId: string;
   displayTitle: string;
   outcome: ActivityOutcome;
+  comparison?: HistoryComparison;
+  error?: string;
   bytesSaved: number;
   createdAt: number;
   href?: string;

@@ -8,6 +8,7 @@ export function EncodeTargetSelect({
   disabled,
   tip,
   showLabel = true,
+  compact = false,
   onChange,
 }: {
   value: "hevc" | "av1" | null;
@@ -16,6 +17,7 @@ export function EncodeTargetSelect({
   disabled?: boolean;
   tip?: string;
   showLabel?: boolean;
+  compact?: boolean;
   onChange: (value: "hevc" | "av1" | null) => void;
 }) {
   const houseLabel = houseTarget === "av1" && av1Available ? "AV1" : "HEVC";
@@ -38,7 +40,7 @@ export function EncodeTargetSelect({
           else onChange(null);
         }}
       >
-        <option value="">House default ({houseLabel})</option>
+        <option value="">{compact ? "Default" : "House default"} ({houseLabel})</option>
         <option value="hevc">HEVC</option>
         {(av1Available || value === "av1") && <option value="av1">AV1</option>}
       </select>

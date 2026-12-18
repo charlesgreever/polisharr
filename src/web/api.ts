@@ -1,3 +1,6 @@
+import type { HistoryComparison, SeriesSort } from "../server/types";
+export type { HistoryComparison, SeriesSort };
+
 async function connectionTest(path: string): Promise<{ ok: boolean; message?: string }> {
   const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" } });
   const data = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string; error?: string };
@@ -42,7 +45,8 @@ export const api = {
   refresh: () => req<{ errors: string[] }>("/api/library/refresh", { method: "POST" }),
   movies: (offset = 0, limit = 50, sort: "title" | "size" | "quality" = "title", work = false) =>
     req<LibraryPage<LibraryRow>>(`/api/library/movies?offset=${offset}&limit=${limit}&sort=${sort}${work ? "&work=1" : ""}`),
-  series: (offset = 0, limit = 50) => req<LibraryPage<SeriesSummary>>(`/api/library/series?offset=${offset}&limit=${limit}`),
+  series: (offset = 0, limit = 50, sort: SeriesSort = "title", work = false) =>
+    req<LibraryPage<SeriesSummary>>(`/api/library/series?offset=${offset}&limit=${limit}&sort=${sort}${work ? "&work=1" : ""}`),
   seriesEpisodes: (instanceId: string, seriesId: number, offset = 0, limit = 50, work = false) =>
     req<LibraryPage<LibraryRow>>(`/api/library/series/${encodeURIComponent(instanceId)}/${seriesId}/episodes?offset=${offset}&limit=${limit}${work ? "&work=1" : ""}`),
   title: (id: string) => req<{
@@ -164,7 +168,8 @@ export const api = {
     req<PreviewStatus>(`/api/review/${encodeURIComponent(reviewId)}/previews/${encodeURIComponent(taskId)}`, init),
   cancelReviewPreview: (reviewId: string, taskId: string) =>
     req<{ ok: true }>(`/api/review/${encodeURIComponent(reviewId)}/previews/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }),
-  history: (offset = 0, limit = 50) => req<LibraryPage<HistoryRow>>(`/api/history?offset=${offset}&limit=${limit}`),
+  history: (offset = 0, limit = 50, outcome: HistoryRow["outcome"] | "" = "", q = "") =>
+    req<LibraryPage<HistoryRow>>(`/api/history?offset=${offset}&limit=${limit}&outcome=${outcome}&q=${encodeURIComponent(q)}`),
   home: () => req<HomePayload>("/api/home"),
   search: (q: string) => req<{ items: SearchHit[] }>(`/api/search?q=${encodeURIComponent(q)}`),
   force: (id: string) => req(`/api/library/items/${id}/force`, { method: "POST" }),
@@ -197,7 +202,7 @@ export const api = {
         signal,
       }),
   optimizeShow: (instanceId: string, seriesId: number, assignedNodeId?: string) =>
-    req(`/api/library/series/${encodeURIComponent(instanceId)}/${seriesId}/optimize`, {
+    req<{ queued: number; skipped: number }>(`/api/library/series/${encodeURIComponent(instanceId)}/${seriesId}/optimize`, {
       method: "POST",
       body: JSON.stringify({ assignedNodeId }),
     }),
@@ -268,6 +273,7 @@ export type SeriesSummary = {
   instanceName: string;
   arrSeriesId: number;
   showTitle: string;
+  posterItemId?: string | null;
   episodeCount: number;
   healthyCount: number;
   suggestionCount: number;
@@ -449,6 +455,10 @@ export type LibraryRow = {
   listingState?: string | null;
   sourceMethod?: string | null;
   videoLabel?: string | null;
+  targetCodec?: string | null;
+  bitDepth?: number;
+  hdr?: string;
+  sizePerHourGb?: number;
   audioLabels?: string[];
   subtitleLabels?: string[];
   trackEditingAvailable?: boolean;
@@ -483,6 +493,8 @@ export type SuggestionFilters = {
 };
 export type Exclusion = { id: string; kind: "path" | "profile" | "tag" | "title"; value: string };
 export type JobRow = {
+  reviewStatus?: ReviewRow["status"];
+  pendingWriteMode?: "sidecar" | "direct";
   id: string;
   displayTitle: string;
   href?: string;
@@ -492,10 +504,14 @@ export type JobRow = {
   error: string | null;
   warning: string | null;
   promoteError: string | null;
+  dispatchedWriteMode?: "sidecar" | "direct" | null;
+  startedAt?: number | null;
   writeMode?: "sidecar" | "direct";
   plan?: {
     video?: {
       kind?: "copy" | "size" | "quality";
+      targetBytes?: number;
+      quality?: number;
       codec?: "hevc" | "av1";
       restoration?: import("../restoration").Restoration;
       restorationMode?: import("../restoration").RestorationMode;
@@ -607,6 +623,8 @@ export type HistoryRow = {
   displayTitle: string;
   outcome: "kept" | "discarded" | "flagged" | "failed" | "cancelled" | "searched" | "removed";
   bytesSaved: number;
+  comparison?: HistoryComparison;
+  error?: string;
   createdAt: number;
   href?: string;
 };

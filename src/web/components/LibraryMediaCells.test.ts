@@ -1,9 +1,11 @@
-import { createElement } from "react";
+// @vitest-environment happy-dom
+import { createRoot } from "react-dom/client";
+import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import type { LibraryRow } from "../api";
-import { LibraryMediaCells, LibraryMediaHeaders } from "./LibraryMediaCells";
+import { LibraryMediaRow, LibraryMediaHeaders } from "./LibraryMediaCells";
 
 function row(patch: Partial<LibraryRow> = {}): LibraryRow {
   return {
@@ -37,7 +39,7 @@ function renderCells(item: LibraryRow) {
     createElement(
       "table",
       null,
-      createElement("tbody", null, createElement("tr", null, createElement(LibraryMediaCells, { item, onDone: () => {} }))),
+      createElement("tbody", null, createElement(LibraryMediaRow, { item, onDone: () => {} })),
     ),
   ));
 }
@@ -60,13 +62,35 @@ describe("library media headers", () => {
 });
 
 describe("library media cells", () => {
-  it("shows Healthy as a distinct status and splits audio into separate labels", () => {
-    const html = renderCells(row());
-    expect(html).toContain("Healthy");
-    expect(html).toContain("eng truehd 7.1");
-    expect(html).toContain("eng aac 2.0");
-    expect(html).not.toContain("eng truehd 7.1, eng aac 2.0");
-    expect(html).toContain("None");
+  it("shows Healthy and expands the audio and subtitle details on demand", async () => {
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      const item = row({ suggestion: null });
+      await act(async () => root.render(createElement(MemoryRouter, null,
+        createElement("table", null, createElement("tbody", null, createElement(LibraryMediaRow, { item, onDone: () => {} }))))));
+      const button = container.querySelector<HTMLButtonElement>("button[aria-expanded]");
+      expect(button?.textContent).toContain("Healthy");
+      expect(container.textContent).not.toContain("eng truehd 7.1");
+      await act(async () => button?.click());
+      expect(container.textContent).toContain("eng truehd 7.1");
+      expect(container.textContent).toContain("eng aac 2.0");
+      expect(container.textContent).not.toContain("eng truehd 7.1, eng aac 2.0");
+      expect(container.textContent).toContain("None");
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it("shows a plan and inspected details even when a suggestion has no reason text", () => {
+    const html = renderCells(row({ targetCodec: "av1", bitDepth: 10, hdr: "hdr10", sizePerHourGb: 2.4 }));
+    expect(html).toContain("Encode to AV1");
+    expect(html).not.toContain("Healthy");
+    expect(html).toContain("2.40 GB/hr");
+    expect(html).toContain("10-bit · HDR10");
+    expect(html).toContain("2 audio · 0 subtitles");
+    expect(html).toContain("More actions for Film");
   });
 
   it("keeps queue, force, stereo, and exemption actions available from the row", () => {
@@ -74,12 +98,12 @@ describe("library media cells", () => {
     expect(html).toContain("aria-label=\"Optimize\"");
     expect(html).toContain("aria-label=\"Library\"");
     expect(html).toContain("aria-label=\"Queue\"");
-    expect(html).toContain("Force</button>");
+    expect(html).toContain("Force suggestion</button>");
     expect(html).toContain("aria-label=\"Force suggestion\"");
-    expect(html).toContain("Stereo</button>");
+    expect(html).toContain("Add stereo</button>");
     expect(html).toContain("aria-label=\"Add stereo\"");
     expect(html).toContain("aria-label=\"Exempt\"");
-    expect(html).toContain("Exempt</button>");
+    expect(html).toContain("Exempt from size cap</button>");
     expect(html).toContain("Replace this file in Radarr");
     expect(html).toContain("Remove this movie from Radarr");
     expect(html).not.toContain("aria-label=\"Open\"");
@@ -101,16 +125,13 @@ describe("library media cells", () => {
           null,
           createElement(LibraryMediaHeaders, { encodeTarget: true, encodeTargetTip: "Chooses HEVC or AV1." }),
         )),
-        createElement("tbody", null, createElement(
-          "tr",
-          null,
-          createElement(LibraryMediaCells, { item: row(), onDone: () => {}, encodeTarget: true }),
-        )),
+        createElement("tbody", null, createElement(LibraryMediaRow, { item: row(), onDone: () => {} })),
       ),
     ));
     expect(html.indexOf("Encode target")).toBeGreaterThan(-1);
     expect(html.indexOf("Encode target")).toBeLessThan(html.indexOf(">Actions<"));
-    expect(html.indexOf("House default (HEVC)")).toBeLessThan(html.indexOf("aria-label=\"Queue\""));
+    expect(html).toContain("Default (HEVC)");
+    expect(html.indexOf("Default (HEVC)")).toBeLessThan(html.indexOf("aria-label=\"Queue\""));
     expect(html).toContain("aria-label=\"Encode target\"");
     expect(html).toContain("Chooses HEVC or AV1.");
   });

@@ -516,6 +516,10 @@ describe("public HTTP behavior", () => {
     expect(movies.items[0]).toMatchObject({
       mediaState: "inspected",
       videoLabel: "hevc · 1920x1080",
+      sizePerHourGb: 1,
+      bitDepth: 10,
+      hdr: "none",
+      targetCodec: "hevc",
       audioLabels: ["eng truehd 7.1"],
       subtitleLabels: ["eng pgs Forced SDH"],
       reasons: ["Video is over the size cap.", "Spanish tracks will be removed."],
@@ -625,6 +629,18 @@ describe("public HTTP behavior", () => {
       await ctx.app.app.request("/api/library/series/sonarr-a/101/episodes", { headers })
     ).json()) as { items: Array<{ id: string }>; total: number };
     expect(allEpisodes.total).toBe(2);
+    const episode = ctx.store.getItem("episode-202-1")!;
+    ctx.store.upsertItem({ ...episode, id: "extra", arrId: 2023, episode: 3, path: "/shows/202/3.mkv", posterRemoteUrl: "/poster.jpg" });
+    const summaries = async (query: string) =>
+      (await ctx.app.app.request(`/api/library/series?${query}`, { headers })).json();
+    expect(await summaries("sort=episodes&limit=1")).toMatchObject({
+      total: 2, nextOffset: 1, items: [{ arrSeriesId: 202, episodeCount: 3, posterItemId: "extra" }],
+    });
+    expect(await summaries("sort=suggestions&work=1&limit=1")).toMatchObject({ total: 2, items: [{ arrSeriesId: 101 }] });
+    for (const id of ["episode-202-1", "episode-202-2", "extra"]) {
+      ctx.store.saveInspection(id, ctx.store.getInspection("episode-101-2")!);
+    }
+    expect(await summaries("work=1")).toMatchObject({ total: 1, items: [{ arrSeriesId: 101 }], nextOffset: null });
   });
 
   it("filters movies that need work and keeps overall health counts", async () => {
@@ -1211,6 +1227,8 @@ describe("public HTTP behavior", () => {
       headers,
       body: JSON.stringify({ writeMode: "direct", queueNewImportWriteMode: "follow" }),
     });
+    const queue = await (await ctx.app.app.request("/api/jobs", { headers })).json();
+    expect(queue.items[0]).toMatchObject({ id: queued!.id, pendingWriteMode: "direct" });
     await ctx.app.app.request(`/api/nodes/${nodes.thisNodeId}`, {
       method: "PUT",
       headers,
@@ -1255,6 +1273,8 @@ describe("public HTTP behavior", () => {
       headers,
       body: JSON.stringify({ writeMode: "direct", queueNewImportWriteMode: "direct" }),
     });
+    const queue = await (await ctx.app.app.request("/api/jobs", { headers })).json();
+    expect(queue.items[0]).toMatchObject({ id: queued!.id, pendingWriteMode: "sidecar" });
     await ctx.app.app.request(`/api/nodes/${nodes.thisNodeId}`, {
       method: "PUT",
       headers,
@@ -1478,6 +1498,9 @@ describe("public HTTP behavior", () => {
       error: null,
     });
 
+    const queue = await (await ctx.app.app.request("/api/jobs", { headers })).json();
+    expect(queue.items).toContainEqual(expect.objectContaining({ id: "job-succeeded", reviewStatus: "pending" }));
+    expect(queue.items.filter((job: { reviewStatus?: string }) => job.reviewStatus)).toHaveLength(1);
     expect((await ctx.app.app.request("/api/jobs/cancel-all", { method: "POST" })).status).toBe(401);
     expect((await ctx.app.app.request("/api/jobs/job-failed", { method: "DELETE" })).status).toBe(401);
 
@@ -1718,7 +1741,17 @@ describe("public HTTP behavior", () => {
     const jobsAfterKeep = (await (await created.app.request("/api/jobs", { headers })).json()) as { items: Array<{ status: string }> };
     expect(jobsAfterKeep.items.filter((job) => job.status === "queued" || job.status === "held" || job.status === "running")).toEqual([]);
     const history = (await (await created.app.request("/api/history", { headers })).json()) as { items: Array<{ outcome: string }> };
-    expect(history.items.some((row) => row.outcome === "kept")).toBe(true);
+    const kept = history.items.find((row) => row.outcome === "kept");
+    expect(kept).toMatchObject({
+      comparison: {
+        before: { sizeBytes: originalSize, width: 1920, audio: [{ language: "eng", channels: 2 }] },
+        after: { sizeBytes: keptSize, codec: "hevc" },
+        intentOrigin: "keep",
+      },
+    });
+    expect(JSON.stringify(kept)).not.toContain(dir);
+    const home = await (await created.app.request("/api/home", { headers })).json() as { recent: unknown[] };
+    expect(home.recent[0]).not.toHaveProperty("comparison");
     expect(arrRefreshes.at(-1)).toEqual({ sizeBytes: keptSize, keptSizeBytes: keptSize });
 
     movie.path = join(dir, "avatar-kept.mkv");
@@ -1867,6 +1900,15 @@ describe("public HTTP behavior", () => {
     expect(history.items.find((row) => row.displayTitle === "Home Film")?.href).toBe("/movies/home-film");
     expect(history.items.find((row) => row.href === "/series/episodes/home-ep")).toBeTruthy();
     expect(history.items.find((row) => row.displayTitle === "gone-title")?.href).toBeUndefined();
+    ctx.store.deleteLibraryItem("home-film");
+    const filtered = await (await ctx.app.app.request("/api/history?q=FILM&outcome=kept&limit=1", { headers })).json() as {
+      items: unknown[];
+    };
+    expect(filtered).toMatchObject({ total: 2, nextOffset: 1, items: [{ displayTitle: "Home Film", bytesSaved: 2_000_000_000 }] });
+    expect(filtered.items[0]).not.toHaveProperty("href");
+    expect(filtered.items[0]).not.toHaveProperty("comparison");
+    expect(await (await ctx.app.app.request("/api/history?outcome=discarded&q=film", { headers })).json()).toMatchObject({ total: 0 });
+    expect((await ctx.app.app.request("/api/history?q=film")).status).toBe(401);
   });
 
   it("does not trust client address headers when proxy trust is disabled", async () => {

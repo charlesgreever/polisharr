@@ -1,3 +1,4 @@
+import type { SeriesSort } from "./types.ts";
 import type { Store, LibrarySnapshot, FileTitle } from "./store.ts";
 import { displayTitle, sharedFileLabel } from "./titles.ts";
 import { audioTrackLabel, subtitleTrackLabel } from "./tracks.ts";
@@ -24,8 +25,8 @@ export function createLibraryReadModel(store: Store) {
         libraryTotal: health.total,
       };
     },
-    series(offset: number, limit: number) {
-      const page = store.seriesPage(offset, limit);
+    series(offset: number, limit: number, sort: SeriesSort = "title", work = false) {
+      const page = store.seriesPage(offset, limit, sort, work);
       return {
         items: page.rows.map((row) => {
           const sonarr = arrLinkForLibraryItem({
@@ -42,6 +43,7 @@ export function createLibraryReadModel(store: Store) {
             instanceName: row.instanceName,
             arrSeriesId: row.arrSeriesId,
             showTitle: row.showTitle,
+            posterItemId: row.posterItemId,
             episodeCount: row.episodeCount,
             healthyCount: row.healthyCount,
             suggestionCount: row.suggestionCount,
@@ -122,6 +124,10 @@ export function presentLibraryItem(
     href: item.type === "movie" ? `/movies/${item.id}` : `/series/episodes/${item.id}`,
     listingState: report?.listingState ?? null,
     sourceMethod: report?.sourceMethod ?? null,
+    targetCodec: suggestion?.after.codec,
+    sizePerHourGb: report?.sizePerHourGb,
+    hdr: report?.hdr,
+    bitDepth: report?.bitDepth,
     videoLabel: report ? `${report.videoCodec} · ${report.width}x${report.height}` : null,
     audioLabels: report?.audio.map((track) => audioTrackLabel(track).replace(/^Audio: /, "")) ?? [],
     subtitleLabels: report?.subtitles.map((track) => subtitleTrackLabel(track).replace(/^Subtitle: /, "")) ?? [],

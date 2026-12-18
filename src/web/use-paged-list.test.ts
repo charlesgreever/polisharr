@@ -12,6 +12,33 @@ declare global {
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 describe("usePagedList", () => {
+  it("loads the latest filter when it changes during a refresh", async () => {
+    let finishRefresh!: () => void;
+    const refreshing = new Promise<void>((resolve) => { finishRefresh = resolve; });
+    let requests = 0;
+    function List({ filter }: { filter: string }) {
+      const list = usePagedList({
+        queryKey: filter,
+        loadPage: async () => {
+          if (++requests === 2) await refreshing;
+          return { items: [filter], nextOffset: null, total: 1 };
+        },
+        keyOf: (row) => row,
+      });
+      return createElement("button", { onClick: list.refresh }, list.items.join(","));
+    }
+
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    await act(async () => root.render(createElement(List, { filter: "all" })));
+    expect(container.textContent).toBe("all");
+    await act(async () => container.querySelector("button")?.click());
+    await act(async () => root.render(createElement(List, { filter: "kept" })));
+    await act(async () => finishRefresh());
+    expect(container.textContent).toBe("kept");
+    act(() => root.unmount());
+  });
+
   it("loads its first page after the Strict Mode effect replay", async () => {
     function List() {
       const list = usePagedList({

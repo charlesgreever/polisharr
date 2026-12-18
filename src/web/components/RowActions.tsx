@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api, type LibraryRow } from "../api";
 import { arrAppName, replaceSearchConfirm, untrackConfirm } from "../library-replace";
 import { Icons } from "./icons";
+import { ActionMenu } from "./ListControls";
 import { ActionNote } from "./ui";
 
 const gridBtn =
@@ -25,22 +26,27 @@ export function RowActions({
   onHealth?: (health: { healthyCount: number; suggestionCount: number }) => void;
 }) {
   const [note, setNote] = useState<Note | null>(null);
-  const locked = Boolean(item.error) || !item.inspected;
+  const [busy, setBusy] = useState(false);
+  const locked = busy || Boolean(item.error) || !item.inspected;
   const arrName = arrAppName(item.type);
 
   async function run(label: string, fn: () => Promise<unknown>) {
+    setBusy(true);
+    setNote(null);
     try {
       await fn();
       setNote({ tone: "ok", text: label });
       onDone();
     } catch (error) {
       setNote({ tone: "bad", text: error instanceof Error ? error.message : "The action failed." });
+    } finally {
+      setBusy(false);
     }
   }
 
   return (
-    <div className="flex w-[22rem] max-w-full flex-col items-start gap-2">
-      <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Optimize">
+    <div className="row-actions">
+      <div className="button-row">
         <button
           className={queueBtn}
           type="button"
@@ -51,72 +57,79 @@ export function RowActions({
           <span aria-hidden="true">{Icons.queue({ width: 16, height: 16 })}</span>
           Queue
         </button>
-        <button
-          className={textBtn}
-          type="button"
-          disabled={locked}
-          aria-label="Force suggestion"
-          onClick={() => void run("Added this title to Suggestions.", () => api.force(item.id))}
-        >
-          <span aria-hidden="true">{Icons.suggestions({ width: 16, height: 16 })}</span>
-          Force
-        </button>
-        <button
-          className={textBtn}
-          type="button"
-          disabled={locked}
-          aria-label="Add stereo"
-          onClick={() => void run("Added stereo to the plan.", () => api.stereo(item.id))}
-        >
-          <span aria-hidden="true">{Icons.stereo({ width: 16, height: 16 })}</span>
-          Stereo
-        </button>
-        <button
-          className={`${textBtn} min-w-[10.5rem] ${item.sizeExempt ? "border-brand-200 bg-brand-50 text-brand-500 dark:border-brand-500/30 dark:bg-brand-500/10 dark:text-brand-400" : ""}`}
-          type="button"
-          aria-label={item.sizeExempt ? "Clear exemption" : "Exempt"}
-          aria-pressed={item.sizeExempt}
-          onClick={() => void run(item.sizeExempt ? "Cleared exemption." : "Size cap exemption saved.", () => api.exempt(item.id, !item.sizeExempt))}
-        >
-          <span aria-hidden="true">{Icons.exempt({ width: 16, height: 16 })}</span>
-          {item.sizeExempt ? "Clear exemption" : "Exempt"}
-        </button>
-      </div>
-      <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Library">
-        <button
-          className={textBtn}
-          type="button"
-          aria-label={`Replace this file in ${arrName}`}
-          onClick={() => {
-            if (!window.confirm(replaceSearchConfirm(arrName, item.sharedFileLabel))) return;
-            void run(`${arrName} will search for a replacement.`, async () => {
-              const health = await api.replaceSearch(item.id);
-              if (health.healthyCount != null && health.suggestionCount != null) {
-                onHealth?.({ healthyCount: health.healthyCount, suggestionCount: health.suggestionCount });
-              }
-            });
-          }}
-        >
-          Replace this file
-        </button>
-        <button
-          className={dangerBtn}
-          type="button"
-          aria-label={`Remove this ${item.type === "episode" ? "series" : "movie"} from ${arrName}`}
-          onClick={() => {
-            const kind = item.type === "episode" ? "series" : "movie";
-            const title = item.type === "episode" ? (item.showTitle || item.displayTitle) : item.displayTitle;
-            if (!window.confirm(untrackConfirm(arrName, title, kind))) return;
-            void run(`${arrName} stopped tracking this title.`, async () => {
-              const health = await api.untrackItem(item.id);
-              if (health.healthyCount != null && health.suggestionCount != null) {
-                onHealth?.({ healthyCount: health.healthyCount, suggestionCount: health.suggestionCount });
-              }
-            });
-          }}
-        >
-          {`Remove from ${arrName}`}
-        </button>
+        <ActionMenu label={`More actions for ${item.displayTitle}`}>
+          <div role="group" aria-label="Optimize">
+            <button
+              className={textBtn}
+              type="button"
+              disabled={locked}
+              aria-label="Force suggestion"
+              onClick={() => void run("Added this title to Suggestions.", () => api.force(item.id))}
+            >
+              <span aria-hidden="true">{Icons.suggestions({ width: 16, height: 16 })}</span>
+              Force suggestion
+            </button>
+            <button
+              className={textBtn}
+              type="button"
+              disabled={locked}
+              aria-label="Add stereo"
+              onClick={() => void run("Added stereo to the plan.", () => api.stereo(item.id))}
+            >
+              <span aria-hidden="true">{Icons.stereo({ width: 16, height: 16 })}</span>
+              Add stereo
+            </button>
+            <button
+              disabled={busy}
+              className={`${textBtn} ${item.sizeExempt ? "border-brand-200 bg-brand-50 text-brand-500 dark:border-brand-500/30 dark:bg-brand-500/10 dark:text-brand-400" : ""}`}
+              type="button"
+              aria-label={item.sizeExempt ? "Clear exemption" : "Exempt"}
+              aria-pressed={item.sizeExempt}
+              onClick={() => void run(item.sizeExempt ? "Cleared exemption." : "Size cap exemption saved.", () => api.exempt(item.id, !item.sizeExempt))}
+            >
+              <span aria-hidden="true">{Icons.exempt({ width: 16, height: 16 })}</span>
+              {item.sizeExempt ? "Clear exemption" : "Exempt from size cap"}
+            </button>
+          </div>
+          <div role="group" aria-label="Library">
+            <button
+              className={textBtn}
+              type="button"
+              disabled={busy}
+              aria-label={`Replace this file in ${arrName}`}
+              onClick={() => {
+                if (!window.confirm(replaceSearchConfirm(arrName, item.sharedFileLabel))) return;
+                void run(`${arrName} will search for a replacement.`, async () => {
+                  const health = await api.replaceSearch(item.id);
+                  if (health.healthyCount != null && health.suggestionCount != null) {
+                    onHealth?.({ healthyCount: health.healthyCount, suggestionCount: health.suggestionCount });
+                  }
+                });
+              }}
+            >
+              {Icons.replace()} Replace this file
+            </button>
+            <button
+              className={`${dangerBtn} danger`}
+              type="button"
+              disabled={busy}
+              aria-label={`Remove this ${item.type === "episode" ? "series" : "movie"} from ${arrName}`}
+              onClick={() => {
+                const kind = item.type === "episode" ? "series" : "movie";
+                const title = item.type === "episode" ? (item.showTitle || item.displayTitle) : item.displayTitle;
+                if (!window.confirm(untrackConfirm(arrName, title, kind))) return;
+                void run(`${arrName} stopped tracking this title.`, async () => {
+                  const health = await api.untrackItem(item.id);
+                  if (health.healthyCount != null && health.suggestionCount != null) {
+                    onHealth?.({ healthyCount: health.healthyCount, suggestionCount: health.suggestionCount });
+                  }
+                });
+              }}
+            >
+              {Icons.trash()} {`Remove ${item.type === "episode" ? "series" : "movie"} from ${arrName}`}
+            </button>
+          </div>
+        </ActionMenu>
       </div>
       {note ? <ActionNote tone={note.tone}>{note.text}</ActionNote> : null}
     </div>

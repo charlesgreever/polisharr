@@ -158,7 +158,7 @@ export function Shell({ children, version }: { children: React.ReactNode; versio
             <label>
               {Icons.search()}
               <input
-                placeholder="Search movies and episodes"
+                placeholder="Search library"
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
                 aria-label="Search movies and episodes"
@@ -184,7 +184,7 @@ export function Shell({ children, version }: { children: React.ReactNode; versio
               </div>
             )}
           </div>
-          <div className="hidden shrink-0 font-mono text-xs text-gray-500 dark:text-gray-400 sm:block">
+          <div className="hidden max-w-[28%] shrink-0 truncate font-mono text-xs text-gray-500 dark:text-gray-400 md:block">
             {headerWorkLine(inspecting, inspect?.pending ?? 0, work.runningTitle, work.nodes)}
           </div>
           <ThemeToggle />
@@ -233,12 +233,12 @@ function ReportBug({ inspect, version }: { inspect: InspectState | null; version
   }
 
   return (
-    <div className="flex shrink-0 items-center gap-1">
-      <button className="btn-secondary" type="button" onClick={() => void report("bug")} disabled={busy}>
-        Bug
+    <div className="report-controls flex shrink-0 items-center gap-1">
+      <button className="btn-secondary" type="button" aria-label="Report a bug" onClick={() => void report("bug")} disabled={busy}>
+        <span className="sm:hidden">{Icons.bug()}</span><span className="hidden sm:inline">Bug</span>
       </button>
-      <button className="btn-secondary hidden sm:inline-flex" type="button" onClick={() => void report("change")} disabled={busy}>
-        Change request
+      <button className="btn-secondary" type="button" aria-label="Change request" onClick={() => void report("change")} disabled={busy}>
+        <span className="sm:hidden">{Icons.suggestions()}</span><span className="hidden sm:inline">Change request</span>
       </button>
     </div>
   );

@@ -17,22 +17,34 @@ export function usePagedList<T>(options: {
   const [total, setTotal] = useState(0);
   const [pendingCount, setPendingCount] = useState(0);
   const [finishedCount, setFinishedCount] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
   const itemsRef = useRef<T[]>([]);
   const loaderRef = useRef(options.loadPage);
   const keyRef = useRef(options.keyOf);
   const inFlightRef = useRef(false);
-  const pendingResetRef = useRef(false);
+  const pendingRef = useRef<"reset" | "refresh" | null>(null);
   const mountedRef = useRef(true);
   const generationRef = useRef(0);
   const runRef = useRef<(offset: number, mode: LoadMode) => Promise<void>>(async () => undefined);
+  const refreshRef = useRef<() => Promise<void>>(async () => undefined);
   loaderRef.current = options.loadPage;
   keyRef.current = options.keyOf;
 
+  const finishLoad = useCallback(() => {
+    inFlightRef.current = false;
+    if (!mountedRef.current) return;
+    const pending = pendingRef.current;
+    pendingRef.current = null;
+    if (pending === "reset") void runRef.current(0, "reset");
+    else if (pending === "refresh") void refreshRef.current();
+    else setLoading(false);
+  }, []);
+
   const run = useCallback(async (offset: number, mode: LoadMode) => {
     if (inFlightRef.current) {
-      if (mode === "reset") pendingResetRef.current = true;
+      if (mode === "reset") pendingRef.current = "reset";
       return;
     }
     inFlightRef.current = true;
@@ -51,6 +63,7 @@ export function usePagedList<T>(options: {
             : refreshFirstPageByKey(current, result.items, pageSize, result.total, keyRef.current);
       itemsRef.current = nextItems;
       setItems(nextItems);
+      setLoaded(true);
       setNextOffset(mode === "poll" ? retainedNextOffset(nextItems.length, result.total) : result.nextOffset);
       setTotal(result.total);
       if (typeof result.pendingCount === "number") setPendingCount(result.pendingCount);
@@ -60,14 +73,9 @@ export function usePagedList<T>(options: {
         setError(cause instanceof Error ? cause.message : "This list could not be loaded.");
       }
     } finally {
-      inFlightRef.current = false;
-      if (mountedRef.current) setLoading(false);
-      if (pendingResetRef.current && mountedRef.current) {
-        pendingResetRef.current = false;
-        void runRef.current(0, "reset");
-      }
+      finishLoad();
     }
-  }, [pageSize]);
+  }, [finishLoad, pageSize]);
   runRef.current = run;
 
   useEffect(() => {
@@ -81,6 +89,7 @@ export function usePagedList<T>(options: {
     generationRef.current += 1;
     itemsRef.current = [];
     setItems([]);
+    setLoaded(false);
     setNextOffset(null);
     setTotal(0);
     setPendingCount(0);
@@ -95,7 +104,10 @@ export function usePagedList<T>(options: {
   }, [options.pollMs, run]);
 
   const refresh = useCallback(async () => {
-    if (inFlightRef.current) return;
+    if (inFlightRef.current) {
+      pendingRef.current ??= "refresh";
+      return;
+    }
     inFlightRef.current = true;
     const generation = generationRef.current;
     setLoading(true);
@@ -120,6 +132,7 @@ export function usePagedList<T>(options: {
       }
       itemsRef.current = collected;
       setItems(collected);
+      setLoaded(true);
       setNextOffset(next);
       setTotal(total);
       setPendingCount(pendingCount);
@@ -129,10 +142,10 @@ export function usePagedList<T>(options: {
         setError(cause instanceof Error ? cause.message : "This list could not be loaded.");
       }
     } finally {
-      inFlightRef.current = false;
-      if (mountedRef.current) setLoading(false);
+      finishLoad();
     }
-  }, [pageSize]);
+  }, [finishLoad, pageSize]);
+  refreshRef.current = refresh;
 
   return {
     items,
@@ -141,6 +154,7 @@ export function usePagedList<T>(options: {
     pendingCount,
     finishedCount,
     loading,
+    loaded,
     error,
     loadMore: () => (nextOffset == null ? Promise.resolve() : run(nextOffset, "append")),
     reload: () => run(0, "reset"),

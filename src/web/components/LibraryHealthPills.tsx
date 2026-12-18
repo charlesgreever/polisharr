@@ -1,4 +1,5 @@
-import { FilterChip, Pill, Tip } from "./ui";
+import { StateLabel } from "./ListControls";
+import { FilterChip, Tip } from "./ui";
 
 export function LibraryHealthCounts({
   healthyCount,
@@ -8,9 +9,9 @@ export function LibraryHealthCounts({
   suggestionCount: number;
 }) {
   return (
-    <span className="flex flex-wrap gap-1">
-      <Pill tone="good">{healthyCount} healthy</Pill>
-      <Pill tone={suggestionCount > 0 ? "accent" : "neutral"}>{suggestionCount} suggestions</Pill>
+    <span className="health-counts">
+      <StateLabel tone="good">{healthyCount.toLocaleString()} healthy</StateLabel>
+      <StateLabel tone={suggestionCount > 0 ? "accent" : "neutral"}>{suggestionCount.toLocaleString()} {suggestionCount === 1 ? "suggestion" : "suggestions"}</StateLabel>
     </span>
   );
 }
@@ -22,23 +23,16 @@ export function LibraryWorkFilter({
 }: {
   work: boolean;
   onWorkChange: (work: boolean) => void;
-  noun: "movies" | "episodes";
+  noun: "movies" | "episodes" | "series";
 }) {
   return (
-    <div className="flex flex-wrap items-center gap-2">
-      <span className="text-xs font-medium text-muted">Show</span>
-      <FilterChip pressed={!work} onToggle={() => { if (work) onWorkChange(false); }}>
-        {`All ${noun}`}
-      </FilterChip>
-      <FilterChip pressed={work} onToggle={() => { if (!work) onWorkChange(true); }}>
-        Needs work
-      </FilterChip>
-      <Tip label="Needs work">Needs work shows suggestions, unread files, and files Polisharr could not read.</Tip>
-      {work ? (
-        <span className="text-xs text-muted">Suggestions, unread files, and files Polisharr could not read.</span>
-      ) : (
-        <span className="text-xs text-muted">Healthy files plus anything that still needs work.</span>
-      )}
+    <div className="work-filter">
+      <div role="group" aria-label={`Filter ${noun}`}>
+        <FilterChip pressed={!work} onToggle={() => onWorkChange(false)}>{`All ${noun}`}</FilterChip>
+        <FilterChip pressed={work} onToggle={() => onWorkChange(true)}>Needs work</FilterChip>
+      </div>
+      <Tip label="Needs work">{noun === "series" ? "Show series with suggestions, unread episodes or files Polisharr could not read."
+        : work ? "Suggestions, unread files, and files Polisharr could not read." : "Healthy files plus anything that still needs work. Choose Needs work to hide healthy files."}</Tip>
     </div>
   );
 }
@@ -54,12 +48,12 @@ export function LibraryHealthPills({
   suggestionCount: number;
   work: boolean;
   onWorkChange: (work: boolean) => void;
-  noun: "movies" | "episodes";
+  noun: "movies" | "episodes" | "series";
 }) {
   return (
-    <span className="flex flex-col gap-2">
+    <div className="library-health">
       <LibraryHealthCounts healthyCount={healthyCount} suggestionCount={suggestionCount} />
       <LibraryWorkFilter work={work} onWorkChange={onWorkChange} noun={noun} />
-    </span>
+    </div>
   );
 }

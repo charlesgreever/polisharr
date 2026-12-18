@@ -57,6 +57,8 @@ import {
   parsePlaybackListQuery,
 } from "./playback-diagnostics.ts";
 import {
+  activityOutcomes,
+  effectiveWriteMode,
   PLAYBACK_DIAGNOSTIC_DAYS,
   PLAYBACK_HISTORY_DAYS,
   PLAYBACK_HISTORY_MAX,
@@ -1574,7 +1576,8 @@ export function createApp(opts: AppOptions) {
   });
   app.get("/api/library/series", (c) => {
     const { offset, limit } = pageRequest(c.req.query("offset"), c.req.query("limit"));
-    return c.json(library.series(offset, limit));
+    const sort = c.req.query("sort");
+    return c.json(library.series(offset, limit, sort === "episodes" || sort === "suggestions" ? sort : "title", c.req.query("work") === "1"));
   });
   app.get("/api/library/series/:instanceId/:seriesId/episodes", (c) => {
     const seriesId = Number(c.req.param("seriesId"));
@@ -1833,7 +1836,7 @@ export function createApp(opts: AppOptions) {
     }, httpFetch);
     if (!result.ok) return c.json({ error: result.error }, 502);
     const siblings = store.itemsForPath(item.path, item.instanceId);
-    for (const row of siblings) store.addHistory(row.id, "searched", 0);
+    for (const row of siblings) store.addHistory(row.id, "searched", 0, Date.now(), { title: displayTitle(row) });
     store.deleteItemsForPath(item.path, item.instanceId);
     return c.json({ ok: true, ...store.movieHealth(), ...item.type === "episode" && item.arrSeriesId != null
       ? store.seriesHealth(item.instanceId, item.arrSeriesId)
@@ -1866,7 +1869,7 @@ export function createApp(opts: AppOptions) {
       }, httpFetch);
       if (!result.ok) return c.json({ error: result.error }, 502);
       const episodes = store.listSeriesEpisodes(item.instanceId, item.arrSeriesId);
-      for (const row of episodes) store.addHistory(row.id, "removed", 0);
+      for (const row of episodes) store.addHistory(row.id, "removed", 0, Date.now(), { title: displayTitle(row) });
       store.deleteSeries(item.instanceId, item.arrSeriesId);
       return c.json({ ok: true, episodeCount: 0, healthyCount: 0, suggestionCount: 0 });
     }
@@ -2436,7 +2439,8 @@ export function createApp(opts: AppOptions) {
 
   app.get("/api/history", (c) => {
     const { offset, limit } = pageRequest(c.req.query("offset"), c.req.query("limit"));
-    return c.json(store.historyPage(offset, limit));
+    const outcome = activityOutcomes.find((name) => name === c.req.query("outcome"));
+    return c.json(store.historyPage(offset, limit, { outcome, query: c.req.query("q")?.trim() }));
   });
 
   app.get("/api/work", (c) => {
@@ -2466,7 +2470,7 @@ export function createApp(opts: AppOptions) {
       queueActive: work.queueActive,
       review: work.review,
       errors: work.errors,
-      recent: store.historyPage(0, 8).items,
+      recent: store.historyPage(0, 8, { summary: true }).items,
       status: homeStatus(work),
       nodes: publicWorkNodes(),
       savingsByWeek: activity.savingsByWeek,
@@ -2709,6 +2713,7 @@ export function createApp(opts: AppOptions) {
 
   function publicJobPage(offset: number, limit: number) {
     const page = store.jobPage(offset, limit);
+    const defaultMode = store.getSettings().writeMode;
     const activity = new Map(store.nodeActivity().map((row) => [row.id, row]));
     const connections = store.getPlaybackSettings();
     const onlineNodes = [...activity.values()].filter((node) => node.enabled && nodeIsOnline(node.lastSeen, clusterNow()));
@@ -2728,7 +2733,8 @@ export function createApp(opts: AppOptions) {
       const online = assigned ? nodeIsOnline(assigned.lastSeen, now) : true;
       const busy = Boolean(assigned && assigned.running >= assigned.concurrency);
       const waiting = (job.status === "queued" || job.status === "held") && Boolean(assigned) && (!online || busy);
-      const playbackHold = (job.status === "queued" || job.status === "held" || job.status === "paused")
+      const pending = job.status === "queued" || job.status === "held" || job.status === "paused";
+      const playbackHold = pending
         ? publicPlaybackHold(playbackDecision(job.assignedNodeId ?? null))
         : null;
       const playbackReason = playbackHold?.reason === "playing" ? "playback" as const
@@ -2736,6 +2742,7 @@ export function createApp(opts: AppOptions) {
         : null;
       return {
         ...job,
+        pendingWriteMode: pending ? (isExecutablePlan(job.plan) ? effectiveWriteMode(job.plan, defaultMode) : defaultMode) : undefined,
         assignedNodeName: node?.name ?? null,
         waitingForNode: waiting,
         waitingReason: playbackReason ?? (waiting ? (online ? "busy" as const : "offline" as const) : null),

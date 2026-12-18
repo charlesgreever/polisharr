@@ -67,7 +67,9 @@ describe("interrupted Keep recovery", () => {
     await ctx.jobs.recoverInterruptedKeeps();
     expect(ctx.store.getReview("rev-1")).toBeUndefined();
     expect(ctx.store.historyPage(0, 10).items).toEqual([
-      expect.objectContaining({ itemId: ctx.itemId, outcome: "kept", bytesSaved: 10 }),
+      expect.objectContaining({ itemId: ctx.itemId, outcome: "kept", bytesSaved: 10,
+        comparison: expect.objectContaining({ before: compare(20, 10).source, after: compare(20, 10).sidecar }),
+      }),
     ]);
     expect(ctx.store.getItem(ctx.itemId)?.sizeBytes).toBe(10);
     expect(ctx.store.getItem(ctx.itemId)?.keptSizeBytes).toBe(10);
@@ -224,6 +226,9 @@ describe("interrupted Keep recovery", () => {
 
     const discarded = await ctx.jobs.discard("rev-1");
     expect(discarded).toMatchObject({ accepted: true });
+    expect(ctx.store.historyPage(0, 1).items).toMatchObject([{
+      outcome: "discarded", bytesSaved: 0, comparison: { before: { sizeBytes: 9 }, after: { sizeBytes: 10 } },
+    }]);
     expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
     ctx.close();
   });

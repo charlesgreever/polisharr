@@ -718,6 +718,7 @@ describe("video restoration", () => {
       expect(args.join(" ")).toContain("-c:a copy");
       expect(args.join(" ")).not.toContain("bwdif");
       expect(result.output.height).toBe(1080);
+      expect(result.videoEncoded).toBe(true);
       expect(readFileSync(sourcePath, "utf8")).toBe("source");
     } finally {
       vi.unstubAllEnvs();
@@ -1959,6 +1960,7 @@ describe("ISO remux and custom audio arguments", () => {
       });
       expect(result.output.videoCodec).toBe("hevc");
       expect(result.output.audio).toHaveLength(1);
+      expect(result.videoEncoded).toBe(false);
       expect(readFileSync(sourcePath, "utf8")).toBe("source");
     } finally {
       await rm(dir, { recursive: true, force: true });

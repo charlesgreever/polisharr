@@ -24,6 +24,10 @@ beforeEach(async () => {
   host = document.createElement("div");
   root = createRoot(host);
   await act(async () => root.render(createElement(MemoryRouter, null, createElement(SeriesPage))));
+  const options = host.querySelector<HTMLButtonElement>('button[aria-label="Options for Voyager"]')!;
+  expect(options.getAttribute("aria-expanded")).toBe("false");
+  await act(async () => options.click());
+  expect(options.getAttribute("aria-expanded")).toBe("true");
 });
 
 afterEach(async () => {

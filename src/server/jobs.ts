@@ -1,8 +1,10 @@
 import { restorationNeed, restorationLabels, type RestorationNeed } from "../restoration.ts";
+import { extname } from "node:path";
+import { subtitleTrackLabel } from "./tracks.ts";
 import { randomUUID } from "node:crypto";
 import { access } from "node:fs/promises";
 import type { Store } from "./store.ts";
-import type { HardwareInfo, InspectionReport, Job, JobPhase, ReviewAudioTrack, ReviewItem, Settings, Suggestion } from "./types.ts";
+import type { HardwareInfo, InspectionReport, Job, JobPhase, ReviewCompareFrame, ReviewItem, Settings, Suggestion } from "./types.ts";
 import { isTruncatedSourceError } from "./inspect.ts";
 import type { AlertSink } from "./alerts.ts";
 import { displayTitle } from "./titles.ts";
@@ -547,7 +549,10 @@ export class JobService {
     const writeMode = job.dispatchedWriteMode ?? "sidecar";
     const plan = { ...resolved, writeMode };
     try {
-      this.recordValidatedOutput({ job, item, report, sidecarPath, output, plan, writeMode, settings });
+      this.recordValidatedOutput({
+        job, item, report, sidecarPath, output, plan, writeMode, settings,
+        videoEncoded: typeof outputRaw.videoEncoded === "boolean" ? outputRaw.videoEncoded : undefined,
+      });
       if (writeMode === "direct") await this.resumeDirectIntent(id);
       await this.sweepReviewLeftovers();
       return { ok: true };
@@ -563,7 +568,7 @@ export class JobService {
       this.opts.store.updateJob(id, { status: "failed", error: message, nodeId: job.nodeId });
       this.noteTruncatedSource(item.id, message);
       this.opts.store.releaseJobLease(id);
-      this.opts.store.addHistory(item.id, "failed", 0, this.now());
+      this.opts.store.addHistory(item.id, "failed", 0, this.now(), { error: message });
       this.notifyJobFailed(displayTitle(item), message, job.nodeId);
       await this.sweepReviewLeftovers();
       return { ok: true };
@@ -577,7 +582,7 @@ export class JobService {
     if (!this.opts.store.leaseMatches(id, leaseToken)) return { error: "That job lease is not valid.", status: 409 };
     this.opts.store.updateJob(id, { status: "failed", error, nodeId: job.nodeId });
     this.noteTruncatedSource(job.itemId, error);
-    this.opts.store.addHistory(job.itemId, "failed", 0, this.now());
+    this.opts.store.addHistory(job.itemId, "failed", 0, this.now(), { error });
     const failedItem = this.opts.store.getItem(job.itemId);
     this.notifyJobFailed(failedItem ? displayTitle(failedItem) : job.displayTitle, error, job.nodeId);
     void this.sweepReviewLeftovers();
@@ -719,6 +724,7 @@ export class JobService {
         report,
         sidecarPath: result.sidecarPath,
         output: result.output,
+        videoEncoded: result.videoEncoded,
         plan,
         writeMode: plan.writeMode,
         settings,
@@ -743,7 +749,7 @@ export class JobService {
         const message = error instanceof Error ? error.message : "The job failed.";
         this.opts.store.updateJob(id, { status: "failed", error: message });
         this.noteTruncatedSource(job.itemId, message);
-        this.opts.store.addHistory(job.itemId, "failed", 0, this.now());
+        this.opts.store.addHistory(job.itemId, "failed", 0, this.now(), { error: message });
         this.notifyJobFailed(item ? displayTitle(item) : job.displayTitle, message, this.localNodeId());
       }
     } finally {
@@ -759,8 +765,7 @@ export class JobService {
           continue;
         }
         await this.unlinkSidecarIfLast(review);
-        this.opts.store.deleteReview(review.id);
-        this.opts.store.addHistory(review.itemId, "discarded", 0, this.now());
+        this.opts.store.recordDiscard(review, this.now());
         continue;
       }
       if (review.status === "waiting" && !review.mutationStarted) continue;
@@ -1052,9 +1057,7 @@ export class JobService {
           }
           if (job && outcome.placeMethod) this.opts.store.appendJobLog(job.id, placeMethodSentence(outcome.placeMethod));
           const saved = outcome.savedBytes;
-          if (this.opts.store.recordKeptEvent(claimed.sidecarPath, claimed.id, item.id, saved, this.now())) {
-            this.opts.store.addHistory(item.id, "kept", saved, this.now());
-          }
+          this.opts.store.recordKeptEvent(claimed, saved, this.now());
           const synced = await this.syncLibraryFile(current, outcome.destPath, claimed.sidecar.sizeBytes ?? current.sizeBytes);
           this.deleteReviewsForSidecar(claimed.sidecarPath);
           const warning = appendWarning(outcome.warning, synced.warning);
@@ -1079,9 +1082,7 @@ export class JobService {
       // Sidecar may already have been removed after a successful replace.
     }
     const saved = Math.max(0, (review.source.sizeBytes ?? 0) - (review.sidecar.sizeBytes ?? 0));
-    if (this.opts.store.recordKeptEvent(review.sidecarPath, review.id, review.itemId, saved, this.now())) {
-      this.opts.store.addHistory(review.itemId, "kept", saved, this.now());
-    }
+    this.opts.store.recordKeptEvent(review, saved, this.now());
     const item = this.opts.store.getItem(review.itemId);
     if (item) await this.syncLibraryFile(item, destPath, review.sidecar.sizeBytes ?? item.sizeBytes);
     else this.opts.store.updateItemFile(review.itemId, destPath, review.sidecar.sizeBytes ?? 0);
@@ -1252,9 +1253,8 @@ export class JobService {
       return { error: LIBRARY_SOURCE_GONE, status: 409 };
     }
     await this.unlinkSidecarIfLast(claimed);
-    this.opts.store.deleteReview(reviewId);
+    this.opts.store.recordDiscard(claimed, this.now());
     this.previews?.forgetReview(reviewId);
-    this.opts.store.addHistory(claimed.itemId, "discarded", 0, this.now());
     await this.sweepReviewLeftovers();
     return { accepted: true };
   }
@@ -1330,6 +1330,7 @@ export class JobService {
     report: InspectionReport;
     sidecarPath: string;
     output: InspectionReport;
+    videoEncoded?: boolean;
     plan: ExecutablePlan;
     writeMode: WriteMode;
     settings: Settings;
@@ -1350,37 +1351,30 @@ export class JobService {
     });
     const id = randomUUID();
     const provenance = this.reviewProvenance(input.job);
-    this.opts.store.finishJobWithReview({
+    const video = input.plan.video;
+    const review: ReviewItem = {
       id,
       jobId: input.job.id,
       itemId: input.item.id,
       displayTitle: displayTitle(input.item),
       status: "pending",
       flagged,
-      flagReason: flagged ? "The sidecar missed the size target or is larger than the original." : null,
+      flagReason: flagged ? "The finished copy missed the size target or is larger than the original." : null,
       sourcePath: input.item.path,
       sidecarPath: input.sidecarPath,
-      source: {
-        codec: input.report.videoCodec,
-        quality: input.item.quality,
-        sizeBytes: input.report.sizeBytes,
-        sizePerHourGb: input.report.sizePerHourGb,
-        durationSec: input.report.durationSec,
-        tracks: `${input.report.audio.length} audio / ${input.report.subtitles.length} subtitles`,
-        audio: reviewAudioTracks(input.report),
-      },
+      source: comparisonFrame(input.report, input.item.path, input.item.quality),
       sidecar: {
-        codec: input.output.videoCodec,
-        quality: input.item.quality,
-        sizeBytes: input.output.sizeBytes,
-        sizePerHourGb: input.output.sizePerHourGb,
-        durationSec: input.output.durationSec,
-        tracks: `${input.output.audio.length} audio / ${input.output.subtitles.length} subtitles`,
-        audio: reviewAudioTracks(input.output),
+        ...comparisonFrame(input.output, input.sidecarPath, input.item.quality),
+        videoEncoded: input.videoEncoded,
+        ...input.videoEncoded && video.kind !== "copy" && {
+          restoration: video.restoration,
+          restorationMode: video.restorationMode,
+        },
       },
       error: null,
       ...provenance,
-    });
+    };
+    this.opts.store.finishJobWithReview(review, flagged && input.writeMode !== "direct" ? this.now() : null);
     if (input.writeMode !== "direct") {
       this.opts.alerts?.noteReview({
         title: displayTitle(input.item),
@@ -1391,7 +1385,6 @@ export class JobService {
         nodeName: provenance.nodeName ?? null,
       }, this.now());
     }
-    if (flagged && input.writeMode !== "direct") this.opts.store.addHistory(input.item.id, "flagged", 0, this.now());
     return id;
   }
 
@@ -1451,14 +1444,25 @@ export function assignedToNode(assignedNodeId: string | null | undefined, localN
   return !assignedNodeId || assignedNodeId === localNodeId;
 }
 
-function reviewAudioTracks(report: InspectionReport): ReviewAudioTrack[] {
-  return report.audio.map((track) => ({
-    index: track.index,
-    language: track.language,
-    channels: track.channels,
-    codec: track.codec,
-    default: Boolean(track.default),
-  }));
+function comparisonFrame(report: InspectionReport, path: string, quality: string): ReviewCompareFrame {
+  const listed = report.listingState === "complete";
+  return {
+    codec: report.videoCodec,
+    container: extname(path).slice(1).toUpperCase(),
+    quality,
+    sizeBytes: report.sizeBytes,
+    sizePerHourGb: report.sizePerHourGb,
+    durationSec: report.durationSec,
+    width: report.width,
+    height: report.height,
+    bitDepth: report.bitDepth,
+    hdr: report.hdr,
+    tracks: listed ? `${report.audio.length} audio / ${report.subtitles.length} ${report.subtitles.length === 1 ? "subtitle" : "subtitles"}` : "Track list unavailable",
+    audio: listed ? report.audio.map(({ index, language, channels, codec, default: primary }) =>
+      ({ index, language, channels, codec, default: Boolean(primary) })) : undefined,
+    subtitles: listed ? report.subtitles.map((track) =>
+      subtitleTrackLabel(track).replace(/^Subtitle: /, "") + (track.default ? " (default)" : "")) : undefined,
+  };
 }
 
 function isClosedDb(error: unknown): boolean {

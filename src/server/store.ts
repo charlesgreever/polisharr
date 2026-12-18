@@ -28,11 +28,12 @@ import type {
   ReplacementOrigin,
   ReviewItem,
   ReviewStatus,
+  SeriesSort,
   Settings,
   Suggestion,
   VideoTarget,
 } from "./types.ts";
-import { PLAYBACK_HISTORY_DAYS, PLAYBACK_HISTORY_MAX } from "./types.ts";
+import { activityOutcomes, PLAYBACK_HISTORY_DAYS, PLAYBACK_HISTORY_MAX } from "./types.ts";
 import { suggestionWorkKey } from "./suggest.ts";
 import { parseFileRevision } from "./file-revision.ts";
 import { parseAudioMix, parseVideoTarget, type AudioMix } from "./types.ts";
@@ -81,6 +82,7 @@ export type SeriesSummaryRecord = {
   instanceName: string;
   arrSeriesId: number;
   showTitle: string;
+  posterItemId: string | null;
   episodeCount: number;
   healthyCount: number;
   suggestionCount: number;
@@ -322,6 +324,10 @@ export class Store {
       CREATE INDEX IF NOT EXISTS jobs_queue_status ON jobs (queue_visible, status);
     `);
     this.db.pragma("wal_checkpoint(TRUNCATE)");
+    this.ensureColumn("history", "event_title", "TEXT");
+    this.ensureColumn("history", "comparison", "TEXT");
+    this.ensureColumn("history", "error", "TEXT");
+    this.db.exec("CREATE INDEX IF NOT EXISTS history_recent ON history(created_at DESC, id)");
     this.ensureColumn("reviews", "intent_origin", "TEXT");
     this.ensureColumn("reviews", "intent_requested_at", "INTEGER");
     this.ensureColumn("reviews", "source_revision", "TEXT");
@@ -412,6 +418,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS jobs_position ON jobs(position);
       CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status, position);
       CREATE INDEX IF NOT EXISTS reviews_item ON reviews(item_id);
+      CREATE INDEX IF NOT EXISTS reviews_job ON reviews(job_id);
       CREATE INDEX IF NOT EXISTS file_errors_item ON file_errors(item_id);
     `);
     this.migrateSeriesVideoTargets();
@@ -879,10 +886,13 @@ export class Store {
     return row ? mapLibrarySnapshot(row) : undefined;
   }
 
-  seriesPage(offset: number, limit: number): { rows: SeriesSummaryRecord[]; total: number } {
+  seriesPage(offset: number, limit: number, sort: SeriesSort = "title", work = false): { rows: SeriesSummaryRecord[]; total: number } {
+    const order = sort === "suggestions" ? "suggestion_count DESC," : sort === "episodes" ? "episode_count DESC," : "";
+    const filter = work ? `HAVING MAX(${NEEDS_WORK_SQL})` : "";
     const rows = this.db.prepare(
       `SELECT i.instance_id, inst.name AS instance_name, inst.url AS instance_url, i.arr_series_id, i.show_title,
               MAX(i.tvdb_id) AS tvdb_id, MAX(i.title_slug) AS title_slug,
+              MIN(CASE WHEN i.poster_remote IS NOT NULL OR i.poster_bytes IS NOT NULL THEN i.id END) AS poster_item_id,
               COUNT(*) AS episode_count,
               SUM(CASE WHEN EXISTS (
                     SELECT 1 FROM suggestions s WHERE s.item_id = i.id AND s.dismissed = 0
@@ -898,14 +908,16 @@ export class Store {
        LEFT JOIN series_preferences svt ON svt.instance_id = i.instance_id AND svt.arr_series_id = i.arr_series_id
        WHERE i.type = 'episode' AND i.arr_series_id IS NOT NULL
        GROUP BY i.instance_id, inst.name, inst.url, i.arr_series_id, i.show_title, svt.video_target, svt.audio_mix
-       ORDER BY LOWER(i.show_title), i.instance_id, i.arr_series_id
+       ${filter}
+       ORDER BY ${order} LOWER(i.show_title), i.instance_id, i.arr_series_id
        LIMIT ? OFFSET ?`,
     ).all(limit, offset) as Record<string, unknown>[];
     const total = Number((this.db.prepare(
       `SELECT COUNT(*) AS n FROM (
-         SELECT 1 FROM library_items
+         SELECT 1 FROM library_items i
          WHERE type = 'episode' AND arr_series_id IS NOT NULL
          GROUP BY instance_id, arr_series_id, show_title
+         ${filter}
        )`,
     ).get() as { n: number }).n);
     return {
@@ -914,6 +926,7 @@ export class Store {
         instanceName: String(row.instance_name),
         arrSeriesId: Number(row.arr_series_id),
         showTitle: String(row.show_title ?? "Untitled series"),
+        posterItemId: row.poster_item_id == null ? null : String(row.poster_item_id),
         episodeCount: Number(row.episode_count),
         healthyCount: Number(row.healthy_count),
         suggestionCount: Number(row.suggestion_count),
@@ -1408,14 +1421,15 @@ export class Store {
     ).get() as { total: number; failed: number };
   }
 
-  jobPage(offset: number, limit: number): Page<Job & { plan: JobPlan }> {
+  jobPage(offset: number, limit: number): Page<Job & { plan: JobPlan; reviewStatus?: ReviewStatus }> {
     const total = Number((this.db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE queue_visible = 1").get() as { n: number }).n);
     const finishedCount = Number((this.db.prepare(
       "SELECT COUNT(*) AS n FROM jobs WHERE queue_visible = 1 AND status IN ('succeeded','failed','cancelled')",
     ).get() as { n: number }).n);
     const rows = this.db.prepare(
       `SELECT ${jobColumns("j")}, i.type AS item_type, i.title AS item_title, i.show_title AS item_show_title,
-              i.season AS item_season, i.episode AS item_episode, i.episode_title AS item_episode_title
+              i.season AS item_season, i.episode AS item_episode, i.episode_title AS item_episode_title,
+              (SELECT status FROM reviews WHERE job_id = j.id LIMIT 1) AS review_status
        FROM jobs j LEFT JOIN library_items i ON i.id = j.item_id
        WHERE j.queue_visible = 1
        ORDER BY CASE j.status
@@ -1435,6 +1449,7 @@ export class Store {
         const itemId = String(row.item_id);
         return {
           ...mapJob(row),
+          reviewStatus: row.review_status == null ? undefined : reviewStatus(row.review_status),
           displayTitle: title(row),
           href: row.item_type == null ? undefined : itemHref(row.item_type, itemId),
         };
@@ -1467,15 +1482,18 @@ export class Store {
   cancelActiveJobs(now = Date.now()): string[] {
     const cancel = this.db.transaction(() => {
       const rows = this.db.prepare(
-        "SELECT id, item_id FROM jobs WHERE status IN ('queued','held','paused','running') ORDER BY position",
+        `SELECT j.id, j.item_id, i.type AS item_type, i.title AS item_title, i.show_title AS item_show_title,
+                i.season AS item_season, i.episode AS item_episode, i.episode_title AS item_episode_title
+         FROM jobs j LEFT JOIN library_items i ON i.id = j.item_id
+         WHERE j.status IN ('queued','held','paused','running') ORDER BY j.position`,
       ).all() as Array<{ id: string; item_id: string }>;
       this.db.prepare(
         "UPDATE jobs SET status = 'cancelled', phase = 'idle', error = 'Cancelled.', finished_at = COALESCE(finished_at, ?) WHERE status IN ('queued','held','paused','running')",
       ).run(now);
       const history = this.db.prepare(
-        "INSERT INTO history (id, item_id, outcome, bytes_saved, created_at) VALUES (?, ?, 'cancelled', 0, ?)",
+        "INSERT INTO history (id, item_id, outcome, bytes_saved, created_at, event_title) VALUES (?, ?, 'cancelled', 0, ?, ?)",
       );
-      for (const row of rows) history.run(randomUUID(), row.item_id, now);
+      for (const row of rows) history.run(randomUUID(), row.item_id, now, joinedDisplayTitle(row, row.item_id));
       return rows.map((row) => row.id);
     });
     return cancel();
@@ -1676,9 +1694,10 @@ export class Store {
     ).run().changes;
   }
 
-  finishJobWithReview(row: ReviewItem): void {
+  finishJobWithReview(row: ReviewItem, flaggedAt: number | null): void {
     this.db.transaction(() => {
       this.insertReview(row);
+      if (flaggedAt != null) this.addReviewHistory(row, "flagged", 0, flaggedAt);
       this.updateJob(row.jobId, { status: "succeeded", phase: "idle", progress: 1 });
       this.releaseJobLease(row.jobId);
     })();
@@ -1908,55 +1927,86 @@ export class Store {
     this.db.prepare("DELETE FROM reviews WHERE id = ?").run(id);
   }
 
-  recordKeptEvent(sidecarPath: string, reviewId: string, itemId: string, bytesSaved: number, now: number): boolean {
-    const result = this.db
-      .prepare(
+  recordKeptEvent(review: ReviewItem, bytesSaved: number, now: number): void {
+    this.db.transaction(() => {
+      const result = this.db.prepare(
         "INSERT OR IGNORE INTO kept_events (sidecar_path, review_id, item_id, bytes_saved, created_at) VALUES (?, ?, ?, ?, ?)",
-      )
-      .run(sidecarPath, reviewId, itemId, bytesSaved, now);
-    return result.changes === 1;
+      ).run(review.sidecarPath, review.id, review.itemId, bytesSaved, now);
+      if (result.changes === 1) this.addReviewHistory(review, "kept", bytesSaved, now);
+    })();
   }
 
-  addHistory(itemId: string, outcome: ActivityOutcome, bytesSaved: number, now = Date.now()): void {
-    this.db
-      .prepare("INSERT INTO history (id, item_id, outcome, bytes_saved, created_at) VALUES (?, ?, ?, ?, ?)")
-      .run(randomUUID(), itemId, outcome, bytesSaved, now);
+  recordDiscard(review: ReviewItem, now: number): void {
+    this.db.transaction(() => {
+      this.deleteReview(review.id);
+      this.addReviewHistory(review, "discarded", 0, now);
+    })();
   }
 
-  listHistory(): HistoryRow[] {
-    return (this.db.prepare("SELECT * FROM history ORDER BY created_at DESC").all() as Record<string, unknown>[]).map((r) => {
-      const itemId = String(r.item_id);
-      const item = this.getItem(itemId);
-      return {
-        id: String(r.id),
-        itemId,
-        displayTitle: item?.title ?? itemId,
-        outcome: activityOutcome(r.outcome),
-        bytesSaved: Number(r.bytes_saved),
-        createdAt: Number(r.created_at),
-        href: item ? itemHref(item.type, item.id) : undefined,
-      };
+  private addReviewHistory(review: ReviewItem, outcome: "kept" | "discarded" | "flagged", saved: number, now: number): void {
+    this.addHistory(review.itemId, outcome, saved, now, {
+      comparison: {
+        before: review.source,
+        after: review.sidecar,
+        intentOrigin: review.intentOrigin,
+        nodeName: review.nodeName,
+        encodeMs: review.encodeMs,
+        flagReason: review.flagReason,
+      },
     });
   }
 
-  historyPage(offset: number, limit: number): Page<HistoryRow> {
-    const total = Number((this.db.prepare("SELECT COUNT(*) AS n FROM history").get() as { n: number }).n);
+  addHistory(itemId: string, outcome: ActivityOutcome, bytesSaved: number, now = Date.now(),
+    details: Pick<HistoryRow, "comparison" | "error"> & { title?: string } = {}): void {
+    const title = details.title ?? this.fileDisplayTitle(itemId);
+    this.db.prepare(
+      `INSERT INTO history (id, item_id, outcome, bytes_saved, created_at, event_title, comparison, error)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(randomUUID(), itemId, outcome, bytesSaved, now, title ?? null,
+      details.comparison ? JSON.stringify(details.comparison) : null, details.error ?? null);
+  }
+
+  listHistory(): HistoryRow[] {
+    return this.historyPage(0, -1).items;
+  }
+
+  historyPage(offset: number, limit: number, filters: { outcome?: ActivityOutcome; query?: string; summary?: boolean } = {}): Page<HistoryRow> {
+    const conditions: string[] = [];
+    const params: string[] = [];
+    if (filters.outcome) {
+      conditions.push("h.outcome = ?");
+      params.push(filters.outcome);
+    }
+    if (filters.query) {
+      conditions.push(`instr(unicode_lower(COALESCE(h.event_title,
+        i.show_title || ' ' || i.title, i.title, h.item_id)), unicode_lower(?)) > 0`);
+      params.push(filters.query);
+    }
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+    const join = "LEFT JOIN library_items i ON i.id = h.item_id";
+    const total = Number((this.db.prepare(
+      `SELECT COUNT(*) AS n FROM history h ${filters.query ? join : ""} ${where}`,
+    ).get(...params) as { n: number }).n);
     const rows = this.db.prepare(
-      `SELECT h.*, i.type AS item_type, i.title AS item_title, i.show_title AS item_show_title,
+      `SELECT h.id, h.item_id, h.outcome, h.bytes_saved, h.created_at, h.event_title,
+              ${filters.summary ? "" : "h.comparison, h.error,"}
+              i.type AS item_type, i.title AS item_title, i.show_title AS item_show_title,
               i.season AS item_season, i.episode AS item_episode, i.episode_title AS item_episode_title
-       FROM history h LEFT JOIN library_items i ON i.id = h.item_id
+       FROM history h ${join} ${where}
        ORDER BY h.created_at DESC, h.id LIMIT ? OFFSET ?`,
-    ).all(limit, offset) as Record<string, unknown>[];
+    ).all(...params, limit, offset) as Record<string, unknown>[];
     return page(rows.map((row) => {
       const itemId = String(row.item_id);
       return {
         id: String(row.id),
         itemId,
-        displayTitle: joinedDisplayTitle(row, itemId),
+        displayTitle: row.event_title == null ? joinedDisplayTitle(row, itemId) : String(row.event_title),
         outcome: activityOutcome(row.outcome),
         bytesSaved: Number(row.bytes_saved),
         createdAt: Number(row.created_at),
         href: row.item_type == null ? undefined : itemHref(row.item_type, itemId),
+        comparison: row.comparison == null ? undefined : JSON.parse(String(row.comparison)) as HistoryRow["comparison"],
+        error: row.error == null ? undefined : String(row.error),
       };
     }), total, offset, limit);
   }
@@ -3097,7 +3147,8 @@ function reviewStatus(value: unknown): ReviewStatus {
 }
 
 function activityOutcome(value: unknown): ActivityOutcome {
-  if (value === "kept" || value === "discarded" || value === "flagged" || value === "failed" || value === "cancelled" || value === "searched" || value === "removed") return value;
+  const outcome = activityOutcomes.find((name) => name === value);
+  if (outcome) return outcome;
   throw new Error(`The saved activity outcome ${String(value)} is invalid.`);
 }
 

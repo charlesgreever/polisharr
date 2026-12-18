@@ -305,7 +305,7 @@ export class WorkerLoop {
       const done = await this.postJson(`/api/cluster/jobs/${job.id}/complete`, {
         leaseToken: slot.leaseToken,
         sidecarPath: result.sidecarPath,
-        output: result.output,
+        output: { ...result.output, videoEncoded: result.videoEncoded },
       });
       if (!done.ok && done.status === 409) await removeReviewArtifact(result.sidecarPath);
     } catch (error) {

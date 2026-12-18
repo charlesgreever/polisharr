@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   FINISHED_HEADING,
   partitionQueueJobs,
+  planLabel,
   queueFinishedWhen,
   queueNodeLine,
   queueToolbar,
@@ -99,5 +100,25 @@ describe("Queue sections", () => {
       assignedNodeName: "5090",
       playbackHold: { sentence: "Waiting for Jellyfin playback to finish", detail: "Living Room" },
     })).toBe("Living Room");
+  });
+});
+
+describe("Queue details", () => {
+  it("shows a paused job or schedule hold before a temporary node delay", () => {
+    const busy = { waitingForNode: true, waitingReason: "busy" as const, assignedNodeName: "Media server" };
+    expect(queueWaitingStatus({ ...busy, status: "paused" })).toBe("Paused");
+    expect(queueWaitingStatus({ ...busy, status: "held" })).toBe("Waiting for off-peak hours");
+    expect(queueWaitingStatus({ ...busy, status: "queued", waitingReason: "offline" })).toBe("Media server is offline");
+  });
+
+  it("names the target and uses the write mode in effect when processing started", () => {
+    expect(planLabel({
+      ...job("job", "running"), writeMode: "sidecar", dispatchedWriteMode: "direct",
+      plan: { video: { kind: "size", targetBytes: 2 * 1024 ** 3, codec: "av1" } },
+    })).toBe("AV1 · 2.00 GB target · Direct write");
+    expect(planLabel({ ...job("follow", "held"), writeMode: "sidecar", pendingWriteMode: "direct" }))
+      .toBe("Direct write");
+    expect(planLabel({ ...job("copy", "queued"), writeMode: "sidecar", plan: { video: { kind: "copy" } } }))
+      .toBe("Copy video · Review copy");
   });
 });

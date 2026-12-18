@@ -4,6 +4,7 @@ import { BrowserRouter } from "react-router-dom";
 import { App } from "./App";
 import { applyTheme, resolveTheme } from "./theme";
 import "./index.css";
+import "./lists.css";
 
 applyTheme(resolveTheme());
 

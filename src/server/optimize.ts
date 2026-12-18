@@ -225,6 +225,7 @@ export function optimizerWorkDir(reviewDir: string, nodeId?: string, jobId?: str
 }
 
 export type OptimizeResult = {
+  videoEncoded?: boolean;
   sidecarPath: string;
   output: InspectionReport;
 };
@@ -332,6 +333,7 @@ export function ffmpegOptimizer(options: { capacity?: CapacityProbe } = {}): Opt
     const temps: string[] = [];
     try {
       let current = req.sourcePath;
+      let videoEncoded = false;
       const emit = progressEmitter(req.onPhase);
       if (isIsoPath(req.sourcePath)) {
         emit("muxing", 0.02);
@@ -414,6 +416,7 @@ export function ffmpegOptimizer(options: { capacity?: CapacityProbe } = {}): Opt
             isCancelled: req.isCancelled,
           });
           throwIfSourceEndedEarly(sourceRead, req.report.durationSec);
+          videoEncoded = true;
           current = encoded;
         }
       }
@@ -438,7 +441,7 @@ export function ffmpegOptimizer(options: { capacity?: CapacityProbe } = {}): Opt
         );
       }
       assertTrackIntegrity(plan, output, req.report);
-      return { sidecarPath, output };
+      return { sidecarPath, output, videoEncoded };
     } catch (error) {
       await removeReviewArtifact(sidecarPath);
       throw error;

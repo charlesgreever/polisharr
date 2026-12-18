@@ -1,10 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
 import { api, type LibraryRow } from "../api";
 import { PageHead } from "../components/Shell";
 import { RefreshLibrary } from "../components/RefreshLibrary";
 import { LibraryHealthPills } from "../components/LibraryHealthPills";
-import { LibraryMediaCells, LibraryMediaHeaders } from "../components/LibraryMediaCells";
+import { LibraryMediaRow, LibraryMediaHeaders } from "../components/LibraryMediaCells";
 import { loadRetainedPages, mergePage } from "../library-pages";
 
 export function MoviesPage() {
@@ -13,7 +12,7 @@ export function MoviesPage() {
   const [work, setWork] = useState(false);
   const [error, setError] = useState("");
   const [nextOffset, setNextOffset] = useState<number | null>(0);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [total, setTotal] = useState(0);
   const [libraryTotal, setLibraryTotal] = useState(0);
   const [healthyCount, setHealthyCount] = useState(0);
@@ -135,81 +134,70 @@ export function MoviesPage() {
   }, [sort, work]);
 
   return (
-    <section>
+    <section className="collection">
       <PageHead title="Movies">
         <RefreshLibrary onDone={() => void load(true)} />
       </PageHead>
       {libraryTotal > 0 && (
-        <div className="mt-4 flex flex-col gap-2 text-sm text-muted">
-          <div className="flex flex-wrap items-center gap-2">
-            <span>{libraryTotal} movies</span>
-          </div>
-          <LibraryHealthPills
-            healthyCount={healthyCount}
-            suggestionCount={suggestionCount}
-            work={work}
-            onWorkChange={setWork}
-            noun="movies"
-          />
+        <div className="list-toolbar">
+          <strong>{libraryTotal.toLocaleString()} {libraryTotal === 1 ? "movie" : "movies"}</strong>
+          <LibraryHealthPills healthyCount={healthyCount} suggestionCount={suggestionCount}
+            work={work} onWorkChange={setWork} noun="movies" />
+          <label className="list-sort">Sort by
+            <select value={sort} onChange={(event) => {
+              const next = event.target.value;
+              if (next === "title" || next === "size" || next === "quality") setSort(next);
+            }}>
+              <option value="title">Title (A–Z)</option>
+              <option value="size">Largest first</option>
+              <option value="quality">Quality (A–Z)</option>
+            </select>
+          </label>
         </div>
       )}
-      {error && <p className="mt-3 text-sm text-rose-400">{error}</p>}
+      {error && <p className="form-error" role="alert">{error}</p>}
       {items.length === 0 ? (
-        <div className="empty">
-          <div className="space-y-3">
-            <p>{work && libraryTotal > 0 ? "Nothing needs work. Every movie is healthy." : "No movies loaded yet. Refresh pulls titles from the Radarr connections in Settings."}</p>
-            {!work && <RefreshLibrary onDone={() => void load(true)} />}
-          </div>
+        !error && <div className="empty">
+          {loading ? "Loading movies…" : work && libraryTotal > 0 ? "Every movie is healthy."
+            : "Refresh the library to load movies from Radarr."}
         </div>
       ) : (
-        <div className="table-card">
-          <table className="dense">
+        <div className="list-panel">
+          <table className="library-table movie-table">
             <thead>
               <tr>
-                <th className="w-12">Poster</th>
-                <th><button type="button" onClick={() => setSort("title")}>Title</button></th>
+                <th aria-sort={sort === "title" ? "ascending" : undefined}>
+                  <button type="button" onClick={() => setSort("title")}>Title</button>
+                </th>
                 <LibraryMediaHeaders
+                  sort={sort}
                   onQuality={() => setSort("quality")}
                   onSize={() => setSort("size")}
                   encodeTarget
-                  encodeTargetTip="Chooses HEVC or AV1 for automatic Suggestions on that movie. House default follows the Movies target in Settings. Queue uses the automatic suggestion."
-                  actionsTip="Queue uses the automatic suggestion. Force adds the title to Suggestions. Stereo adds a stereo track to the plan. Exempt keeps a large file off the size cap so Polisharr only offers language cleanup and stereo. Replace and Remove change the movie in Radarr."
+                  encodeTargetTip="Choose the video format for this movie. Default follows the Movies target in Settings."
+                  actionsTip="Queue schedules the suggested work. Open More actions to edit the plan, exempt the movie from the size cap or manage it in Radarr."
                 />
               </tr>
             </thead>
             <tbody>
               {items.map((item) => (
-                <tr key={item.id} id={item.id}>
-                  <td>
-                    {item.hasPoster ? (
-                      <img src={`/api/library/${item.id}/poster`} alt="" className="h-14 w-10 rounded-md object-cover ring-1 ring-white/10" />
-                    ) : (
-                      <div className="h-14 w-10 rounded-md bg-canvas ring-1 ring-ink/15" />
-                    )}
-                  </td>
-                  <td className="min-w-44">
-                    <Link className="font-medium text-ink hover:text-accent" to={item.href || `/movies/${item.id}`}>
-                      {item.displayTitle}
-                    </Link>
-                    <div className="mt-0.5 text-xs text-muted">{item.instanceName}</div>
-                  </td>
-                  <LibraryMediaCells
-                    item={item}
-                    encodeTarget
-                    onDone={() => void refreshLoaded()}
-                    onHealth={(health) => {
-                      setHealthyCount(health.healthyCount);
-                      setSuggestionCount(health.suggestionCount);
-                    }}
-                    houseVideoTarget={houseVideoTarget}
-                    av1Available={av1Available}
-                  />
-                </tr>
+                <LibraryMediaRow
+                  key={item.id}
+                  item={item}
+                  onDone={() => void refreshLoaded()}
+                  onHealth={(health) => {
+                    setHealthyCount(health.healthyCount);
+                    setSuggestionCount(health.suggestionCount);
+                  }}
+                  houseVideoTarget={houseVideoTarget}
+                  av1Available={av1Available}
+                />
               ))}
             </tbody>
           </table>
           {nextOffset != null && (
-            <div className="p-3 text-center">
+            <div className="list-footer">
+              <span>{items.length.toLocaleString()} of {total.toLocaleString()} movies</span>
               <button className="btn-secondary" type="button" disabled={loading} onClick={() => void load()}>
                 {loading ? "Loading…" : "Load more movies"}
               </button>

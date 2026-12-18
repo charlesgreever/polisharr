@@ -1,5 +1,3 @@
-import type { Restoration, RestorationMode, ScanDepth } from "../restoration.ts";
-
 export type ArrKind = "radarr" | "sonarr";
 export type PlayerKind = "plex" | "jellyfin";
 export type MediaType = "movie" | "episode";
@@ -387,8 +385,6 @@ export type ReviewCompareFrame = SuggestionNowAfter & {
   bitDepth?: number;
   hdr?: InspectionReport["hdr"];
   videoEncoded?: boolean;
-  restoration?: Restoration;
-  restorationMode?: RestorationMode;
 };
 
 export type ReviewItem = {
@@ -447,8 +443,6 @@ export type ActivityOutcomes = {
 };
 
 export type HardwareInfo = {
-  upscaleOnly?: boolean;
-  restoration?: Restoration;
   backend: HardwareBackend;
   cuda: boolean;
   vaapi: boolean;
@@ -515,8 +509,6 @@ export type VideoSizeTranscode = {
   codec: VideoTarget;
   targetBytes: number;
   downscale1080p: boolean;
-  restoration?: Restoration;
-  restorationMode?: RestorationMode;
   bitDepth: number;
   /** False: bulk size-cap encode that may be skipped after mux. Missing/true: encode must run (codec, Force, or custom). */
   mustEncode?: boolean;
@@ -526,8 +518,6 @@ export type VideoQualityTranscode = {
   codec: VideoTarget;
   quality: number;
   downscale1080p: boolean;
-  restoration?: Restoration;
-  restorationMode?: RestorationMode;
   bitDepth: number;
 };
 export type VideoIntent = VideoCopy | VideoSizeTranscode | VideoQualityTranscode;
@@ -564,6 +554,13 @@ export type ExecutablePlan = {
   category: SizeCategory;
 };
 
+// Older browsers and saved jobs can still request a filter that the worker no longer runs.
+export function usesRetiredPreset(video: unknown): boolean {
+  return typeof video === "object" && video !== null && ("restoration" in video || "restorationMode" in video);
+}
+
+export const RETIRED_PRESET = "Polisharr no longer supports this preset. Choose a new video plan.";
+
 export function planHasVideoTranscode(plan: ExecutablePlan): boolean {
   return plan.video.kind !== "copy";
 }
@@ -593,10 +590,10 @@ export type CustomSubtitleChoice = {
   index: number;
   action: "keep" | "remove";
 };
-export type CustomVideoDraft = { restorationMode?: RestorationMode; scanDepth?: ScanDepth } & (
-  | { mode: "copy"; downscale1080p?: boolean; restoration?: Restoration }
-  | { mode: "size"; targetBytes: number; codec?: VideoTarget; downscale1080p?: boolean; restoration?: Restoration }
-  | { mode: "quality"; quality: number; codec?: VideoTarget; downscale1080p?: boolean; restoration?: Restoration });
+export type CustomVideoDraft =
+  | { mode: "copy"; downscale1080p?: boolean }
+  | { mode: "size"; targetBytes: number; codec?: VideoTarget; downscale1080p?: boolean }
+  | { mode: "quality"; quality: number; codec?: VideoTarget; downscale1080p?: boolean };
 export type CustomPlanDraft = {
   remuxToMkv?: boolean;
   video?: CustomVideoDraft;

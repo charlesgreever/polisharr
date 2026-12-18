@@ -1,4 +1,3 @@
-import { restorationHeight, restorationOptions, type Restoration } from "../restoration.ts";
 import { execFile, spawn } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { mkdir, readdir, rm, rmdir, stat, statfs, unlink, writeFile } from "node:fs/promises";
@@ -6,7 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { isDolbyVisionProfile5, isIsoPath, MAX_FEATURE_SEC, parseFfprobe, truncatedSourceReason } from "./inspect.ts";
 import type { ExecutablePlan, InspectionReport, Suggestion, WriteMode } from "./types.ts";
-import { keepWritesLanguage, planHasVideoTranscode } from "./types.ts";
+import { keepWritesLanguage, planHasVideoTranscode, RETIRED_PRESET, usesRetiredPreset } from "./types.ts";
 import {
   audioFillsSizeCap,
   copiedAudioBitrateBps,
@@ -291,7 +290,7 @@ export function resolvePlan(value: Suggestion | ExecutablePlan | undefined, writ
 
 export function shouldSkipSizeEncode(plan: ExecutablePlan, working: InspectionReport): boolean {
   if (plan.video.kind !== "size") return false;
-  if (plan.video.mustEncode !== false || plan.video.restorationMode === "upscale") return false;
+  if (plan.video.mustEncode !== false) return false;
   const durationSec = Math.max(working.durationSec, 1);
   const hours = durationSec / 3600;
   const capGbPerHour = hours > 0 ? plan.video.targetBytes / 1024 ** 3 / hours : 0;
@@ -323,6 +322,7 @@ export type CapacityProbe = (path: string) => Promise<number>;
 export function ffmpegOptimizer(options: { capacity?: CapacityProbe } = {}): Optimizer {
   return async (req) => {
     const plan = resolvePlan(req.plan ?? req.suggestion, req.plan?.writeMode ?? "sidecar");
+    if (usesRetiredPreset(plan.video)) throw new Error(RETIRED_PRESET);
     await mkdir(req.reviewDir, { recursive: true });
     const plannedBytes = plan.estimatedOutputBytes ?? req.report.sizeBytes;
     await assertReviewCapacity(req.reviewDir, Math.max(req.report.sizeBytes, plannedBytes) + 256 * 1024 ** 2, options.capacity);
@@ -389,21 +389,11 @@ export function ffmpegOptimizer(options: { capacity?: CapacityProbe } = {}): Opt
           const encodePlan = sizePlanForWorkingFile(
             plan.video.kind === "copy"
               ? plan
-              : { ...plan, video: { ...plan.video, bitDepth: plan.video.restoration ? 10 : encodeReport.bitDepth || plan.video.bitDepth } },
+              : { ...plan, video: { ...plan.video, bitDepth: encodeReport.bitDepth || plan.video.bitDepth } },
             durationReport,
           );
           const durationSec = Math.max(durationReport.durationSec, 1);
-          const args = encodeArgs(current, encoded, { ...req, plan: encodePlan, report: durationReport });
-          let binary = req.ffmpeg;
-          if (encodePlan.video.kind !== "copy" && encodePlan.video.restoration === "06") {
-            const dir = process.env.POLISHARR_FSRCNN_DIR;
-            if (!dir) throw new Error("Install the AI restoration helper on this node to use preset 06.");
-            binary = join(dir, "bin/python");
-            const helperArgs = [join(dir, "fsrcnn.py")];
-            if (encodePlan.video.restorationMode === "upscale") helperArgs.push("--upscale-only");
-            args.unshift(...helperArgs, current, String(durationReport.videoIndex ?? ""), req.ffmpeg);
-          }
-          await run(binary, args, {
+          await run(req.ffmpeg, encodeArgs(current, encoded, { ...req, plan: encodePlan, report: durationReport }), {
             onLog: (text) => {
               noteSourceRead(sourceRead, text);
               req.onLog?.(text);
@@ -440,7 +430,7 @@ export function ffmpegOptimizer(options: { capacity?: CapacityProbe } = {}): Opt
             : "The finished file is missing duration or is shorter than the original.",
         );
       }
-      assertTrackIntegrity(plan, output, req.report);
+      assertTrackIntegrity(plan, output);
       return { sidecarPath, output, videoEncoded };
     } catch (error) {
       await removeReviewArtifact(sidecarPath);
@@ -454,15 +444,12 @@ export function ffmpegOptimizer(options: { capacity?: CapacityProbe } = {}): Opt
   };
 }
 
-function assertTrackIntegrity(plan: ExecutablePlan, output: InspectionReport, source: InspectionReport): void {
+function assertTrackIntegrity(plan: ExecutablePlan, output: InspectionReport): void {
   if (!output.videoCodec || output.videoCodec === "unknown" || output.width <= 0 || output.height <= 0) {
     throw new Error("The finished file has no playable video stream.");
   }
   if (plan.video.kind !== "copy" && !new RegExp(plan.video.codec === "av1" ? "av1" : "hevc|h265", "i").test(output.videoCodec)) {
     throw new Error(`The finished file has ${output.videoCodec} video; the plan requested ${plan.video.codec.toUpperCase()}.`);
-  }
-  if (plan.video.kind !== "copy" && plan.video.restoration && output.height !== restorationHeight(source)) {
-    throw new Error("The restored video has the wrong height. Check the source and encoder.");
   }
   const expectedAudio = plan.audio.filter((op) => op.op !== "remove").length;
   const expectedSubtitles = plan.subtitles.filter((op) => op.op === "keep").length;
@@ -970,23 +957,6 @@ export function videotoolboxQuality(cq: number): number {
   return Math.max(1, Math.min(100, Math.round(100 - cq * 1.5)));
 }
 
-function restorationFilter(
-  preset: Restoration,
-  report: InspectionReport,
-  { deinterlace, upload, tenBit }: { deinterlace: boolean; upload: boolean; tenBit: boolean },
-): string {
-  const filters: string[] = [];
-  // Preset 06 handles deinterlacing before it doubles the picture in the AI helper.
-  if (preset === "03" && deinterlace) filters.push("bwdif=mode=send_frame:parity=auto:deint=all");
-  if (restorationHeight(report) === report.height) {
-    filters.push(`scale=w=${report.width}:h=${report.height}:flags=lanczos`);
-  } else {
-    filters.push("scale=w=round(540*dar)*2:h=1080:flags=lanczos", "setsar=1");
-  }
-  if (upload) filters.push(tenBit ? "format=p010le" : "format=nv12", "hwupload=extra_hw_frames=64");
-  return filters.join(",");
-}
-
 export function encodeArgs(source: string, dest: string, req: OptimizeRequest): string[] {
   const plan = req.plan ?? (req.suggestion ? planFromSuggestion(req.suggestion) : undefined);
   const video = plan?.video;
@@ -995,19 +965,11 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
   const encoder = videoEncoder(req.backend, codec, qsv);
   const tenBit = (video && video.kind !== "copy" ? video.bitDepth : req.report.bitDepth) >= 10;
   const downscale = video?.kind !== "copy" && Boolean(video?.downscale1080p);
-  const restoration = video && video.kind !== "copy" ? video.restoration : undefined;
-  const upscaleOnly = video?.kind !== "copy" && video?.restorationMode === "upscale";
-  if (restoration && !restorationOptions(req.report).includes(restoration)) {
-    throw new Error("The current video no longer supports this restoration option. Inspect it again before encoding.");
-  }
-  if (upscaleOnly && (!restoration || restorationHeight(req.report) <= req.report.height)) {
-    throw new Error("Upscale only requires a restoration preset that increases the video height.");
-  }
   const sourceBitDepth = req.report.bitDepth;
-  const nvdec = !restoration && usesNvdec(req.backend, req.report.videoCodec, sourceBitDepth);
-  const vaapiDecode = !restoration && !qsv && usesVaapiDecode(req.backend, req.report.videoCodec, sourceBitDepth);
-  const qsvDecode = !restoration && usesQsvDecode(qsv, req.report.videoCodec, sourceBitDepth);
-  const videotoolboxDecode = !restoration && usesVideotoolboxDecode(req.backend, req.report.videoCodec, sourceBitDepth);
+  const nvdec = usesNvdec(req.backend, req.report.videoCodec, sourceBitDepth);
+  const vaapiDecode = !qsv && usesVaapiDecode(req.backend, req.report.videoCodec, sourceBitDepth);
+  const qsvDecode = usesQsvDecode(qsv, req.report.videoCodec, sourceBitDepth);
+  const videotoolboxDecode = usesVideotoolboxDecode(req.backend, req.report.videoCodec, sourceBitDepth);
   const args = ["-hide_banner", "-nostdin", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y"];
   if (qsv) {
     const device = req.vaapiDevice || "/dev/dri/renderD128";
@@ -1034,25 +996,14 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
     args.push("-reinit_filter:v", "0");
   }
   const videoMap = req.report.videoIndex == null ? "0:v:0" : `0:${req.report.videoIndex}`;
-  args.push("-i", source);
-  if (restoration === "06") {
-    if (req.backend !== "cuda" || qsv) throw new Error("Preset 06 requires an NVIDIA GPU.");
-    args.push("-isync", "0", "-i", "pipe:0");
-  }
-  args.push("-map", restoration === "06" ? "1:v:0" : videoMap, "-map", "0:a?", "-map", "0:s?", "-map", "0:t?");
+  args.push("-i", source, "-map", videoMap, "-map", "0:a?", "-map", "0:s?", "-map", "0:t?");
   const sd = req.report.height > 0 && req.report.height <= 576;
-  if (sd || restoration) {
+  if (sd) {
     // A DVD transfer can report 20 fps while individual frames last 33 or 50 ms.
     // Keep the input clock so the encoder can represent both intervals.
     args.push("-fps_mode:v", "passthrough", "-enc_time_base:v", "demux");
   }
-  if (restoration) {
-    args.push("-vf", restorationFilter(restoration, req.report, {
-      deinterlace: !upscaleOnly,
-      upload: qsv || req.backend === "vaapi",
-      tenBit,
-    }));
-  } else if (qsv) {
+  if (qsv) {
     const format = tenBit ? "p010le" : "nv12";
     if (qsvDecode) {
       // Even a format-only QSV filter rounds variable DVD timestamps to the nominal frame rate.
@@ -1085,10 +1036,6 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
     if (codec !== "av1") args.push("-tag:v", "hvc1");
   }
   if (tenBit && codec !== "av1") args.push("-profile:v", "main10");
-  if (restoration && req.backend === "cuda") {
-    args.push("-preset", "p4");
-    if (video?.kind === "quality") args.push("-b:v", "0");
-  }
   if (video?.kind === "quality") {
     if (qsv) args.push("-global_quality", String(video.quality));
     else if (req.backend === "vaapi") args.push("-qp", String(video.quality));

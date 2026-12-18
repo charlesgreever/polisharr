@@ -115,25 +115,6 @@ Series headers also have **Preferred audio**:
 
 Add stereo on a row still works for one episode. Queue still writes a sidecar. Keep still replaces the library file.
 
-## DVD Restoration
-
-Open **Video** on a title or use the controls on **Series**. Choose a **Restoration mode**.
-
-- **Scan for interlacing** checks three scenes by default. Choose **Deep scan** to check 17 scenes. A single scene with enough comb-like lines can qualify the file. On a title, click **Check for interlacing** before choosing a preset.
-- **Force restoration** skips detection and deinterlaces every eligible file. Use it when you can see combing that the scan missed.
-- **Upscale only** skips detection and deinterlacing. It enlarges videos under both 1920 pixels wide and 1080 lines tall. Use it for clean, smaller pictures.
-
-For a whole show, choose a preset on **Series** and click **Restore series**. In scan mode, Polisharr checks the current episodes in small batches. You can stop the scan before it finishes. Check the eligible count, output codec and free space before confirming. New imports keep their normal settings.
-
-- **03** uses BWDIF to remove comb-like lines on moving edges, then scales the picture with Lanczos.
-- **06** uses the same deinterlacing step and runs [FSRCNN](https://github.com/Saafke/FSRCNN_Tensorflow) before the final scale. The Docker image includes the model. This preset needs even video dimensions and an NVIDIA GPU with CUDA and NVENC.
-
-Both presets encode once at 10-bit quality 18. Polisharr uses the movie or series encode target when you set one. Otherwise it uses the Movies or TV target in Settings. If you choose AV1, a single online node must support both AV1 and the preset. Polisharr preserves timing, scales smaller pictures to 1080 lines and keeps the dimensions of videos already at least 1920 pixels wide or 1080 lines tall.
-
-Polisharr checks inspected SDR files at any resolution. All modes skip disc images. Scan mode also skips progressive video, uncertain results and scan failures. Series runs also skip exclusions, active jobs and files awaiting Review. They keep audio and subtitles and count shared episode files once.
-
-Each full copy goes to **Review**, even with direct write enabled. Compare motion and fine detail before choosing **Keep**. Deinterlacing can soften progressive video. See [Restoring DVD Transfers](docs/dvd-restoration-research.md) for details.
-
 ## Identify Unknown Languages
 
 Untagged audio and subtitles (`und` or unknown) are otherwise offered for removal. A file whose only soundtrack is untagged keeps that track, so cleanup cannot silence it. A lone untagged subtitle stays too. On the title page, **Identify language** names the track before you decide. **Use** saves the language on the inspection and refreshes Suggestions. The library file keeps the old tag until Keep or a direct write replaces it.

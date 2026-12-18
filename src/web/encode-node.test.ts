@@ -19,17 +19,6 @@ function node(over: Partial<ClusterNode> & Pick<ClusterNode, "id" | "name" | "ha
 }
 
 describe("encode node picker", () => {
-  it("offers only nodes with upscale-only support when moving an upscale job", () => {
-    const gpu = node({
-      id: "nvidia",
-      name: "NVIDIA",
-      hardware: { backend: "cuda", cuda: true, vaapi: false, av1: true, restoration: "06", reason: null },
-    });
-    const upgraded = { ...gpu, id: "upgraded", hardware: { ...gpu.hardware, upscaleOnly: true } };
-    const need = encodeNeedFromPlan({ video: { kind: "quality", codec: "av1", restoration: "06", restorationMode: "upscale" } });
-    expect(capableEncodeNodes([gpu, upgraded], need).map((row) => row.id)).toEqual(["upgraded"]);
-  });
-
   it("does not call the machine picker Encode target", () => {
     expect(encodeNeedFromPlan({ video: { kind: "size", codec: "av1" } })).toBe("av1");
     expect(encodeNeedFromAfterCodec("av1")).toBe("av1");

@@ -1,4 +1,3 @@
-import { restorationNeed, restorationLabels, type RestorationNeed } from "../restoration.ts";
 import { extname } from "node:path";
 import { subtitleTrackLabel } from "./tracks.ts";
 import { randomUUID } from "node:crypto";
@@ -27,6 +26,8 @@ import {
 import { clearStagedBackup, promote, promotedPath, recoverStagedReplace, stagedBackupPath, type PromoteInput, type PromoteResult } from "./promote.ts";
 import { assignProfile, PROFILE_NAMES } from "./arr-profiles.ts";
 import {
+  RETIRED_PRESET,
+  usesRetiredPreset,
   effectiveWriteMode,
   houseVideoTarget,
   PLAYBACK_REPLACEMENT_PREFLIGHT_MS,
@@ -38,7 +39,7 @@ import {
 } from "./types.ts";
 import { isoInspectionLooksStale, normalizeInspection } from "./inspect.ts";
 import { refreshAndRenameArr } from "./arr.ts";
-import { encodeNeedFromPlan, isAnyOpenNode, nodeIsOnline, LEASE_MS, nodeCanEncode, pickOpenEncodeNode, type RemoteJobDocument } from "./cluster.ts";
+import { encodeNeedFromPlan, isAnyOpenNode, LEASE_MS, nodeCanEncode, pickOpenEncodeNode, type RemoteJobDocument } from "./cluster.ts";
 import type { PreviewCoordinator } from "./review-previews.ts";
 import { encodeApiLabel } from "./hardware.ts";
 import { placeMethodSentence } from "./fs-copy.ts";
@@ -217,33 +218,7 @@ export class JobService {
     return { id };
   }
 
-  restorationAvailable(need: RestorationNeed, id?: string | null): boolean {
-    return this.opts.store.listNodes().some((node) =>
-      (!id || node.id === id) && node.enabled && nodeIsOnline(node.lastSeen, this.now()) && nodeCanEncode(node, need));
-  }
-
   enqueueCustom(
-    itemId: string,
-    plan: import("./types.ts").ExecutablePlan,
-    options: boolean | EnqueueOptions = false,
-  ) {
-    const result = this.insertCustom(itemId, plan, options);
-    if ("id" in result) void this.tick();
-    return result;
-  }
-
-  enqueueRestorations(entries: { itemId: string; plan: import("./types.ts").ExecutablePlan }[]) {
-    let queued = 0;
-    this.opts.store.queueBatch(() => {
-      for (const { itemId, plan } of entries) {
-        if ("id" in this.insertCustom(itemId, plan, { assignedNodeId: "any" })) queued++;
-      }
-    });
-    if (queued) void this.tick();
-    return queued;
-  }
-
-  private insertCustom(
     itemId: string,
     plan: import("./types.ts").ExecutablePlan,
     runNowOrOpts: boolean | EnqueueOptions = false,
@@ -254,18 +229,13 @@ export class JobService {
     if (blocked) return blocked;
     const busy = this.enqueueLock(item);
     if (busy) return busy;
+    this.dismissOpenSuggestionsForItem(item);
     const options = typeof runNowOrOpts === "boolean" ? { runNow: runNowOrOpts } : runNowOrOpts;
-    const need = encodeNeedFromPlan(plan);
-    const requested = options.assignedNodeId || (typeof need === "object" ? "any" : undefined);
-    const assignedNodeId = this.assignedNodeId(requested);
-    if (typeof need === "object" && !this.restorationAvailable(need, assignedNodeId)) {
-      return { error: restorationUnavailable(need), status: 400 };
-    }
+    const assignedNodeId = this.pinLeastLoadedNode(plan, this.assignedNodeId(options.assignedNodeId));
     if (assignedNodeId) {
       const incapable = this.rejectIncapableNode(assignedNodeId, plan);
       if (incapable) return incapable;
     }
-    this.dismissOpenSuggestionsForItem(item);
     const id = randomUUID();
     this.opts.store.insertJob({
       id,
@@ -281,8 +251,9 @@ export class JobService {
       writeMode: plan.writeMode,
       promoteError: null,
       plan,
-      assignedNodeId: typeof need === "object" ? assignedNodeId : this.pinLeastLoadedNode(plan, assignedNodeId),
+      assignedNodeId,
     });
+    void this.tick();
     return { id };
   }
 
@@ -1175,6 +1146,7 @@ export class JobService {
     const item = this.opts.store.getItem(review.itemId);
     if (!item) return { error: "That title is not in the library.", status: 404 };
     const previous = job ? resolvePlan(job.plan, job.writeMode) : undefined;
+    if (usesRetiredPreset(previous?.video)) return { error: RETIRED_PRESET, status: 409 };
     const previousTarget = previous?.video.kind === "size"
       ? previous.video.targetBytes
       : review.sidecar.sizeBytes ?? 0;
@@ -1188,24 +1160,18 @@ export class JobService {
     const bitDepth = previous?.video.kind === "size" || previous?.video.kind === "quality"
       ? previous.video.bitDepth
       : 8;
-    const restoration = previous && previous.video.kind !== "copy" ? previous.video.restoration : undefined;
-    const restorationMode = previous && previous.video.kind !== "copy" ? previous.video.restorationMode : undefined;
-    if (restoration && !this.restorationAvailable(restorationNeed(restoration, codec, restorationMode))) {
-      return { error: restorationUnavailable(restorationNeed(restoration, codec, restorationMode)), status: 400 };
-    }
     const discarded = await this.discard(reviewId);
     if ("error" in discarded) return discarded;
     return this.enqueueCustom(item.id, {
       origin: "custom",
-      video: { kind: "size", codec, targetBytes, downscale1080p, bitDepth, restoration, restorationMode },
+      video: { kind: "size", codec, targetBytes, downscale1080p, bitDepth },
       audio: previous?.audio ?? [],
       subtitles: previous?.subtitles ?? [],
       container: "mkv",
       remuxInput: previous?.remuxInput,
       writeMode: "sidecar",
-      writeModeLocked: restoration ? true : undefined,
       warning: previous?.warning ?? null,
-      reasons: ["Smaller encode after a missed size target.", ...(restoration ? [restorationLabels[restoration]] : [])],
+      reasons: ["Smaller encode after a missed size target."],
       estimatedOutputBytes: targetBytes,
       category: previous?.category ?? "movie1080p",
     });
@@ -1226,10 +1192,8 @@ export class JobService {
     } catch {
       return { error: ENCODE_AGAIN_JOB_GONE, status: 409 };
     }
+    if (usesRetiredPreset(plan.video)) return { error: RETIRED_PRESET, status: 409 };
     if (!(await fileExists(item.path))) return { error: LIBRARY_SOURCE_GONE, status: 409 };
-    if (plan.video.kind !== "copy" && plan.video.restoration && !this.restorationAvailable(restorationNeed(plan.video.restoration, plan.video.codec, plan.video.restorationMode))) {
-      return { error: restorationUnavailable(restorationNeed(plan.video.restoration, plan.video.codec, plan.video.restorationMode)), status: 400 };
-    }
     const sourceRemains = await fileExists(review.sourcePath);
     if (!sourceRemains && filePathsEqual(review.sourcePath, item.path)) {
       return { error: LIBRARY_SOURCE_GONE, status: 409 };
@@ -1367,8 +1331,6 @@ export class JobService {
         ...comparisonFrame(input.output, input.sidecarPath, input.item.quality),
         videoEncoded: input.videoEncoded,
         ...input.videoEncoded && video.kind !== "copy" && {
-          restoration: video.restoration,
-          restorationMode: video.restorationMode,
         },
       },
       error: null,
@@ -1504,11 +1466,4 @@ function appendWarning(current: string | null, next: string | null): string | nu
   if (!current) return next;
   if (!next) return current;
   return `${current} ${next}`;
-}
-
-export function restorationUnavailable({ preset, codec, upscaleOnly }: RestorationNeed) {
-  if (upscaleOnly) return `No online node supports upscale only with preset ${preset} and ${codec.toUpperCase()} encoding.`;
-  return preset === "06"
-    ? `Preset 06 needs an online NVIDIA node with the AI restoration helper and ${codec.toUpperCase()} encoding.`
-    : `Preset 03 needs an online node with DVD restoration and ${codec.toUpperCase()} encoding.`;
 }

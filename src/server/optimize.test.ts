@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   audioAacArgs,
   encodeArgs,
@@ -39,7 +39,7 @@ import {
 } from "./optimize.ts";
 import { videoBitrateForTarget } from "./size-budget.ts";
 import type { OptimizeRequest } from "./optimize.ts";
-import type { ExecutablePlan, InspectionReport, Suggestion } from "./types.ts";
+import type { InspectionReport, Suggestion } from "./types.ts";
 
 const suggestion: Suggestion = {
   id: "s1",
@@ -624,109 +624,6 @@ describe("review capacity", () => {
   });
 });
 
-describe("video restoration", () => {
-  const plan = planFromSuggestion({ ...suggestion, actions: ["transcode"], keepAudio: [], keepSubs: [] });
-  const report = {
-    sourceSig: "dvd.mkv|1", sourceMethod: "ffprobe", listingState: "complete", durationSec: 1422,
-    sizeBytes: 1, sizePerHourGb: 1, videoCodec: "mpeg2video", videoIndex: 0,
-    width: 720, height: 480, bitDepth: 8, hdr: "none", audio: [], subtitles: [],
-    hasChapters: false, hasAttachments: false,
-  } satisfies InspectionReport;
-
-  function restorationPlan(restoration: "03" | "06", restorationMode?: "auto" | "force" | "upscale"): ExecutablePlan {
-    return {
-      ...plan,
-      video: { kind: "quality", codec: "av1", quality: 18, bitDepth: 10, downscale1080p: false, restoration, restorationMode },
-    };
-  }
-
-  const req = {
-    sourcePath: source, reviewDir: "/tmp/review", report, target: "hevc", backend: "cuda",
-    ffmpeg: "ffmpeg", ffprobe: "ffprobe", mkvmerge: "mkvmerge", conservative: false,
-  } satisfies OptimizeRequest;
-
-  it.each([undefined, "auto", "force", "upscale"] as const)(
-    "applies Lanczos with the requested deinterlacing mode (%s)",
-    (mode) => {
-      const args = encodeArgs(source, "/tmp/out.mkv", { ...req, plan: restorationPlan("03", mode) });
-      const filters = args[args.indexOf("-vf") + 1].split(",");
-      expect(filters).toContain("scale=w=round(540*dar)*2:h=1080:flags=lanczos");
-      expect(filters).toContain("setsar=1");
-      expect(filters.includes("bwdif=mode=send_frame:parity=auto:deint=all")).toBe(mode !== "upscale");
-      expect(args).toContain("av1_nvenc");
-      expect(args.join(" ")).toContain("-fps_mode:v passthrough -enc_time_base:v demux");
-      expect(args.join(" ")).toContain("-map 0:a?");
-      expect(args.join(" ")).toContain("-c:a copy");
-    },
-  );
-
-  it.each([{ width: 1920, height: 800 }, { width: 1440, height: 1080 }])(
-    "rejects upscale only when a $width x $height source would keep its height",
-    (dimensions) => {
-      expect(() => encodeArgs(source, "/tmp/out.mkv", {
-        ...req, report: { ...report, ...dimensions }, plan: restorationPlan("03", "upscale"),
-      })).toThrow(/requires a restoration preset that increases the video height/);
-    },
-  );
-
-  it.each([
-    { mode: undefined, fails: false },
-    { mode: "upscale", fails: false },
-    { mode: "upscale", fails: true },
-  ] as const)("runs the AI helper with mode $mode and encoder failure $fails", async ({ mode, fails }) => {
-    const dir = await mkdtemp(join(tmpdir(), "polisharr-ai-restoration-"));
-    try {
-      const sourcePath = join(dir, "dvd.mkv");
-      const reviewDir = join(dir, "review");
-      const helper = join(dir, "bin", "python");
-      const ffprobe = join(dir, "ffprobe.cjs");
-      const ffmpeg = join(dir, "ffmpeg");
-      vi.stubEnv("POLISHARR_FSRCNN_DIR", dir);
-      await mkdir(join(dir, "bin"));
-      await writeFile(sourcePath, "source");
-      await writeFile(helper, [
-        "#!/usr/bin/env node",
-        "const args = process.argv.slice(2);",
-        "require('node:fs').writeFileSync(args.at(-1), JSON.stringify(args));",
-        ...(fails ? ["process.stderr.write('The GPU encoder failed.'); process.exit(1);"] : []),
-      ].join("\n"), { mode: 0o755 });
-      await writeFile(ffprobe, [
-        "#!/usr/bin/env node",
-        "const source = require('node:fs').readFileSync(process.argv.at(-1), 'utf8') === 'source';",
-        "process.stdout.write(JSON.stringify({",
-        "  format: { duration: '1422' },",
-        "  streams: [{ index: 0, codec_type: 'video', codec_name: source ? 'mpeg2video' : 'av1',",
-        "    width: source ? 720 : 1440, height: source ? 480 : 1080, bits_per_raw_sample: source ? '8' : '10' }],",
-        "}));",
-      ].join("\n"), { mode: 0o755 });
-      const optimizer = ffmpegOptimizer({ capacity: async () => 10 * 1024 ** 3 });
-      const task = optimizer({ ...req, sourcePath, reviewDir, ffmpeg, ffprobe, plan: restorationPlan("06", mode) });
-      if (fails) {
-        await expect(task).rejects.toThrow("The GPU encoder failed.");
-        expect(existsSync(join(reviewDir, "dvd.mkv"))).toBe(false);
-        expect(readFileSync(sourcePath, "utf8")).toBe("source");
-        return;
-      }
-      const result = await task;
-      const args: string[] = JSON.parse(readFileSync(result.sidecarPath, "utf8"));
-      expect(args.slice(0, args.indexOf(ffmpeg) + 1)).toEqual([
-        join(dir, "fsrcnn.py"), ...(mode === "upscale" ? ["--upscale-only"] : []), sourcePath, "0", ffmpeg,
-      ]);
-      expect(args.join(" ")).toContain("-map 1:v:0 -map 0:a?");
-      expect(args.join(" ")).toContain("-fps_mode:v passthrough -enc_time_base:v demux");
-      expect(args).toContain("av1_nvenc");
-      expect(args.join(" ")).toContain("-c:a copy");
-      expect(args.join(" ")).not.toContain("bwdif");
-      expect(result.output.height).toBe(1080);
-      expect(result.videoEncoded).toBe(true);
-      expect(readFileSync(sourcePath, "utf8")).toBe("source");
-    } finally {
-      vi.unstubAllEnvs();
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
-});
-
 describe("ffmpeg encode arguments", () => {
   it("hides the banner and uses a 10-bit NVENC profile", () => {
     const req = {
@@ -775,7 +672,7 @@ describe("ffmpeg encode arguments", () => {
     expect(args).not.toContain("yuv420p");
   });
 
-  it("keeps the source clock on automatic SD transcodes without a restoration preset", () => {
+  it("keeps the source clock on automatic SD transcodes", () => {
     const args = encodeArgs(source, "/tmp/out.mkv", {
       sourcePath: source, reviewDir: "/tmp/review",
       plan: planFromSuggestion({ ...suggestion, actions: ["transcode"] }),

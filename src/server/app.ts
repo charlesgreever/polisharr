@@ -1,5 +1,3 @@
-import { createInterlaceScanner, scanInterlace, type InterlaceProbe } from "./interlace.ts";
-import { isRestoration, isRestorationMode, isScanDepth, restorationOptions, restorationNeed, restorationVideo } from "../restoration.ts";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
@@ -27,7 +25,7 @@ import { buildSuggestion } from "./suggest.ts";
 import { deleteArrFileAndSearch, deleteArrTrackedTitle } from "./arr-search.ts";
 import { displayTitle } from "./titles.ts";
 import { AlertService, readAlertUpdate, type AlertUpdate } from "./alerts.ts";
-import { JobService, restorationUnavailable } from "./jobs.ts";
+import { JobService } from "./jobs.ts";
 import { ffmpegOptimizer, isoRemuxInputs, isExecutablePlan, planFromSuggestion, toolLocaleEnv, type Optimizer } from "./optimize.ts";
 import { isIsoPath } from "./inspect.ts";
 import {
@@ -156,7 +154,6 @@ export type AppOptions = {
   fetch?: typeof fetch;
   hardware?: HardwareProbe;
   optimizer?: Optimizer;
-  scanInterlace?: InterlaceProbe;
   probe?: (path: string, size: number) => Promise<Record<string, unknown>>;
   listIso?: (path: string, size: number) => Promise<string>;
   clock?: () => number;
@@ -203,7 +200,6 @@ export function createApp(opts: AppOptions) {
   const secret = loadOrCreateSecret(opts.env.secretPath);
   const httpFetch = opts.fetch ?? fetch;
   const hardware = opts.hardware ?? detectHardware(opts.env.ffmpeg);
-  const interlace = createInterlaceScanner(opts.scanInterlace ?? ((path, report, depth) => scanInterlace(opts.env.ffmpeg, path, report, undefined, depth)));
   const inspections = createInspectionRunner({
     store,
     ffmpeg: opts.env.ffmpeg,
@@ -1736,44 +1732,20 @@ export function createApp(opts: AppOptions) {
     });
   });
 
-  app.post("/api/library/items/:id/interlace", async (c) => {
-    const item = store.getItem(c.req.param("id"));
-    if (!item) return c.json({ error: "That title is not in the library." }, 404);
-    const report = store.getInspection(item.id);
-    if (!report || report.sourceSig !== `${item.path}|${item.sizeBytes}` || isIsoPath(item.path)
-      || !restorationOptions(report).length || store.fileErrorReason(item.path)) {
-      return c.json({ error: "Inspect a readable SDR video before scanning for interlacing." }, 400);
-    }
-    const body = await c.req.json<{ depth?: unknown }>().catch(() => null);
-    const depth = body?.depth === undefined ? "quick" : body.depth;
-    if (!isScanDepth(depth)) return c.json({ error: "Choose a quick or deep scan." }, 400);
-    return c.json({ result: await interlace.scan(item, report, depth), depth });
-  });
-
-  function titlePlan(item: NonNullable<ReturnType<Store["getItem"]>>, report: InspectionReport, draft: CustomPlanDraft) {
-    const preset = draft.video?.restoration;
-    const mode = draft.video?.restorationMode ?? "auto";
-    const depth = draft.video?.scanDepth ?? "quick";
-    if (preset && (report.sourceSig !== `${item.path}|${item.sizeBytes}` || store.fileErrorReason(item.path) || itemExcluded(item))) {
-      return { ok: false as const, errors: [{ field: "video.restoration", message: "Check the file inspection and library exclusions before restoring this title." }] };
-    }
-    if (preset && mode === "auto" && (!isScanDepth(depth) || interlace.lookup(item, report, depth) !== "interlaced")) {
-      return { ok: false as const, errors: [{ field: "video.restoration", message: "Scan this file for interlacing before choosing a restoration preset." }] };
-    }
-    return validateCustomPlan({
-      item, report, draft, settings: store.getSettings(), hardware: lastHardware,
-      restorationTarget: preset ? encodeTargetFor(item) : undefined,
-      av1Available: clusterAv1(),
-    });
-  }
-
   app.post("/api/library/items/:id/plan", async (c) => {
     const item = store.getItem(c.req.param("id"));
     if (!item) return c.json({ error: "That title is not in the library." }, 404);
     const report = store.getInspection(item.id);
     if (!report) return c.json({ error: "This file has not been inspected yet, or the path is unreadable." }, 400);
     const body = await c.req.json<{ draft?: CustomPlanDraft }>();
-    const result = titlePlan(item, report, body.draft ?? {});
+    const result = validateCustomPlan({
+      item,
+      report,
+      settings: store.getSettings(),
+      hardware: lastHardware,
+      draft: body.draft ?? {},
+      av1Available: clusterAv1(),
+    });
     if (!result.ok) return c.json({ ok: false, errors: result.errors }, 400);
     return c.json({ ok: true, plan: result.plan });
   });
@@ -1793,7 +1765,14 @@ export function createApp(opts: AppOptions) {
         return c.json({ error: "That repair draft belongs to a different title." }, 409);
       }
     }
-    const result = titlePlan(item, report, body.draft ?? {});
+    const result = validateCustomPlan({
+      item,
+      report,
+      settings: store.getSettings(),
+      hardware: lastHardware,
+      draft: body.draft ?? {},
+      av1Available: clusterAv1(),
+    });
     if (!result.ok) return c.json({ ok: false, errors: result.errors }, 400);
     const queued = jobs.enqueueCustom(item.id, result.plan, {
       runNow: Boolean(body.runNow),
@@ -2046,71 +2025,6 @@ export function createApp(opts: AppOptions) {
       languageName: languageDisplayName(language),
       item: library.item(item.id, true),
     });
-  });
-
-  app.post("/api/library/series/:instanceId/:seriesId/restore", async (c) => {
-    const blocked = gateOptimize();
-    if (blocked) return c.json({ error: blocked }, 403);
-    const seriesId = Number(c.req.param("seriesId"));
-    const body = await c.req.json<{ preset?: unknown; preview?: unknown; mode?: unknown; depth?: unknown; retryFailures?: unknown }>().catch(() => null);
-    if (!Number.isSafeInteger(seriesId) || seriesId < 0 || !isRestoration(body?.preset) || typeof body?.preview !== "boolean") {
-      return c.json({ error: "Choose a series and restoration preset, then preview or queue the work." }, 400);
-    }
-    const { preset, preview, mode = "auto", depth = "quick" } = body;
-    if (!isRestorationMode(mode) || !isScanDepth(depth)) {
-      return c.json({ error: "Choose a valid restoration mode and scan depth." }, 400);
-    }
-    const instanceId = c.req.param("instanceId");
-    const settings = store.getSettings();
-    const codec = store.getSeriesVideoTarget(instanceId, seriesId) ?? houseVideoTarget(settings, "episode");
-    const need = restorationNeed(preset, codec, mode);
-    if (!jobs.restorationAvailable(need)) return c.json({ error: restorationUnavailable(need) }, 400);
-    const episodes = store.listSeriesEpisodes(instanceId, seriesId);
-    const exclusions = store.listExclusions();
-    const paths = new Set<string>();
-    const candidates = [];
-    let shared = 0;
-    let busy = 0;
-    for (const item of episodes) {
-      if (!item.path || itemExcluded(item, exclusions) || store.fileErrorReason(item.path)) continue;
-      if (paths.has(item.path)) {
-        shared++;
-        continue;
-      }
-      const report = store.getInspection(item.id);
-      if (!report || report.sourceSig !== `${item.path}|${item.sizeBytes}`) continue;
-      const result = validateCustomPlan({
-        item, report, settings, hardware: lastHardware,
-        av1Available: codec === "av1",
-        draft: { video: restorationVideo(preset, codec, mode), writeMode: "sidecar" },
-      });
-      if (!result.ok) continue;
-      paths.add(item.path);
-      if (store.activeJobForPath(item.path, item.instanceId) || store.pendingReviewForPath(item.path, item.instanceId)) {
-        busy++;
-        continue;
-      }
-      candidates.push({ item, report, plan: result.plan });
-    }
-
-    // Short batches keep preview requests responsive on a NAS. Confirmation never starts new scans.
-    if (mode === "auto" && preview && body.retryFailures === true) interlace.retryFailures(episodes, depth);
-    const missing = mode === "auto" ? candidates.filter(({ item, report }) => !interlace.lookup(item, report, depth)) : [];
-    if (!preview && missing.length) return c.json({ error: "The series changed. Scan it again before queuing." }, 409);
-    if (preview && missing.length) {
-      await Promise.all(missing.slice(0, depth === "deep" ? 2 : 4).map(({ item, report }) => interlace.scan(item, report, depth)));
-    }
-    const totals = { progressive: 0, inconclusive: 0, failed: 0, pending: 0 };
-    const entries = [];
-    for (const { item, report, plan } of candidates) {
-      const detection = mode === "auto" ? interlace.lookup(item, report, depth) ?? "pending" : "manual";
-      if (detection === "manual" || detection === "interlaced") entries.push({ itemId: item.id, plan });
-      else totals[detection]++;
-    }
-    const eligible = entries.length;
-    const queued = preview ? 0 : jobs.enqueueRestorations(entries);
-    return c.json({ codec, mode, depth, eligible, queued, shared, busy, ...totals,
-      skipped: episodes.length - shared - totals.pending - (preview ? eligible : queued) });
   });
 
   app.post("/api/library/series/:instanceId/:seriesId/optimize", async (c) => {

@@ -4,7 +4,6 @@ import { api, formatGbHour, formatSize, type HistoryComparison, type HistoryRow 
 import { Icons } from "../components/icons";
 import { StateLabel } from "../components/ListControls";
 import { PagedListControls } from "../components/PagedListControls";
-import { restorationPresetLabel } from "../components/RestorationControls";
 import { PageHead } from "../components/Shell";
 import { channelLabel, hdrLabel } from "../title-display";
 import { usePagedList } from "../use-paged-list";
@@ -128,7 +127,6 @@ export function changeSummary({ before, after }: HistoryComparison): string {
   if (before.codec && after.codec && before.codec.toLowerCase() !== after.codec.toLowerCase()) {
     changes.push(`${before.codec.toUpperCase()} → ${after.codec.toUpperCase()}`);
   } else if (after.videoEncoded) changes.push(`Re-encoded ${after.codec?.toUpperCase() || "video"}`);
-  if (after.restoration) changes.push(after.restorationMode === "upscale" ? "Upscaled" : "Restored");
   if (before.container && after.container && before.container !== after.container) {
     changes.push(`${before.container} → ${after.container}`);
   }
@@ -196,13 +194,12 @@ function Comparison({ comparison, outcome }: { comparison: HistoryComparison; ou
   const { after, nodeName, encodeMs } = comparison;
   const applied = outcome === "kept";
   const operation = after.videoEncoded == null ? null : after.videoEncoded ? "Encoded video" : "Copied video";
-  const preset = after.restoration && restorationPresetLabel(after.restoration, after.restorationMode ?? "auto");
   return (
     <div className="file-comparison">
       <div className="comparison-heading">
         <strong>{applied ? "Polisharr replaced the original." : outcome === "discarded"
           ? "Polisharr discarded this copy and kept the original." : "Polisharr flagged this copy for review. The original stayed in place."}</strong>
-        <span>{[operation, preset, nodeName, encodeMs != null && clock(encodeMs / 1000)].filter(Boolean).join(" · ")}</span>
+        <span>{[operation, nodeName, encodeMs != null && clock(encodeMs / 1000)].filter(Boolean).join(" · ")}</span>
       </div>
       {comparison.flagReason && <p className="job-warning">{comparison.flagReason}</p>}
       <table>

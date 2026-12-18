@@ -58,9 +58,6 @@ export const api = {
     pgsOcr?: { available?: boolean };
     playback?: PlaybackTitleSummary;
   }>(`/api/library/items/${id}`),
-  scanInterlace: (id: string, depth: import("../restoration").ScanDepth, signal?: AbortSignal) =>
-    req<{ result: import("../restoration").InterlaceResult }>(
-      `/api/library/items/${encodeURIComponent(id)}/interlace`, { method: "POST", body: JSON.stringify({ depth }), signal }),
   previewPlan: async (id: string, draft: Record<string, unknown>) => {
     const res = await fetch(`/api/library/items/${id}/plan`, {
       method: "POST",
@@ -187,20 +184,6 @@ export const api = {
       `/api/library/series/${encodeURIComponent(instanceId)}/${seriesId}/audio-mix`,
       { method: "POST", body: JSON.stringify({ audioMix }) },
     ),
-  restoreSeries: (instanceId: string, seriesId: number, options: {
-    preset: import("../restoration").Restoration;
-    preview: boolean;
-    mode: import("../restoration").RestorationMode;
-    depth: import("../restoration").ScanDepth;
-    retryFailures?: boolean;
-  }, signal?: AbortSignal) =>
-    req<{ eligible: number; queued: number; skipped: number; shared: number; busy: number;
-      codec: "hevc" | "av1"; pending: number; progressive: number; inconclusive: number; failed: number }>(
-      `/api/library/series/${encodeURIComponent(instanceId)}/${seriesId}/restore`, {
-        method: "POST",
-        body: JSON.stringify(options),
-        signal,
-      }),
   optimizeShow: (instanceId: string, seriesId: number, assignedNodeId?: string) =>
     req<{ queued: number; skipped: number }>(`/api/library/series/${encodeURIComponent(instanceId)}/${seriesId}/optimize`, {
       method: "POST",
@@ -285,8 +268,6 @@ export type SeriesSummary = {
 export type FirstRun = { hasAdmin: boolean; languageConfirmed: boolean; hasReviewPath: boolean; hasArr: boolean; complete: boolean };
 export type HardwareBackend = "cuda" | "vaapi" | "videotoolbox" | "none";
 export type Hardware = {
-  restoration?: import("../restoration").Restoration;
-  upscaleOnly?: boolean;
   backend: HardwareBackend;
   cuda: boolean;
   vaapi: boolean;
@@ -513,8 +494,6 @@ export type JobRow = {
       targetBytes?: number;
       quality?: number;
       codec?: "hevc" | "av1";
-      restoration?: import("../restoration").Restoration;
-      restorationMode?: import("../restoration").RestorationMode;
     };
     reasons?: string[];
     writeMode?: "sidecar" | "direct";

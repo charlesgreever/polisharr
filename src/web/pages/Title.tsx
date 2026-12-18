@@ -1,11 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { restorationHeight, type InterlaceResult, restorationOptions, restorationNeed, restorationVideo, supportsRestoration, type Restoration, type RestorationMode, type ScanDepth } from "../../restoration";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, formatSize, type ClusterNode, type ExecutablePlan, type InspectionReport, type LibraryRow, type PlaybackTitleSummary } from "../api";
 import { PageHead } from "../components/Shell";
 import { EncodeNodeSelect } from "../components/EncodeNodeSelect";
 import { EncodeTargetSelect } from "../components/EncodeTargetSelect";
-import { forceRestorationWarning, RestorationModeSelect, restorationPresetLabel, ScanDepthSelect } from "../components/RestorationControls";
 import { TitleFacts } from "../components/TitleFacts";
 import { Pill, Tip } from "../components/ui";
 import {
@@ -29,63 +27,6 @@ import { arrAppName, replaceSearchConfirm, untrackConfirm } from "../library-rep
 
 type AudioAction = "keep" | "remove" | "replace_aac" | "replace_downmix" | "add_downmix";
 
-export function RestorationSelect({ report, value, onChange, result, onScan, onCancel, mode, onMode, depth, onDepth }: {
-  result?: InterlaceResult | "scanning";
-  onScan: () => void;
-  onCancel: () => void;
-  report: Pick<InspectionReport, "width" | "height" | "listingState" | "hdr">;
-  value: Restoration | undefined;
-  onChange: (value: Restoration | undefined) => void;
-  mode: RestorationMode;
-  onMode: (mode: RestorationMode) => void;
-  depth: ScanDepth;
-  onDepth: (depth: ScanDepth) => void;
-}) {
-  const options = restorationOptions(report);
-  if (!options.length) return null;
-  const canUpscale = restorationHeight(report) > report.height;
-  const scanning = result === "scanning";
-  const canChoosePreset = mode === "auto" ? result === "interlaced" : mode === "force" || canUpscale;
-  return (
-    <div className="space-y-2 text-sm">
-      <div className="flex flex-wrap items-end gap-2">
-        <RestorationModeSelect mode={mode} onChange={onMode} upscale={canUpscale} disabled={scanning} />
-        {mode === "auto" && <>
-          <ScanDepthSelect depth={depth} onChange={onDepth} disabled={scanning} />
-          <button type="button" className="btn" onClick={onScan} disabled={scanning}>
-            {scanning ? "Checking video…" : "Check for interlacing"}
-          </button>
-          {scanning && <button type="button" className="btn-secondary" onClick={onCancel}>Cancel scan</button>}
-        </>}
-      </div>
-      {mode === "auto" && <p className="help" role="status">
-        {result === "progressive" ? "The sampled scenes look progressive. Automatic restoration skips this file."
-          : result === "inconclusive" ? "The scan found too little evidence of interlacing. Automatic restoration skips this file."
-          : result === "failed" ? "Polisharr could not scan this file. Check access and try again."
-          : result === "interlaced" ? "The scan detected interlacing."
-          : "Polisharr checks sampled scenes for comb-like lines that can appear in motion."}
-      </p>}
-      {mode === "force" && <p className="help text-warn">{forceRestorationWarning}</p>}
-      {canChoosePreset && <>
-        <label className="block">
-          <span className="mb-1 block font-medium text-muted">Restoration preset</span>
-          <select className="max-w-full" value={value ?? ""} onChange={(event) => {
-            onChange(options.find((option) => option === event.target.value));
-          }}>
-            <option value="">Off</option>
-            {options.map((option) => <option key={option} value={option}>{restorationPresetLabel(option, mode)}</option>)}
-          </select>
-        </label>
-        <p className="help">
-          {mode === "upscale" ? "Both presets scale to 1080p without deinterlacing."
-            : `Both presets deinterlace and ${canUpscale ? "scale to 1080p" : "keep the current resolution"} at the original timing.`}
-        </p>
-      </>}
-      {value && <p className="help">Polisharr saves a separate full copy in Review. Compare a moving scene before choosing Keep.</p>}
-    </div>
-  );
-}
-
 export function TitlePage() {
   const { id = "" } = useParams();
   const [params] = useSearchParams();
@@ -100,16 +41,12 @@ export function TitlePage() {
   const [houseVideoTarget, setHouseVideoTarget] = useState<"hevc" | "av1">("hevc");
   const [preferredLanguage, setPreferredLanguage] = useState("eng");
   const [msg, setMsg] = useState("");
-  const [preview, setPreview] = useState<{ id: string; draft: object; plan: ExecutablePlan | null; errors: string[] }>();
+  const [errors, setErrors] = useState<string[]>([]);
+  const [plan, setPlan] = useState<ExecutablePlan | null>(null);
   const [videoMode, setVideoMode] = useState<"copy" | "size" | "quality">("copy");
   const [targetGb, setTargetGb] = useState(4);
   const [quality, setQuality] = useState(22);
   const [codec, setCodec] = useState<"hevc" | "av1">("hevc");
-  const [scan, setScan] = useState<{ id: string; depth: ScanDepth; result: InterlaceResult | "scanning" }>();
-  const [scanDepth, setScanDepth] = useState<ScanDepth>("quick");
-  const [restorationMode, setRestorationMode] = useState<RestorationMode>("auto");
-  const scanRequest = useRef<AbortController>(undefined);
-  const [selectedRestoration, setRestoration] = useState<Restoration>();
   const [downscale, setDownscale] = useState(false);
   const [writeMode, setWriteMode] = useState<"default" | "sidecar" | "direct">("default");
   const [audio, setAudio] = useState<Record<number, { action: AudioAction; channels?: number }>>({});
@@ -147,20 +84,9 @@ export function TitlePage() {
   const is4k = (item?.resolution === "2160") || (report?.height ?? 0) >= 2160 || (report?.width ?? 0) >= 3840;
   const iso = (item?.path ?? "").toLowerCase().endsWith(".iso");
   const listed = report?.listingState === "complete";
-  const restorationCodec = item?.videoTarget ?? houseVideoTarget;
-  const scanResult = scan?.id === id && scan.depth === scanDepth ? scan.result : undefined;
-  const restorationAllowed = report && (restorationMode === "force"
-    || (restorationMode === "upscale" && restorationHeight(report) > report.height)
-    || (restorationMode === "auto" && scanResult === "interlaced"));
-  const restoration = !iso && restorationAllowed && selectedRestoration
-    && restorationOptions(report).includes(selectedRestoration) ? selectedRestoration : undefined;
   const fileName = fileNameFromPath(item?.path ?? "");
 
   useEffect(() => {
-    setRestoration(undefined);
-    setScan(undefined);
-    setRestorationMode("auto");
-    setScanDepth("quick");
     void api.title(id).then((r) => {
       setItem(r.item);
       setWriteDefault(r.settings.writeMode);
@@ -199,49 +125,28 @@ export function TitlePage() {
     }).catch(() => undefined);
   }, [id, repairId]);
 
-  useEffect(() => () => scanRequest.current?.abort(), [id, repairId]);
-
   const draft = useMemo(() => ({
     remuxToMkv: iso,
-    video: restoration
-      ? { ...restorationVideo(restoration, restorationCodec, restorationMode), scanDepth }
-      : videoMode === "copy"
+    video: videoMode === "copy"
       ? { mode: "copy" }
       : videoMode === "size"
         ? { mode: "size", targetBytes: Math.round(targetGb * 1024 ** 3), codec, downscale1080p: downscale }
         : { mode: "quality", quality, codec, downscale1080p: downscale },
     audio: Object.entries(audio).map(([index, choice]) => ({ index: Number(index), ...choice })),
     subtitles: Object.entries(subs).map(([index, action]) => ({ index: Number(index), action })),
-    writeMode: restoration ? "sidecar" : writeMode,
-  }), [restoration, restorationCodec, restorationMode, scanDepth, iso, videoMode, targetGb, quality, codec, downscale, audio, subs, writeMode]);
+    writeMode,
+  }), [iso, videoMode, targetGb, quality, codec, downscale, audio, subs, writeMode]);
 
   useEffect(() => {
     if (!item) return;
-    let active = true;
     const t = setTimeout(() => {
       void api.previewPlan(id, draft).then((r) => {
-        if (active) setPreview({ id, draft, plan: r.plan ?? null,
-          errors: (r.errors ?? []).map((error) => error.message).concat(r.error ? [r.error] : []) });
-      }).catch((error: Error) => {
-        if (active) setPreview({ id, draft, plan: null, errors: [error.message] });
+        setPlan(r.plan ?? null);
+        setErrors((r.errors ?? []).map((e) => e.message).concat(r.error ? [r.error] : []));
       });
     }, 200);
-    return () => {
-      active = false;
-      clearTimeout(t);
-    };
+    return () => clearTimeout(t);
   }, [draft, id, item]);
-
-  function checkInterlace() {
-    const request = new AbortController();
-    scanRequest.current = request;
-    setScan({ id, depth: scanDepth, result: "scanning" });
-    void api.scanInterlace(id, scanDepth, request.signal).then(({ result }) => {
-      if (!request.signal.aborted) setScan({ id, depth: scanDepth, result });
-    }).catch(() => {
-      if (!request.signal.aborted) setScan({ id, depth: scanDepth, result: "failed" });
-    });
-  }
 
   async function listenForLanguage(trackIndex: number, startSec?: number) {
     setLid({
@@ -357,10 +262,7 @@ export function TitlePage() {
   if (!item) return <p className="help">{msg || "Loading title…"}</p>;
 
   const locked = titleOptimizeLocked(item);
-  const { plan = null, errors = [] } = preview?.id === id && preview.draft === draft ? preview : {};
-  const need = restoration ? restorationNeed(restoration, restorationCodec, restorationMode) : null;
-  const unavailable = need && !nodes.some((node) => node.online && node.enabled && supportsRestoration(node.hardware, need));
-  const queueReady = !unavailable && canQueueCustomPlan(plan, errors, locked);
+  const queueReady = canQueueCustomPlan(plan, errors, locked);
   const usableAudio = (report?.audio ?? []).filter((track) => track.channels > 0);
   const onlyWrongLanguage = usableAudio.length === 1
     && (usableAudio[0]?.language ?? "und") !== "und"
@@ -432,26 +334,6 @@ export function TitlePage() {
       <div className="grid gap-5 lg:grid-cols-2">
         <Section title="Video">
           <fieldset disabled={locked} className="space-y-3 border-0 p-0">
-          {!iso && report && (
-            <RestorationSelect report={report} value={restoration} result={scanResult}
-              onScan={checkInterlace} onCancel={() => {
-                scanRequest.current?.abort();
-                setScan(undefined);
-              }}
-              mode={restorationMode} onMode={(mode) => {
-                setRestorationMode(mode);
-                setRestoration(undefined);
-              }}
-              depth={scanDepth} onDepth={(depth) => {
-                setScanDepth(depth);
-                setRestoration(undefined);
-              }}
-              onChange={(preset) => {
-                setRestoration(preset);
-                setEncodeNodeId(preset ? "any" : "");
-              }} />
-          )}
-          {restoration ? <p className="help">{restorationCodec.toUpperCase()} · 10-bit · Quality 18</p> : <>
           <div className="grid gap-2 sm:grid-cols-3">
             <ModeChoice name="video-mode" checked={videoMode === "copy"} onChange={() => setVideoMode("copy")} label="Copy / remux" />
             <ModeChoice name="video-mode" checked={videoMode === "size"} onChange={() => setVideoMode("size")} label="Target file size" />
@@ -498,11 +380,10 @@ export function TitlePage() {
               )}
             </div>
           )}
-          </>}
           </fieldset>
         </Section>
         <Section title="Write mode" help={`House default is ${writeDefault}. Direct write replaces the library file after an integrity check.`}>
-          <select value={restoration ? "sidecar" : writeMode} disabled={locked || Boolean(restoration)} onChange={(e) => {
+          <select value={writeMode} disabled={locked} onChange={(e) => {
             const value = e.target.value;
             if (value === "default" || value === "sidecar" || value === "direct") setWriteMode(value);
           }}>
@@ -716,7 +597,7 @@ export function TitlePage() {
             nodes={nodes}
             value={encodeNodeId}
             defaultNodeId={defaultNodeId}
-            need={need ?? (videoMode === "copy" ? "copy" : codec)}
+            need={videoMode === "copy" ? "copy" : codec === "av1" ? "av1" : "hevc"}
             disabled={locked}
             onChange={setEncodeNodeId}
           />
@@ -729,7 +610,6 @@ export function TitlePage() {
         >
           Queue this plan
         </button>
-        {unavailable && <p className="help">No online encode node supports preset {restoration} with {restorationCodec.toUpperCase()}.</p>}
         <Tip label="Queue this plan">Queue stays off until the plan differs from the source. Queue this plan can remux a copy that writes a language tag. Keep then replaces the library file. A sidecar waits in Review until you Keep it.</Tip>
         {onlyWrongLanguage && (
           <button

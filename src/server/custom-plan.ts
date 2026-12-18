@@ -1,4 +1,3 @@
-import { isRestorationMode, isScanDepth, restorationHeight, restorationLabels, restorationOptions } from "../restoration.ts";
 import { isIsoPath, isUntaggedLanguage } from "./inspect.ts";
 import { languageDisplayName } from "./language-id.ts";
 import { is4k, sizeCategory } from "./suggest.ts";
@@ -17,7 +16,7 @@ import type {
   VideoTarget,
   WriteMode,
 } from "./types.ts";
-import { keepWritesLanguage, planHasVideoTranscode } from "./types.ts";
+import { keepWritesLanguage, planHasVideoTranscode, RETIRED_PRESET, usesRetiredPreset } from "./types.ts";
 
 export type CustomPlanInput = {
   item: LibraryItem;
@@ -26,7 +25,6 @@ export type CustomPlanInput = {
   hardware: HardwareInfo;
   draft: CustomPlanDraft;
   av1Available?: boolean;
-  restorationTarget?: VideoTarget;
 };
 
 export function validateCustomPlan(input: CustomPlanInput): CustomPlanResult {
@@ -36,28 +34,10 @@ export function validateCustomPlan(input: CustomPlanInput): CustomPlanResult {
   const listed = report.listingState === "complete";
   const iso = isIsoPath(item.path);
   const videoDraft = draft.video ?? { mode: "copy" as const };
-  const restoration = videoDraft.restoration;
-  if (videoDraft.restorationMode !== undefined && (!restoration || !isRestorationMode(videoDraft.restorationMode))) {
-    errors.push({ field: "video.restorationMode", message: "Choose a valid restoration preset and mode." });
+  if (usesRetiredPreset(videoDraft)) {
+    return { ok: false, errors: [{ field: "video", message: RETIRED_PRESET }] };
   }
-  if (videoDraft.scanDepth !== undefined && !isScanDepth(videoDraft.scanDepth)) {
-    errors.push({ field: "video.scanDepth", message: "Choose a quick or deep scan." });
-  }
-  if (restoration !== undefined) {
-    if (videoDraft.restorationMode === "upscale" && restorationHeight(report) <= report.height) {
-      errors.push({ field: "video.restorationMode", message: "Upscale only requires a picture smaller than 1080p." });
-    }
-    if (videoDraft.mode !== "quality" && videoDraft.mode !== "size") {
-      errors.push({ field: "video.mode", message: "Choose a file size or encoder quality to restore video." });
-    }
-    if (iso || videoDraft.downscale1080p || !restorationOptions(report).includes(restoration)) {
-      errors.push({ field: "video.restoration", message: "Choose a restoration option available for this file." });
-    }
-    if (draft.writeMode === "direct") {
-      errors.push({ field: "writeMode", message: "Send restored video to Review so you can compare it with the original." });
-    }
-  }
-  const write = resolveWriteMode(settings.writeMode, restoration ? "sidecar" : draft.writeMode);
+  const write = resolveWriteMode(settings.writeMode, draft.writeMode);
   const writeMode = write.writeMode;
 
   if (!listed && draft.audio?.some((c) => c.action !== "keep")) {
@@ -69,15 +49,7 @@ export function validateCustomPlan(input: CustomPlanInput): CustomPlanResult {
 
   const audioOps = listed ? buildAudioOps(report, draft.audio ?? [], errors) : report.audio.map(keepAudioOp);
   const subOps = listed ? buildSubtitleOps(report, draft.subtitles ?? [], errors) : report.subtitles.map(keepSubtitleOp);
-  const selected = restoration && input.restorationTarget && videoDraft.mode !== "copy"
-    ? { ...videoDraft, codec: input.restorationTarget } : videoDraft;
-  const video = buildVideo(item, report, hardware, selected, errors, av1Available);
-
-  if (video.kind !== "copy" && restoration) {
-    video.restoration = restoration;
-    video.restorationMode = videoDraft.restorationMode ?? "auto";
-    video.bitDepth = 10;
-  }
+  const video = buildVideo(item, report, hardware, videoDraft, errors, av1Available);
 
   const remux = iso && (draft.remuxToMkv !== false);
   const trackWork = audioOps.some((op) => op.op !== "keep") || subOps.some((op) => op.op !== "keep");
@@ -111,7 +83,6 @@ export function validateCustomPlan(input: CustomPlanInput): CustomPlanResult {
 export function estimateOutputBytes(report: InspectionReport, video: VideoIntent): number | null {
   if (video.kind === "copy") return report.sizeBytes;
   if (video.kind === "size") return video.targetBytes;
-  if (video.restoration) return null;
   const pixels = Math.max(1, report.width * report.height);
   const sourcePixels = pixels;
   const outPixels = video.downscale1080p ? Math.min(pixels, 1920 * 1080) : pixels;
@@ -258,13 +229,6 @@ function planReasons(input: {
   if (input.video.kind === "quality") {
     reasons.push(`Encode video to ${input.video.codec.toUpperCase()} with encoder quality ${input.video.quality}.`);
     if (input.video.downscale1080p) reasons.push("Downscale 4K video to 1080p.");
-  }
-  if (input.video.kind !== "copy" && input.video.restoration) {
-    const label = input.video.restorationMode === "upscale"
-      ? `Upscale only with preset ${input.video.restoration} without deinterlacing`
-      : restorationLabels[input.video.restoration];
-    if (input.video.restorationMode === "force") reasons.push("Forced deinterlacing can soften progressive video.");
-    reasons.push(`${label} at ${restorationHeight(input.report)}p. Compare motion and fine detail in Review before you keep the file.`);
   }
   for (const op of input.audio) {
     const track = input.report.audio.find((t) => t.index === op.index);

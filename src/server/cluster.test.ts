@@ -35,26 +35,6 @@ describe("cluster node identity", () => {
     expect(parseNodeRole("worker")).toBe("worker");
   });
 
-  it("routes DVD jobs only to nodes that advertise the selected filter", () => {
-    const legacy = { hardware: parseHardwareInfo({ backend: "cuda" }) };
-    const intel = { hardware: parseHardwareInfo({ backend: "vaapi", restoration: "03" }) };
-    const ai = { hardware: parseHardwareInfo({ backend: "cuda", restoration: "06" }) };
-    const need = encodeNeedFromPlan({ video: { kind: "quality", codec: "hevc", restoration: "06" } });
-    expect(nodeCanEncode(legacy, { preset: "03", codec: "hevc" })).toBe(false);
-    expect(nodeCanEncode(legacy, need)).toBe(false);
-    expect(nodeCanEncode(intel, { preset: "03", codec: "hevc" })).toBe(true);
-    expect(nodeCanEncode(intel, need)).toBe(false);
-    expect(nodeCanEncode(ai, { preset: "03", codec: "hevc" })).toBe(true);
-    expect(nodeCanEncode(ai, need)).toBe(true);
-    const upscale = encodeNeedFromPlan({ video: { kind: "quality", codec: "hevc", restoration: "06", restorationMode: "upscale" } });
-    expect(nodeCanEncode(ai, upscale)).toBe(false);
-    expect(nodeCanEncode({ hardware: parseHardwareInfo({ backend: "cuda", restoration: "06", upscaleOnly: true }) }, upscale)).toBe(true);
-    const av1 = encodeNeedFromPlan({ video: { kind: "quality", codec: "av1", restoration: "06" } });
-    expect(nodeCanEncode(ai, av1)).toBe(false);
-    expect(nodeCanEncode({ hardware: { ...intel.hardware, av1: true } }, av1)).toBe(false);
-    expect(nodeCanEncode({ hardware: { ...ai.hardware, av1: true } }, av1)).toBe(true);
-  });
-
   it("parses a stored hardware probe without inventing CUDA", () => {
     expect(parseHardwareInfo({ backend: "cuda", cuda: true, vaapi: false, av1: true, reason: null })).toEqual({
       backend: "cuda",

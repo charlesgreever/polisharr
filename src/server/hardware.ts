@@ -276,26 +276,12 @@ export function chooseBackend(encoders: EncoderListing, devices: EncodeDevices):
   };
 }
 
-async function probeRestoration(dir: string): Promise<boolean> {
-  if (!["bin/python", "fsrcnn.py", "FSRCNN_x2.pb"].every((file) => existsSync(join(dir, file)))) return false;
-  try {
-    await execFileAsync(join(dir, "bin/python"), [join(dir, "fsrcnn.py"), "--probe"], { timeout: 30000 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export function detectHardware(ffmpeg = "ffmpeg", devices: () => EncodeDevices = probeEncodeDevices): HardwareProbe {
-  // Loading PyTorch for every heartbeat would compete with running jobs.
-  let aiProbe: Promise<boolean> | undefined;
   return async () => {
     try {
       const { stderr, stdout } = await execFileAsync(ffmpeg, ["-hide_banner", "-encoders"], { timeout: 8000 });
       const info = chooseBackend(parseEncoders(`${stdout}\n${stderr}`), devices());
-      const dir = process.env.POLISHARR_FSRCNN_DIR;
-      const ai = info.backend === "cuda" && dir && await (aiProbe ??= probeRestoration(dir));
-      return { ...info, upscaleOnly: true, restoration: ai ? "06" : "03", gpuName: await probeGpuName() };
+      return { ...info, gpuName: await probeGpuName() };
     } catch (error) {
       return {
         backend: "none",

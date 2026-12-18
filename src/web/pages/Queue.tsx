@@ -416,5 +416,5 @@ export function planLabel(job: JobRow): string {
     : video?.kind === "quality" ? `${codec} · Quality ${video.quality ?? "target"}`
     : video?.kind === "copy" ? "Copy video" : null;
   const mode = write === "direct" ? "Direct write" : write === "sidecar" ? "Review copy" : null;
-  return [video?.restoration && (video.restorationMode === "upscale" ? "Upscale" : "Restore"), aim, mode].filter(Boolean).join(" · ");
+  return [aim, mode].filter(Boolean).join(" · ");
 }

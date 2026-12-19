@@ -28,7 +28,7 @@ const before: HistoryComparison["before"] = {
   audio: [{ index: 1, language: "eng", codec: "ac3", channels: 6 }], subtitles: ["fra pgs"],
 };
 const comparison: HistoryComparison = {
-  before, flagReason: null, nodeName: "Studio", intentOrigin: "direct",
+  before, stageMs: { encode: 12500, validate: 120 }, flagReason: null, nodeName: "Studio", intentOrigin: "direct",
   after: {
     ...before, codec: "hevc", videoEncoded: true, container: "MKV", sizeBytes: 2 * 1024 ** 3,
     tracks: "1 audio / 0 subtitles", subtitles: [], durationSec: 7199,
@@ -56,7 +56,7 @@ describe("History comparisons", () => {
       expect(compare?.getAttribute("aria-expanded")).toBe("false");
       await act(async () => compare?.click());
       expect(compare?.getAttribute("aria-expanded")).toBe("true");
-      for (const label of ["Before", "8.00 GB", "2.00 GB", "2:00:00", "1:59:59", "English · AC3 5.1", "English · AAC stereo", "French · PGS", "Studio"]) {
+      for (const label of ["Encode video 12.5 s", "Verify copy 120 ms", "Before", "8.00 GB", "2.00 GB", "2:00:00", "1:59:59", "English · AC3 5.1", "English · AAC stereo", "French · PGS", "Studio"]) {
         expect(container.textContent).toContain(label);
       }
       if (outcome === "kept") {

@@ -5,6 +5,14 @@ import { describe, expect, it } from "vitest";
 import { promote, replaceLibraryFile } from "./promote.ts";
 
 describe("promotion", () => {
+  it("keeps all three files when a different movie already occupies the MKV path", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "polisharr-collision-"));
+    const files = ["film.mp4", "film.mkv", "review.mkv"].map((name) => join(dir, name));
+    files.forEach((file) => writeFileSync(file, file));
+    await expect(replaceLibraryFile(files[2]!, files[1]!, files[0]!)).rejects.toThrow();
+    expect(files.map((file) => readFileSync(file, "utf8"))).toEqual(files);
+  });
+
   it("renames a sidecar from a sibling folder on the same volume", async () => {
     const root = mkdtempSync(join(tmpdir(), "opt-promote-vol-"));
     const library = join(root, "Movies");

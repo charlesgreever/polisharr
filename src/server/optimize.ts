@@ -1,3 +1,5 @@
+import { StageTimer, type StageTimes } from "./stage-timing.ts";
+import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { mkdir, readdir, rm, rmdir, stat, statfs, unlink, writeFile } from "node:fs/promises";
@@ -9,6 +11,7 @@ import { keepWritesLanguage, planHasVideoTranscode, RETIRED_PRESET, usesRetiredP
 import {
   audioFillsSizeCap,
   copiedAudioBitrateBps,
+  copiedSubtitleBitrateBps,
   exceedsSizeCap,
   raisedTargetBytes,
   videoBitrateForTarget,
@@ -217,13 +220,16 @@ export type OptimizeRequest = {
   isCancelled?: () => boolean;
   jobId?: string;
   nodeId?: string;
+  mapSelectedTracks?: boolean;
+  otherNodeBytes?: number;
 };
 
 export function optimizerWorkDir(reviewDir: string, nodeId?: string, jobId?: string): string {
-  return nodeId ? join(reviewDir, ".work", nodeId, jobId ?? "job") : join(reviewDir, ".work");
+  return nodeId ? join(reviewDir, ".work", nodeId, jobId ?? "job") : join(reviewDir, ".work", jobId ?? "");
 }
 
 export type OptimizeResult = {
+  stageMs?: StageTimes;
   videoEncoded?: boolean;
   sidecarPath: string;
   output: InspectionReport;
@@ -288,6 +294,10 @@ export function resolvePlan(value: Suggestion | ExecutablePlan | undefined, writ
   return planFromSuggestion(value, writeMode);
 }
 
+function copiedTrackBitrate(report: InspectionReport, durationSec: number): number {
+  return copiedAudioBitrateBps(report.audio, durationSec) + copiedSubtitleBitrateBps(report.subtitles, durationSec);
+}
+
 export function shouldSkipSizeEncode(plan: ExecutablePlan, working: InspectionReport): boolean {
   if (plan.video.kind !== "size") return false;
   if (plan.video.mustEncode !== false) return false;
@@ -298,14 +308,14 @@ export function shouldSkipSizeEncode(plan: ExecutablePlan, working: InspectionRe
   return audioFillsSizeCap({
     targetBytes: plan.video.targetBytes,
     durationSec,
-    audioBitrateBps: copiedAudioBitrateBps(working.audio, durationSec),
+    audioBitrateBps: copiedTrackBitrate(working, durationSec),
   });
 }
 
 function sizePlanForWorkingFile(plan: ExecutablePlan, working: InspectionReport): ExecutablePlan {
   if (plan.video.kind !== "size") return plan;
   const durationSec = Math.max(working.durationSec, 1);
-  const audioBitrateBps = copiedAudioBitrateBps(working.audio, durationSec);
+  const audioBitrateBps = copiedTrackBitrate(working, durationSec);
   if (!audioFillsSizeCap({ targetBytes: plan.video.targetBytes, durationSec, audioBitrateBps })) return plan;
   if (plan.origin === "custom") return plan;
   return {
@@ -319,136 +329,197 @@ function sizePlanForWorkingFile(plan: ExecutablePlan, working: InspectionReport)
 
 export type CapacityProbe = (path: string) => Promise<number>;
 
+const reservations = new Map<number, number>();
+
+export async function reserveReviewSpace(reviewDir: string, bytes: number, capacity?: CapacityProbe, otherNodeBytes = 0): Promise<() => void> {
+  const volume = (await stat(reviewDir)).dev;
+  const total = (reservations.get(volume) ?? 0) + bytes;
+  reservations.set(volume, total);
+  const release = () => {
+    const left = (reservations.get(volume) ?? 0) - bytes;
+    if (left > 0) reservations.set(volume, left);
+    else reservations.delete(volume);
+  };
+  try {
+    await assertReviewCapacity(reviewDir, total + otherNodeBytes, capacity);
+    return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+export function peakReviewBytes(steps: ReturnType<typeof optimizeSteps>, plan: ExecutablePlan, report: InspectionReport): number {
+  const source = report.sizeBytes;
+  const expected = plan.video.kind === "size" ? plan.video.targetBytes : plan.estimatedOutputBytes ?? source;
+  const copiedBytes = Math.ceil(copiedTrackBitrate(report, report.durationSec) * report.durationSec / 8);
+  const output = plan.video.kind === "size" && plan.origin !== "custom" && plan.video.mustEncode !== false
+    && audioFillsSizeCap({ targetBytes: expected, durationSec: report.durationSec, audioBitrateBps: copiedTrackBitrate(report, report.durationSec) })
+    ? expected + copiedBytes : expected;
+  const extracted = steps.includes("iso_remux") ? source : 0;
+  const audio = plan.audio.filter((op) => op.op !== "remove" && op.op !== "keep").length;
+  const extras = Math.ceil(audio * 160_000 * report.durationSec / 8)
+    + Math.ceil(copiedSubtitleBitrateBps(report.subtitles, report.durationSec) * report.durationSec / 8);
+  const muxed = steps.includes("mux") ? source + extras : 0;
+  const encoding = steps.includes("encode") ? (muxed || extracted) + output : 0;
+  return Math.max(extracted + muxed + (muxed ? extras : 0), encoding, output) + 256 * 1024 ** 2;
+}
+
 export function ffmpegOptimizer(options: { capacity?: CapacityProbe } = {}): Optimizer {
   return async (req) => {
+    const timer = new StageTimer("prepare");
     const plan = resolvePlan(req.plan ?? req.suggestion, req.plan?.writeMode ?? "sidecar");
     if (usesRetiredPreset(plan.video)) throw new Error(RETIRED_PRESET);
     await mkdir(req.reviewDir, { recursive: true });
-    const plannedBytes = plan.estimatedOutputBytes ?? req.report.sizeBytes;
-    await assertReviewCapacity(req.reviewDir, Math.max(req.report.sizeBytes, plannedBytes) + 256 * 1024 ** 2, options.capacity);
-    const workDir = optimizerWorkDir(req.reviewDir, req.nodeId, req.jobId);
-    await claimOptimizerWorkDir(workDir);
-    const suffix = req.jobId ? `-${req.jobId}` : "";
-    const sidecarPath = join(req.reviewDir, `${basename(req.sourcePath).replace(/\.[^.]+$/, "")}${suffix}.mkv`);
-    const temps: string[] = [];
+    const peak = peakReviewBytes(optimizeSteps(req.sourcePath, plan), plan, req.report);
+    const release = await reserveReviewSpace(req.reviewDir, peak, options.capacity, req.otherNodeBytes);
     try {
-      let current = req.sourcePath;
-      let videoEncoded = false;
-      const emit = progressEmitter(req.onPhase);
-      if (isIsoPath(req.sourcePath)) {
-        emit("muxing", 0.02);
-        const remuxed = join(workDir, `${Date.now()}-iso.mkv`);
-        temps.push(remuxed);
-        await remuxIso(req.ffmpeg, req.ffprobe, current, remuxed, req.report, {
-          onTime: (sec) => emit("muxing", scaleProgress(0.02, 0.28, sec / Math.max(req.report.durationSec, 1))),
-          onLog: req.onLog,
-          isCancelled: req.isCancelled,
-        });
-        current = remuxed;
-      }
-      const sourceRead: SourceRead = { sec: 0, ended: false };
-      const extras = await createAudioExtras(req, plan, workDir, current, temps, sourceRead);
-      const subtitleExtras = needsMux(plan) ? await createSubtitleExtras(req, plan, workDir, current, temps) : [];
-      if (needsMux(plan) || extras.length || subtitleExtras.length) {
-        emit("muxing", 0.3);
-        const muxed = join(workDir, `${Date.now()}-mux.mkv`);
-        temps.push(muxed);
-        const muxPlan = planWithoutExtractedSubtitles(plan, subtitleExtras);
-        const trackIds = needsTrackSelection(muxPlan)
-          ? await identifyMkvmergeTrackIds(req.mkvmerge, current, req.report)
-          : undefined;
-        await run(req.mkvmerge, muxPlanArgs(current, muxed, muxPlan, extras, trackIds, subtitleExtras), {
-          successfulExitCodes: [0, 1],
-          onLog: req.onLog,
-          onChunk: (text) => {
-            const ratio = parseMkvmergeProgress(text);
-            if (ratio != null) emit("muxing", scaleProgress(0.3, 0.42, ratio));
-          },
-          isCancelled: req.isCancelled,
-        });
-        current = muxed;
-      }
-      if (planHasVideoTranscode(plan)) {
-        if (req.isCancelled?.()) throw new CancelledError();
-        const encodeReport = await probeOutput(req.ffprobe, current);
-        const durationReport = isoRemuxIsShort(req.report.durationSec, encodeReport.durationSec)
-          ? req.report
-          : encodeReport.durationSec > 1
-            ? encodeReport
-            : req.report;
-        if (!shouldSkipSizeEncode(plan, durationReport)) {
-          if (isDolbyVisionProfile5(req.report)) {
-            throw new Error("This file is Dolby Vision Profile 5. Re-encoding it as ordinary HDR makes the picture look yellow. Keep the original video.");
-          }
-          if (req.backend === "none") {
-            throw new Error("Hardware encode is unavailable. Polisharr will not fall back to a software encode.");
-          }
-          emit("transcoding", 0.45);
-          const encoded = join(workDir, `${Date.now()}-enc.mkv`);
-          temps.push(encoded);
-          const encodePlan = sizePlanForWorkingFile(
-            plan.video.kind === "copy"
-              ? plan
-              : { ...plan, video: { ...plan.video, bitDepth: encodeReport.bitDepth || plan.video.bitDepth } },
-            durationReport,
-          );
-          const durationSec = Math.max(durationReport.durationSec, 1);
-          await run(req.ffmpeg, encodeArgs(current, encoded, { ...req, plan: encodePlan, report: durationReport }), {
-            onLog: (text) => {
-              noteSourceRead(sourceRead, text);
-              req.onLog?.(text);
-            },
-            onChunk: (text) => {
-              noteSourceRead(sourceRead, text);
-              const sec = parseFfmpegProgress(text);
-              if (sec != null) emit("transcoding", scaleProgress(0.45, 0.92, sec / durationSec));
-            },
-            isCancelled: req.isCancelled,
-          });
-          throwIfSourceEndedEarly(sourceRead, req.report.durationSec);
-          videoEncoded = true;
-          current = encoded;
-        }
-      }
-      emit("finishing", 0.95);
-      // Same-volume placeFile renames. A skipped encode with no mux still points at the library file.
-      if (current === req.sourcePath) {
-        throw new Error(LIBRARY_FILE_NOT_A_SIDECAR);
-      }
-      if (current !== sidecarPath) {
-        const placed = await placeFile(current, sidecarPath);
-        req.onLog?.(placeMethodSentence(placed.method));
-      }
-      const output = await probeOutput(req.ffprobe, sidecarPath);
-      throwIfSourceEndedEarly(sourceRead, req.report.durationSec);
-      if (output.durationSec <= 0 || (req.report.durationSec > 0 && output.durationSec < req.report.durationSec * 0.9)) {
-        const srcMin = Math.round(req.report.durationSec / 60);
-        const outMin = Math.round(output.durationSec / 60);
-        throw new Error(
-          isIsoPath(req.sourcePath)
-            ? `The remuxed file is ${outMin} minutes; the disc listing was ${srcMin} minutes. ffmpeg likely copied a short title instead of the feature.`
-            : "The finished file is missing duration or is shorter than the original.",
-        );
-      }
-      assertTrackIntegrity(plan, output);
-      return { sidecarPath, output, videoEncoded };
-    } catch (error) {
-      await removeReviewArtifact(sidecarPath);
-      throw error;
+      return await convert(req, plan, timer);
     } finally {
-      await Promise.all(temps.map(removeReviewArtifact));
-      await tryUnlink(join(workDir, WORK_DIR_GUARD));
-      await removeEmptyDir(workDir);
-      await cleanReviewLeftovers(req.reviewDir);
+      release();
     }
   };
 }
 
-function assertTrackIntegrity(plan: ExecutablePlan, output: InspectionReport): void {
+async function convert(req: OptimizeRequest, plan: ExecutablePlan, timer: StageTimer): Promise<OptimizeResult> {
+  const attempt = randomUUID();
+  const workDir = optimizerWorkDir(req.reviewDir, req.nodeId, attempt);
+  await claimOptimizerWorkDir(workDir);
+  const suffix = req.jobId ? `-${attempt}` : "";
+  const sidecarPath = join(req.reviewDir, `${basename(req.sourcePath).replace(/\.[^.]+$/, "")}${suffix}.mkv`);
+  const temps: string[] = [];
+  try {
+    let current = req.sourcePath;
+    let videoEncoded = false;
+    const emit = progressEmitter(req.onPhase);
+    if (isIsoPath(req.sourcePath)) {
+      timer.next("disc");
+      emit("muxing", 0.02);
+      const remuxed = join(workDir, `${Date.now()}-iso.mkv`);
+      temps.push(remuxed);
+      await remuxIso(req.ffmpeg, req.ffprobe, current, remuxed, req.report, {
+        onTime: (sec) => emit("muxing", scaleProgress(0.02, 0.28, sec / Math.max(req.report.durationSec, 1))),
+        onLog: req.onLog,
+        isCancelled: req.isCancelled,
+      });
+      current = remuxed;
+    }
+    const sourceRead: SourceRead = { sec: 0, ended: false };
+    const direct = directSelection(req.sourcePath, plan);
+    const mux = !direct && needsMux(plan, req.sourcePath);
+    const { extras, subtitleExtras, args } = extraTrackArgs(req, plan, workDir, current, mux);
+    if (extras.length || subtitleExtras.length) {
+      temps.push(...extras.map((track) => track.path), ...subtitleExtras.map((track) => track.path));
+      timer.next("tracks");
+      await extractTracks(req, args, sourceRead, extras.length > 0);
+    }
+    if (mux || extras.length || subtitleExtras.length) {
+      timer.next("mux");
+      emit("muxing", 0.3);
+      const muxed = join(workDir, `${Date.now()}-mux.mkv`);
+      temps.push(muxed);
+      const muxPlan = planWithoutExtractedSubtitles(plan, subtitleExtras);
+      const trackIds = needsTrackSelection(muxPlan)
+        ? await identifyMkvmergeTrackIds(req.mkvmerge, current, req.report)
+        : undefined;
+      await run(req.mkvmerge, muxPlanArgs(current, muxed, muxPlan, extras, trackIds, subtitleExtras), {
+        successfulExitCodes: [0, 1],
+        onLog: req.onLog,
+        onChunk: (text) => {
+          const ratio = parseMkvmergeProgress(text);
+          if (ratio != null) emit("muxing", scaleProgress(0.3, 0.42, ratio));
+        },
+        isCancelled: req.isCancelled,
+      });
+      current = muxed;
+      await Promise.all(temps.filter((path) => path !== current).map(removeReviewArtifact));
+    }
+    if (planHasVideoTranscode(plan)) {
+      if (req.isCancelled?.()) throw new CancelledError();
+      timer.next("probe");
+      const probed = await probeOutput(req.ffprobe, current);
+      const encodeReport = direct ? selectedReport(probed, plan) : probed;
+      const durationReport = encodeReport.durationSec > 1
+        ? encodeReport
+        : { ...encodeReport, durationSec: req.report.durationSec };
+      if (!shouldSkipSizeEncode(plan, durationReport)) {
+        if (isDolbyVisionProfile5(req.report)) {
+          throw new Error("This file is Dolby Vision Profile 5. Re-encoding it as ordinary HDR makes the picture look yellow. Keep the original video.");
+        }
+        if (req.backend === "none") {
+          throw new Error("Hardware encode is unavailable. Polisharr will not fall back to a software encode.");
+        }
+        timer.next("encode");
+        emit("transcoding", 0.45);
+        const encoded = join(workDir, `${Date.now()}-enc.mkv`);
+        temps.push(encoded);
+        const encodePlan = sizePlanForWorkingFile(
+          plan.video.kind === "copy"
+            ? plan
+            : { ...plan, video: { ...plan.video, bitDepth: encodeReport.bitDepth || plan.video.bitDepth } },
+          durationReport,
+        );
+        const durationSec = Math.max(durationReport.durationSec, 1);
+        await run(req.ffmpeg, encodeArgs(current, encoded, { ...req, plan: encodePlan, report: durationReport, mapSelectedTracks: direct }), {
+          onLog: (text) => {
+            noteSourceRead(sourceRead, text);
+            req.onLog?.(text);
+          },
+          onChunk: (text) => {
+            noteSourceRead(sourceRead, text);
+            const sec = parseFfmpegProgress(text);
+            if (sec != null) emit("transcoding", scaleProgress(0.45, 0.92, sec / durationSec));
+          },
+          isCancelled: req.isCancelled,
+        });
+        throwIfSourceEndedEarly(sourceRead, req.report.durationSec);
+        videoEncoded = true;
+        current = encoded;
+      }
+    }
+    timer.next("save");
+    emit("finishing", 0.95);
+    // Same-volume placeFile renames. A skipped encode with no mux still points at the library file.
+    if (current === req.sourcePath) {
+      throw new Error(LIBRARY_FILE_NOT_A_SIDECAR);
+    }
+    if (current !== sidecarPath) {
+      const placed = await placeFile(current, sidecarPath);
+      req.onLog?.(placeMethodSentence(placed.method));
+    }
+    timer.next("validate");
+    const output = await probeOutput(req.ffprobe, sidecarPath);
+    throwIfSourceEndedEarly(sourceRead, req.report.durationSec);
+    if (output.durationSec <= 0 || (req.report.durationSec > 0 && output.durationSec < req.report.durationSec * 0.9)) {
+      const srcMin = Math.round(req.report.durationSec / 60);
+      const outMin = Math.round(output.durationSec / 60);
+      throw new Error(
+        isIsoPath(req.sourcePath)
+          ? `The remuxed file is ${outMin} minutes; the disc listing was ${srcMin} minutes. ffmpeg likely copied a short title instead of the feature.`
+          : "The finished file is missing duration or is shorter than the original.",
+      );
+    }
+    assertTrackIntegrity(plan, output, videoEncoded, req.report.videoCodec);
+    return { sidecarPath, output, videoEncoded, stageMs: timer.finish() };
+  } catch (error) {
+    await removeReviewArtifact(sidecarPath);
+    throw error;
+  } finally {
+    await Promise.all(temps.map(removeReviewArtifact));
+    await tryUnlink(join(workDir, WORK_DIR_GUARD));
+    await removeEmptyDir(workDir);
+    await cleanReviewLeftovers(req.reviewDir);
+  }
+}
+
+function assertTrackIntegrity(plan: ExecutablePlan, output: InspectionReport, encoded: boolean, sourceCodec: string): void {
   if (!output.videoCodec || output.videoCodec === "unknown" || output.width <= 0 || output.height <= 0) {
     throw new Error("The finished file has no playable video stream.");
   }
-  if (plan.video.kind !== "copy" && !new RegExp(plan.video.codec === "av1" ? "av1" : "hevc|h265", "i").test(output.videoCodec)) {
+  if (!encoded && plan.video.kind !== "copy" && output.videoCodec.toLowerCase() !== sourceCodec.toLowerCase()) {
+    throw new Error("The video codec changed while Polisharr copied the video.");
+  }
+  if (encoded && plan.video.kind !== "copy" && !new RegExp(plan.video.codec === "av1" ? "av1" : "hevc|h265", "i").test(output.videoCodec)) {
     throw new Error(`The finished file has ${output.videoCodec} video; the plan requested ${plan.video.codec.toUpperCase()}.`);
   }
   const expectedAudio = plan.audio.filter((op) => op.op !== "remove").length;
@@ -478,80 +549,68 @@ function throwIfSourceEndedEarly(read: SourceRead, metadataSec: number): void {
   if (reason) throw new Error(reason);
 }
 
-async function createAudioExtras(
-  req: OptimizeRequest,
-  plan: ExecutablePlan,
-  workDir: string,
-  source: string,
-  temps: string[],
-  sourceRead: SourceRead,
-): Promise<AudioExtra[]> {
+export function extraTrackArgs(req: OptimizeRequest, plan: ExecutablePlan, workDir: string, source: string, mux: boolean) {
   const extras: AudioExtra[] = [];
+  const subtitleExtras: SubtitleExtra[] = [];
+  const args = extractionInput(source);
   for (const op of plan.audio) {
-    if (op.op !== "replace_aac" && op.op !== "replace_downmix" && op.op !== "add_downmix") continue;
-    req.onPhase?.("creating_stereo", 0.12);
-    const dest = join(workDir, `${Date.now()}-${op.op}-${op.index}.aac`);
-    temps.push(dest);
-    const sourceTrack = req.report.audio.find((t) => t.index === op.index);
-    const channels = op.op === "replace_aac"
-      ? sourceTrack?.channels ?? 2
-      : op.channels;
-    const language = sourceTrack?.language || "und";
-    const durationSec = Math.max(req.report.durationSec, 1);
-    await run(req.ffmpeg, audioAacArgs(source, dest, op.index, channels, req.conservative ? "128k" : "160k", language), {
-      onLog: (text) => {
-        noteSourceRead(sourceRead, text);
-        req.onLog?.(text);
-      },
-      onChunk: (text) => {
-        noteSourceRead(sourceRead, text);
-        const sec = parseFfmpegProgress(text);
-        if (sec != null) req.onPhase?.("creating_stereo", scaleProgress(0.12, 0.28, sec / durationSec));
-      },
-      isCancelled: req.isCancelled,
-    });
-    throwIfSourceEndedEarly(sourceRead, req.report.durationSec);
-    extras.push({ path: dest, language });
+    if (op.op === "remove" || op.op === "keep") continue;
+    const track = req.report.audio.find((t) => t.index === op.index);
+    const channels = op.op === "replace_aac" ? track?.channels ?? 2 : op.channels;
+    const language = track?.language || "und";
+    const path = join(workDir, `audio-${extras.length}.aac`);
+    extras.push({ path, language });
+    args.push(...aacOutput(path, op.index, channels, req.conservative ? "128k" : "160k", language));
   }
-  return extras;
-}
-
-async function createSubtitleExtras(
-  req: OptimizeRequest,
-  plan: ExecutablePlan,
-  workDir: string,
-  source: string,
-  temps: string[],
-): Promise<SubtitleExtra[]> {
-  const extras: SubtitleExtra[] = [];
   for (const op of plan.subtitles) {
-    if (op.op !== "keep") continue;
+    if (!mux || op.op !== "keep") continue;
     const track = req.report.subtitles.find((item) => item.index === op.index);
     if (!track || !/mov_text|eia_608|eia_708|webvtt/i.test(track.codec)) continue;
-    req.onPhase?.("muxing", 0.22);
-    const dest = join(workDir, `${Date.now()}-sub-${op.index}.srt`);
-    temps.push(dest);
-    await run(req.ffmpeg, [
-      "-hide_banner",
-      "-nostdin",
-      "-loglevel",
-      "error",
-      "-y",
-      "-i",
-      source,
-      "-map",
-      `0:${op.index}`,
-      "-c:s",
-      "srt",
-      dest,
-    ]);
-    extras.push({ path: dest, language: track.language || "und", index: op.index });
+    const path = join(workDir, `subtitle-${subtitleExtras.length}.srt`);
+    args.push("-map", `0:${op.index}`, "-c:s", "srt", path);
+    subtitleExtras.push({ path, language: op.language || track.language || "und", index: op.index });
   }
-  return extras;
+  return { extras, subtitleExtras, args };
 }
 
-function needsMux(plan: ExecutablePlan): boolean {
-  return Boolean(plan.remuxInput)
+async function extractTracks(req: OptimizeRequest, args: string[], sourceRead: SourceRead, audio: boolean): Promise<void> {
+  const phase = audio ? "creating_stereo" : "muxing";
+  req.onPhase?.(phase, 0.12);
+  await run(req.ffmpeg, args, {
+    onLog: (text) => {
+      noteSourceRead(sourceRead, text);
+      req.onLog?.(text);
+    },
+    onChunk: (text) => {
+      noteSourceRead(sourceRead, text);
+      const sec = parseFfmpegProgress(text);
+      if (sec != null) req.onPhase?.(phase, scaleProgress(0.12, 0.28, sec / Math.max(req.report.durationSec, 1)));
+    },
+    isCancelled: req.isCancelled,
+  });
+  throwIfSourceEndedEarly(sourceRead, req.report.durationSec);
+}
+
+function directSelection(source: string, plan: ExecutablePlan): boolean {
+  if (!/\.mkv$/i.test(source) || plan.remuxInput || plan.video.kind === "copy" || (plan.video.kind === "size" && plan.video.mustEncode === false)) return false;
+  const ops = [...plan.audio, ...plan.subtitles];
+  return ops.some((op) => op.op === "remove") &&
+    ops.every((op) => op.op === "remove" || (op.op === "keep" && !keepWritesLanguage(op)));
+}
+
+function selectedReport(report: InspectionReport, plan: ExecutablePlan): InspectionReport {
+  const select = <T extends { index: number }>(tracks: T[], ops: { index: number; op: string }[]) => {
+    if (!ops.some((op) => op.op === "remove")) return tracks;
+    if (tracks.length !== ops.length || !tracks.every((track) => ops.some((op) => op.index === track.index))) {
+      throw new Error("The tracks changed since inspection. Inspect this file again.");
+    }
+    return tracks.filter((track) => ops.some((op) => op.index === track.index && op.op === "keep"));
+  };
+  return { ...report, audio: select(report.audio, plan.audio), subtitles: select(report.subtitles, plan.subtitles) };
+}
+
+function needsMux(plan: ExecutablePlan, source: string): boolean {
+  return Boolean(plan.remuxInput && !isIsoPath(source))
     || plan.audio.some((op) => op.op !== "keep" || keepWritesLanguage(op))
     || plan.subtitles.some((op) => op.op !== "keep" || keepWritesLanguage(op));
 }
@@ -699,7 +758,7 @@ async function availableBytes(path: string): Promise<number> {
 export function optimizeSteps(sourcePath: string, plan: ExecutablePlan): Array<"iso_remux" | "mux" | "encode"> {
   const steps: Array<"iso_remux" | "mux" | "encode"> = [];
   if (isIsoPath(sourcePath)) steps.push("iso_remux");
-  if (needsMux(plan) || plan.audio.some((op) => op.op === "add_downmix" || op.op === "replace_aac" || op.op === "replace_downmix")) {
+  if (!directSelection(sourcePath, plan) && needsMux(plan, sourcePath)) {
     steps.push("mux");
   }
   if (planHasVideoTranscode(plan)) steps.push("encode");
@@ -857,17 +916,15 @@ export function audioAacArgs(
   bitrate: string,
   language = "und",
 ): string[] {
+  return [...extractionInput(source), ...aacOutput(dest, index, channels, bitrate, language)];
+}
+
+function extractionInput(source: string): string[] {
+  return ["-hide_banner", "-nostdin", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y", "-i", source];
+}
+
+function aacOutput(dest: string, index: number, channels: number, bitrate: string, language: string): string[] {
   const args = [
-    "-hide_banner",
-    "-nostdin",
-    "-loglevel",
-    "error",
-    "-nostats",
-    "-progress",
-    "pipe:1",
-    "-y",
-    "-i",
-    source,
     "-map",
     `0:${index}`,
     "-ac",
@@ -996,7 +1053,14 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
     args.push("-reinit_filter:v", "0");
   }
   const videoMap = req.report.videoIndex == null ? "0:v:0" : `0:${req.report.videoIndex}`;
-  args.push("-i", source, "-map", videoMap, "-map", "0:a?", "-map", "0:s?", "-map", "0:t?");
+  args.push("-i", source, "-map", videoMap);
+  if (req.mapSelectedTracks) {
+    for (const track of [...req.report.audio, ...req.report.subtitles]) args.push("-map", `0:${track.index}`);
+    args.push("-map_chapters", "0");
+  } else {
+    args.push("-map", "0:a?", "-map", "0:s?");
+  }
+  args.push("-map", "0:t?");
   const sd = req.report.height > 0 && req.report.height <= 576;
   if (sd) {
     // A DVD transfer can report 20 fps while individual frames last 33 or 50 ms.
@@ -1098,7 +1162,7 @@ export function nvencBitrate(req: OptimizeRequest, video: ExecutablePlan["video"
   return videoBitrateForTarget({
     targetBytes,
     durationSec,
-    audioBitrateBps: copiedAudioBitrateBps(req.report.audio, durationSec),
+    audioBitrateBps: copiedTrackBitrate(req.report, durationSec),
     codec: codec === "av1" ? "av1" : "hevc",
   });
 }

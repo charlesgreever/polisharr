@@ -1,3 +1,4 @@
+import { readStageTimes, type StageTimes } from "./stage-timing.ts";
 import { extname } from "node:path";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
@@ -1750,6 +1751,7 @@ export class Store {
           encodeApi: row.encodeApi ?? null,
           gpuName: row.gpuName ?? null,
           encodeMs: row.encodeMs ?? null,
+          stageMs: row.stageMs,
         }),
         row.error,
         row.intentOrigin ?? null,
@@ -1954,12 +1956,17 @@ export class Store {
     this.db.prepare("DELETE FROM reviews WHERE id = ?").run(id);
   }
 
-  recordKeptEvent(review: ReviewItem, bytesSaved: number, now: number): void {
-    this.db.transaction(() => {
+  finishHistoryTiming(id: string, times: StageTimes): void {
+    this.db.prepare("UPDATE history SET comparison=json_set(comparison, '$.stageMs', json(?)) WHERE id=?")
+      .run(JSON.stringify(times), id);
+  }
+
+  recordKeptEvent(review: ReviewItem, bytesSaved: number, now: number): string | undefined {
+    return this.db.transaction(() => {
       const result = this.db.prepare(
         "INSERT OR IGNORE INTO kept_events (sidecar_path, review_id, item_id, bytes_saved, created_at) VALUES (?, ?, ?, ?, ?)",
       ).run(review.sidecarPath, review.id, review.itemId, bytesSaved, now);
-      if (result.changes === 1) this.addReviewHistory(review, "kept", bytesSaved, now);
+      if (result.changes === 1) return this.addReviewHistory(review, "kept", bytesSaved, now);
     })();
   }
 
@@ -1970,27 +1977,30 @@ export class Store {
     })();
   }
 
-  private addReviewHistory(review: ReviewItem, outcome: "kept" | "discarded" | "flagged", saved: number, now: number): void {
-    this.addHistory(review.itemId, outcome, saved, now, {
+  private addReviewHistory(review: ReviewItem, outcome: "kept" | "discarded" | "flagged", saved: number, now: number): string {
+    return this.addHistory(review.itemId, outcome, saved, now, {
       comparison: {
         before: review.source,
         after: review.sidecar,
         intentOrigin: review.intentOrigin,
         nodeName: review.nodeName,
         encodeMs: review.encodeMs,
+        stageMs: review.stageMs,
         flagReason: review.flagReason,
       },
     });
   }
 
   addHistory(itemId: string, outcome: ActivityOutcome, bytesSaved: number, now = Date.now(),
-    details: Pick<HistoryRow, "comparison" | "error"> & { title?: string } = {}): void {
+    details: Pick<HistoryRow, "comparison" | "error"> & { title?: string } = {}): string {
+    const id = randomUUID();
     const title = details.title ?? this.fileDisplayTitle(itemId);
     this.db.prepare(
       `INSERT INTO history (id, item_id, outcome, bytes_saved, created_at, event_title, comparison, error)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(randomUUID(), itemId, outcome, bytesSaved, now, title ?? null,
+    ).run(id, itemId, outcome, bytesSaved, now, title ?? null,
       details.comparison ? JSON.stringify(details.comparison) : null, details.error ?? null);
+    return id;
   }
 
   listHistory(): HistoryRow[] {
@@ -2912,6 +2922,7 @@ function mapReview(row: Record<string, unknown>): ReviewItem {
     encodeApi?: unknown;
     gpuName?: unknown;
     encodeMs?: unknown;
+    stageMs?: unknown;
   };
   return {
     id: String(row.id),
@@ -2929,6 +2940,7 @@ function mapReview(row: Record<string, unknown>): ReviewItem {
     nodeName: typeof compare.nodeName === "string" ? compare.nodeName : null,
     encodeApi: typeof compare.encodeApi === "string" ? compare.encodeApi : null,
     gpuName: typeof compare.gpuName === "string" ? compare.gpuName : null,
+    stageMs: readStageTimes(compare.stageMs),
     encodeMs: typeof compare.encodeMs === "number" && Number.isFinite(compare.encodeMs) ? compare.encodeMs : null,
     intentOrigin: row.intent_origin === "keep" || row.intent_origin === "direct" ? row.intent_origin : null,
     intentRequestedAt: row.intent_requested_at == null ? null : Number(row.intent_requested_at),

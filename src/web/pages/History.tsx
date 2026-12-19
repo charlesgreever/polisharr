@@ -1,3 +1,4 @@
+import { stageLabels } from "../../server/stage-timing";
 import { useEffect, useState } from "react";
 import { rangeLabel, readHistoryRange } from "../activity-dates";
 import { Link, useSearchParams } from "react-router-dom";
@@ -190,6 +191,14 @@ function Comparison({ comparison, outcome }: { comparison: HistoryComparison; ou
           ? "Polisharr discarded this copy and kept the original." : "Polisharr flagged this copy for review. The original stayed in place."}</strong>
         <span>{[operation, nodeName, encodeMs != null && clock(encodeMs / 1000)].filter(Boolean).join(" · ")}</span>
       </div>
+      {comparison.stageMs && <p className="muted">
+        {(Object.keys(stageLabels) as (keyof typeof stageLabels)[]).flatMap((stage) => {
+          const ms = comparison.stageMs?.[stage];
+          if (ms == null) return [];
+          const elapsed = ms < 1000 ? `${ms} ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)} s` : clock(ms / 1000);
+          return [`${stageLabels[stage]} ${elapsed}`];
+        }).join(" · ")}
+      </p>}
       {comparison.flagReason && <p className="job-warning">{comparison.flagReason}</p>}
       <ComparisonTable heading={applied ? "After" : outcome === "discarded" ? "Discarded copy" : "Flagged copy"}
         rows={comparisonRows(comparison)} />

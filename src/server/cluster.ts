@@ -282,6 +282,7 @@ function optionalSentString(raw: Record<string, unknown>, key: string): string |
 }
 
 export type RemoteJobDocument = {
+  otherNodeBytes?: number;
   id: string;
   leaseToken: string;
   sourcePath: string;

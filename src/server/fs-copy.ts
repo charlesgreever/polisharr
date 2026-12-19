@@ -2,7 +2,7 @@ import { copyFile, rename, stat, unlink } from "node:fs/promises";
 import { constants } from "node:fs";
 import { dirname } from "node:path";
 
-export type PlaceMethod = "rename" | "clone" | "copy";
+export type PlaceMethod = "link" | "rename" | "clone" | "copy";
 
 export type PlaceResult = {
   method: PlaceMethod;
@@ -19,6 +19,7 @@ export const KEEP_RENAME_NOTE = "Keep can rename on this volume.";
 export const KEEP_COPY_NOTE = "Keep will copy. Put the review folder on the same share as the library.";
 
 export function placeMethodSentence(method: PlaceMethod): string {
+  if (method === "link") return "Polisharr linked the finished file in the library.";
   if (method === "rename") return "Renamed on the same volume.";
   if (method === "clone") return "Cloned on the volume.";
   return "Copied.";

@@ -150,7 +150,7 @@ export async function syncProfiles(opts: {
   return result;
 }
 
-export async function assignProfile(opts: {
+type ProfileAssignment = {
   kind: "radarr" | "sonarr";
   connection: { url: string; apiKey: string };
   movieId?: number;
@@ -158,7 +158,23 @@ export async function assignProfile(opts: {
   profileName: string;
   currentQuality?: string;
   fetch: typeof fetch;
-}): Promise<string | null> {
+};
+
+const assignments = new WeakMap<typeof fetch, Map<string, Promise<string | null>>>();
+
+export async function assignProfile(opts: ProfileAssignment): Promise<string | null> {
+  if (opts.kind !== "sonarr" || opts.seriesId == null) return applyProfile(opts);
+  const pending = assignments.get(opts.fetch) ?? new Map<string, Promise<string | null>>();
+  assignments.set(opts.fetch, pending);
+  const key = JSON.stringify([opts.connection.url, opts.seriesId, opts.profileName, opts.currentQuality]);
+  const active = pending.get(key);
+  if (active) return active;
+  const request = applyProfile(opts).finally(() => pending.delete(key));
+  pending.set(key, request);
+  return request;
+}
+
+async function applyProfile(opts: ProfileAssignment): Promise<string | null> {
   const base = opts.connection.url.replace(/\/+$/, "");
   const headers = { "X-Api-Key": opts.connection.apiKey, "Content-Type": "application/json" };
   const listed = await opts.fetch(`${base}/api/v3/qualityprofile`, { headers });
@@ -192,6 +208,7 @@ export async function assignProfile(opts: {
     profile = created;
   }
 
+  if (resource.qualityProfileId === profile.id) return null;
   resource.qualityProfileId = profile.id;
   const res = await opts.fetch(resourceUrl, { method: "PUT", headers, body: JSON.stringify(resource) });
   if (!res.ok) return `${opts.kind === "radarr" ? "Radarr" : "Sonarr"} rejected the profile assign (HTTP ${res.status}).`;

@@ -60,6 +60,15 @@ export function typicalSubtitleBitrateBps(track: SubtitleSizeTrack): number {
   return 0;
 }
 
+export function copiedSubtitleBitrateBps(tracks: SubtitleSizeTrack[], durationSec: number): number {
+  return tracks.reduce((sum, track) => {
+    const measured = track.sizeBytes && track.sizeBytes > 0 && durationSec > 1
+      ? Math.round(track.sizeBytes * 8 / durationSec)
+      : typicalSubtitleBitrateBps(track);
+    return sum + measured;
+  }, 0);
+}
+
 export function bytesForBitrate(bps: number, durationSec: number): number {
   if (!(bps > 0) || !(durationSec > 0)) return 0;
   return Math.round((bps / 8) * durationSec);
@@ -73,7 +82,7 @@ export function remainingSizeAfterTrackPlan(input: {
   extraAudioBitrateBps?: number;
 }): { remainingBytes: number; remainingSizePerHourGb: number } {
   const strippedAudio = copiedAudioBitrateBps(input.stripAudio, input.durationSec);
-  const strippedSubs = (input.stripSubs ?? []).reduce((sum, track) => sum + typicalSubtitleBitrateBps(track), 0);
+  const strippedSubs = copiedSubtitleBitrateBps(input.stripSubs ?? [], input.durationSec);
   const extra = input.extraAudioBitrateBps ?? 0;
   const remainingBytes = Math.max(
     0,

@@ -267,8 +267,15 @@ export class WorkerLoop {
     try {
       const hardware = await this.opts.hardware();
       const plan = isExecutablePlan(job.plan) ? resolvePlan(job.plan, job.writeMode) : undefined;
+      const progress = async (payload: Record<string, unknown>) => {
+        const response = await this.postJson(`/api/cluster/jobs/${job.id}/progress`, {
+          leaseToken: slot.leaseToken, ...payload,
+        });
+        if (!response.ok && response.status === 409) slot.cancelled = true;
+      };
       const result = await optimizer({
         sourcePath: job.sourcePath,
+        otherNodeBytes: job.otherNodeBytes,
         reviewDir: job.reviewDir,
         plan,
         report: job.report as InspectionReport,
@@ -282,19 +289,8 @@ export class WorkerLoop {
         conservative: job.conservative,
         jobId: job.id,
         nodeId: this.opts.nodeId,
-        onPhase: (phase, progress) => {
-          void this.postJson(`/api/cluster/jobs/${job.id}/progress`, {
-            leaseToken: slot.leaseToken,
-            phase,
-            progress,
-          });
-        },
-        onLog: (text) => {
-          void this.postJson(`/api/cluster/jobs/${job.id}/progress`, {
-            leaseToken: slot.leaseToken,
-            log: text,
-          });
-        },
+        onPhase: (phase, fraction) => void progress({ phase, progress: fraction }),
+        onLog: (text) => void progress({ log: text }),
         isCancelled: () => Boolean(this.inflight.get(job.id)?.cancelled),
       });
       slot.sidecarPath = result.sidecarPath;
@@ -302,12 +298,17 @@ export class WorkerLoop {
         await removeReviewArtifact(result.sidecarPath);
         return;
       }
-      const done = await this.postJson(`/api/cluster/jobs/${job.id}/complete`, {
-        leaseToken: slot.leaseToken,
-        sidecarPath: result.sidecarPath,
-        output: { ...result.output, videoEncoded: result.videoEncoded },
-      });
-      if (!done.ok && done.status === 409) await removeReviewArtifact(result.sidecarPath);
+      for (let retry = 0; retry < 3; retry++) {
+        const done = await this.postJson(`/api/cluster/jobs/${job.id}/complete`, {
+          leaseToken: slot.leaseToken,
+          sidecarPath: result.sidecarPath,
+          output: { ...result.output, videoEncoded: result.videoEncoded, stageMs: result.stageMs },
+        });
+        if (done.ok) break;
+        if (done.status === 409) await removeReviewArtifact(result.sidecarPath);
+        if (done.status > 0 && done.status < 500) break;
+        if (retry < 2) await new Promise((resolve) => setTimeout(resolve, 250 * (retry + 1)));
+      }
     } catch (error) {
       if (error instanceof CancelledError || slot.cancelled) {
         if (slot.sidecarPath) await removeReviewArtifact(slot.sidecarPath);

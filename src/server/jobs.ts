@@ -1,3 +1,5 @@
+import { StageTimer, readStageTimes } from "./stage-timing.ts";
+import { notifyPlayers } from "./notify.ts";
 import { extname } from "node:path";
 import { subtitleTrackLabel } from "./tracks.ts";
 import { randomUUID } from "node:crypto";
@@ -8,7 +10,7 @@ import { isTruncatedSourceError } from "./inspect.ts";
 import type { AlertSink } from "./alerts.ts";
 import { displayTitle } from "./titles.ts";
 import type { Optimizer } from "./optimize.ts";
-import { CancelledError, cleanReviewLeftovers, isExecutablePlan, planFromSuggestion, removeReviewArtifact, resolvePlan } from "./optimize.ts";
+import { CancelledError, optimizeSteps, peakReviewBytes, cleanReviewLeftovers, isExecutablePlan, planFromSuggestion, removeReviewArtifact, resolvePlan } from "./optimize.ts";
 import { aggressiveTargetBytes, missedOutputTarget } from "./size-budget.ts";
 import {
   classifyInterruptedKeep,
@@ -522,6 +524,7 @@ export class JobService {
     try {
       this.recordValidatedOutput({
         job, item, report, sidecarPath, output, plan, writeMode, settings,
+        stageMs: readStageTimes(outputRaw.stageMs, true),
         videoEncoded: typeof outputRaw.videoEncoded === "boolean" ? outputRaw.videoEncoded : undefined,
       });
       if (writeMode === "direct") await this.resumeDirectIntent(id);
@@ -560,6 +563,19 @@ export class JobService {
     return { ok: true };
   }
 
+  private otherNodeBytes(nodeId: string): number {
+    let bytes = 0;
+    for (const job of this.opts.store.listJobs(["running"])) {
+      if ((job.nodeId ?? this.localNodeId()) === nodeId) continue;
+      const report = this.opts.store.getInspection(job.itemId);
+      const item = this.opts.store.getItem(job.itemId);
+      if (!report || !item) continue;
+      const plan = resolvePlan(job.plan, job.writeMode);
+      bytes += peakReviewBytes(optimizeSteps(item.path, plan), plan, report);
+    }
+    return bytes;
+  }
+
   private toRemoteDocument(
     job: NonNullable<ReturnType<Store["getJob"]>> & { leaseToken: string },
     leaseToken: string,
@@ -573,6 +589,7 @@ export class JobService {
     return {
       id: job.id,
       leaseToken,
+      otherNodeBytes: this.otherNodeBytes(job.nodeId ?? this.localNodeId()),
       sourcePath: item.path,
       reviewDir: settings.reviewPath,
       plan: { ...resolved, writeMode },
@@ -665,6 +682,7 @@ export class JobService {
       const plan = captured.plan;
       const result = await this.opts.optimizer({
         sourcePath: item.path,
+        otherNodeBytes: this.otherNodeBytes(this.localNodeId()),
         reviewDir: settings.reviewPath,
         suggestion: isExecutablePlan(job.plan) ? undefined : job.plan,
         plan,
@@ -695,6 +713,7 @@ export class JobService {
         report,
         sidecarPath: result.sidecarPath,
         output: result.output,
+        stageMs: result.stageMs,
         videoEncoded: result.videoEncoded,
         plan,
         writeMode: plan.writeMode,
@@ -877,6 +896,11 @@ export class JobService {
     const captured = job?.sourceRevision ?? (origin === "keep" ? review.sourceRevision : null);
     const current = readFileRevision(review.sourcePath);
     const sidecarRevision = readFileRevision(review.sidecarPath);
+    if (review.sidecarRevision && !revisionsMatch(review.sidecarRevision, sidecarRevision)) {
+      const error = "The finished copy changed before replacement. Discard it or run the job again.";
+      this.opts.store.updateReview(review.id, { status: "pending", error, intentOrigin: null });
+      return { error, status: 409 };
+    }
     if (origin === "direct") {
       if (!isTrustedRevision(captured)) {
         this.opts.store.updateReview(review.id, { status: "pending", error: MISSING_REVISION, intentOrigin: null });
@@ -1008,7 +1032,9 @@ export class JobService {
             this.failReplacement(reviewId, "The finished copy changed before replacement. Discard it or run the job again.");
             return;
           }
+          const timer = new StageTimer("replace", claimed.stageMs);
           const outcome = await this.promoteOutput(
+            timer,
             current,
             claimed.sidecarPath,
             claimed.source.sizeBytes ?? 0,
@@ -1028,10 +1054,14 @@ export class JobService {
           }
           if (job && outcome.placeMethod) this.opts.store.appendJobLog(job.id, placeMethodSentence(outcome.placeMethod));
           const saved = outcome.savedBytes;
-          this.opts.store.recordKeptEvent(claimed, saved, this.now());
-          const synced = await this.syncLibraryFile(current, outcome.destPath, claimed.sidecar.sizeBytes ?? current.sizeBytes);
+          timer.next("sync");
+          const historyId = this.opts.store.recordKeptEvent({ ...claimed, stageMs: timer.times }, saved, this.now());
+          const synced = await this.syncLibraryFile(current, outcome.destPath, claimed.sidecar.sizeBytes ?? current.sizeBytes)
+            .catch(() => ({ warning: "Polisharr saved the file but could not refresh its library details." }));
+          timer.next("notify");
+          const warning = appendWarning(appendWarning(outcome.warning, synced.warning), await this.refreshPlayers().catch(() => "Polisharr could not refresh the players."));
+          if (historyId) this.opts.store.finishHistoryTiming(historyId, timer.finish());
           this.deleteReviewsForSidecar(claimed.sidecarPath);
-          const warning = appendWarning(outcome.warning, synced.warning);
           if (warning && job) this.opts.store.updateJob(job.id, { promoteError: warning });
           await this.sweepReviewLeftovers();
         } finally {
@@ -1083,14 +1113,7 @@ export class JobService {
     }
   }
 
-  private async promoteOutput(
-    item: NonNullable<ReturnType<Store["getItem"]>>,
-    outputPath: string,
-    sourceSize: number,
-    outputSize: number,
-    plan: ReturnType<typeof resolvePlan> | undefined,
-  ) {
-    const instance = this.opts.store.getInstance(item.instanceId);
+  private async refreshPlayers(): Promise<string | null> {
     const players = this.opts.store
       .listInstances()
       .map((p) => this.opts.store.getInstance(p.id))
@@ -1100,6 +1123,19 @@ export class JobService {
         url: p.url,
         token: this.opts.decrypt(p.secret ?? ""),
       }));
+    const warnings = await notifyPlayers(players, this.opts.fetch);
+    return warnings.join(" ") || null;
+  }
+
+  private async promoteOutput(
+    timer: StageTimer,
+    item: NonNullable<ReturnType<Store["getItem"]>>,
+    outputPath: string,
+    sourceSize: number,
+    outputSize: number,
+    plan: ReturnType<typeof resolvePlan> | undefined,
+  ) {
+    const instance = this.opts.store.getInstance(item.instanceId);
     const promoteFn = this.opts.promote ?? promote;
     const outcome = await promoteFn({
       item,
@@ -1110,7 +1146,7 @@ export class JobService {
       decrypt: this.opts.decrypt,
       fetch: this.opts.fetch,
       instance,
-      players,
+      players: [],
     });
     if (
       outcome.replaced &&
@@ -1123,6 +1159,7 @@ export class JobService {
       instance?.secret &&
       (instance.kind === "radarr" || instance.kind === "sonarr")
     ) {
+      timer.next("profile");
       const extra = await assignProfile({
         kind: instance.kind,
         connection: { url: instance.url, apiKey: this.opts.decrypt(instance.secret) },
@@ -1131,7 +1168,7 @@ export class JobService {
         profileName: PROFILE_NAMES[plan.category],
         currentQuality: item.quality,
         fetch: this.opts.fetch,
-      });
+      }).catch(() => "Polisharr could not update the quality profile.");
       if (extra) outcome.warning = outcome.warning ? `${outcome.warning} ${extra}` : extra;
     }
     return outcome;
@@ -1295,6 +1332,7 @@ export class JobService {
     sidecarPath: string;
     output: InspectionReport;
     videoEncoded?: boolean;
+    stageMs?: ReviewItem["stageMs"];
     plan: ExecutablePlan;
     writeMode: WriteMode;
     settings: Settings;
@@ -1326,6 +1364,8 @@ export class JobService {
       flagReason: flagged ? "The finished copy missed the size target or is larger than the original." : null,
       sourcePath: input.item.path,
       sidecarPath: input.sidecarPath,
+      sidecarRevision: readFileRevision(input.sidecarPath),
+      stageMs: input.stageMs,
       source: comparisonFrame(input.report, input.item.path, input.item.quality),
       sidecar: {
         ...comparisonFrame(input.output, input.sidecarPath, input.item.quality),

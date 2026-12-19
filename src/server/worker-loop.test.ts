@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   CLUSTER_NOT_MASTER,
   CLUSTER_WRONG_TOKEN,
@@ -26,6 +26,43 @@ function loop(over: Partial<ConstructorParameters<typeof WorkerLoop>[0]> & { fet
 }
 
 describe("worker loop", () => {
+  it.each([true, false])("stops a rejected attempt or retries a lost completion (rejected %s)", async (rejected) => {
+    const replies: unknown[] = [];
+    let stopped = false;
+    let runs = 0;
+    const worker = loop({
+      tools: { ffmpeg: "ffmpeg", ffprobe: "ffprobe", mkvmerge: "mkvmerge" },
+      optimizer: async (req) => {
+        runs++;
+        req.onPhase?.("transcoding", 0.5);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        stopped = Boolean(req.isCancelled?.());
+        if (stopped) throw new Error("Stopped");
+        return { output: req.report, sidecarPath: "/review/attempt.mkv", stageMs: { encode: 124 } };
+      },
+      fetch: (async (url, init) => {
+        const path = String(url);
+        if (path.endsWith("/claim")) return Response.json({ jobs: [{
+          id: "job", leaseToken: "attempt", report: {}, sourcePath: "/source.mkv", reviewDir: "/review",
+        }] });
+        if (path.endsWith("/progress") && rejected) return Response.json({}, { status: 409 });
+        if (path.endsWith("/complete")) {
+          replies.push(JSON.parse(String(init?.body)));
+          if (replies.length === 1) return Response.json({}, { status: 503 });
+        }
+        return Response.json({ ok: true, concurrency: 1 });
+      }) as typeof fetch,
+    });
+    await worker.tick();
+    await vi.waitFor(() => expect(rejected ? stopped : replies.length === 2).toBe(true));
+    expect(runs).toBe(1);
+    if (rejected) expect(replies).toHaveLength(0);
+    else {
+      expect(replies[0]).toEqual(replies[1]);
+      expect(replies[0]).toMatchObject({ output: { stageMs: { encode: 124 } } });
+    }
+  });
+
   it("stays idle without a master URL or token", async () => {
     const worker = loop({ masterUrl: null, token: null });
     await worker.tick();

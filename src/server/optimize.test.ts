@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   audioAacArgs,
+  extraTrackArgs,
   encodeArgs,
   ffmpegOptimizer,
   isTextSubtitleCodec,
@@ -34,6 +35,8 @@ import {
   planFromSuggestion,
   scaleProgress,
   assertReviewCapacity,
+  reserveReviewSpace,
+  peakReviewBytes,
   shouldSkipSizeEncode,
   optimizerWorkDir,
 } from "./optimize.ts";
@@ -619,12 +622,34 @@ describe("mkvmerge arguments", () => {
 });
 
 describe("review capacity", () => {
+  it("reserves simultaneous jobs on one volume and releases completed work", async () => {
+    const capacity = async () => 100;
+    await expect(reserveReviewSpace(tmpdir(), 60, capacity, 50)).rejects.toThrow(/free space/);
+    const release = await reserveReviewSpace(tmpdir(), 60, capacity);
+    try {
+      await expect(reserveReviewSpace(tmpdir(), 50, capacity)).rejects.toThrow(/free space/);
+    } finally {
+      release();
+    }
+    (await reserveReviewSpace(tmpdir(), 100, capacity))();
+  });
+
   it("fails before work when the review volume cannot hold the planned output", async () => {
     await expect(assertReviewCapacity("/review", 2_000, async () => 1_000)).rejects.toThrow(/free space/i);
   });
 });
 
 describe("ffmpeg encode arguments", () => {
+  it("removes tracks in one mandatory MKV encode and preserves the size-only check", () => {
+    const plan = planFromSuggestion({ ...suggestion, actions: ["tracks", "transcode"], keepAudio: [1], stripAudio: [2], mustEncode: true });
+    expect(optimizeSteps("movie.mkv", plan)).toEqual(["encode"]);
+    expect(optimizeSteps("movie.iso", planFromSuggestion({ ...suggestion, actions: ["remux"] }))).toEqual(["iso_remux"]);
+    expect(optimizeSteps("movie.mp4", plan)).toEqual(["mux", "encode"]);
+    if (plan.video.kind !== "size") throw new Error("Missing video plan");
+    expect(optimizeSteps("movie.mkv", { ...plan, video: { ...plan.video, mustEncode: false } })).toEqual(["mux", "encode"]);
+    expect(optimizeSteps("movie.mkv", { ...plan, audio: [...plan.audio, { op: "keep", index: 5, language: "eng" }] })).toEqual(["mux", "encode"]);
+  });
+
   it("hides the banner and uses a 10-bit NVENC profile", () => {
     const req = {
       sourcePath: source,
@@ -1527,6 +1552,20 @@ describe("ffmpeg encode arguments", () => {
       mkvmerge: "mkvmerge",
       conservative: false,
     };
+    const movie = { ...req, report: { ...req.report, durationSec: 3600 } };
+    expect(peakReviewBytes(["iso_remux", "mux", "encode"], movie.plan, movie.report))
+      .toBeGreaterThanOrEqual(2 * movie.report.sizeBytes);
+    const sub = { index: 2, codec: "hdmv_pgs_subtitle", language: "eng", title: "", forced: false, sdh: false, untagged: false };
+    const bitrate = (sizeBytes?: number) => nvencBitrate({
+      ...movie, report: { ...movie.report, subtitles: [{ ...sub, sizeBytes }] },
+    }, req.plan.video);
+    const base = nvencBitrate(movie, req.plan.video);
+    const tracks = extraTrackArgs({ ...movie, report: { ...movie.report, subtitles: [{ ...sub, codec: "mov_text", index: 3 }] } },
+      planFromSuggestion(suggestion), "/tmp", "test.mp4", true);
+    expect(tracks.args.filter((arg) => arg === "-i")).toHaveLength(1);
+    expect(tracks.args).toEqual(expect.arrayContaining(["aac", "srt", "0:3"]));
+    expect(base - bitrate(90_000_000)).toBe(200_000);
+    expect(base - bitrate()).toBe(40_000);
     expect(() => nvencBitrate(req, req.plan.video)).toThrow(
       /A 20\.0 GB target over 1 minutes needs \d+ Mbps, which the hardware encoder will reject/,
     );
@@ -1777,7 +1816,7 @@ describe("ISO remux and custom audio arguments", () => {
     expect(shouldSkipSizeEncode(mustEncode, working)).toBe(false);
   });
 
-  it("muxes extra tracks and finishes without ffmpeg when a size-only encode no longer fits", async () => {
+  it.each(["h264", "hevc"])("keeps %s when removing tracks meets the size target and isolates retries", async (codec) => {
     const dir = await mkdtemp(join(tmpdir(), "polisharr-skip-encode-"));
     try {
       const sourcePath = join(dir, "batman.mkv");
@@ -1807,14 +1846,15 @@ describe("ISO remux and custom audio arguments", () => {
         "process.stdout.write(JSON.stringify({",
         "  format: { duration: '3600' },",
         "  streams: [",
-        "    { index: 0, codec_type: 'video', codec_name: 'hevc', width: 1920, height: 1080, bits_per_raw_sample: '8' },",
+        "    { index: 0, codec_type: 'video', codec_name: '" + codec + "', width: 1920, height: 1080, bits_per_raw_sample: '8' },",
         "    { index: 1, codec_type: 'audio', codec_name: 'ac3', channels: 6, tags: { language: 'eng' } }",
         "  ]",
         "}));",
       ].join("\n"));
       await Promise.all([chmod(mkvmerge, 0o755), chmod(ffprobe, 0o755), chmod(ffmpeg, 0o755)]);
-      const optimizer = ffmpegOptimizer({ capacity: async () => 10 * 1024 ** 3 });
-      const result = await optimizer({
+      const optimizer = ffmpegOptimizer({ capacity: async () => 30 * 1024 ** 3 });
+      const runAttempt = () => optimizer({
+        jobId: "retry",
         sourcePath,
         reviewDir,
         plan: planFromSuggestion({
@@ -1825,7 +1865,7 @@ describe("ISO remux and custom audio arguments", () => {
           stripAudio: [2],
           keepSubs: [],
           stripSubs: [],
-          now: { codec: "hevc", quality: "Bluray-1080p", sizeBytes: 8_000_000_000, sizePerHourGb: 8 },
+          now: { codec, quality: "Bluray-1080p", sizeBytes: 8_000_000_000, sizePerHourGb: 8 },
           after: { codec: "hevc", quality: null, sizeBytes: 2_500_000_000, sizePerHourGb: 2.5 },
         }),
         report: {
@@ -1835,7 +1875,7 @@ describe("ISO remux and custom audio arguments", () => {
           durationSec: 3600,
           sizeBytes: 8_000_000_000,
           sizePerHourGb: 8,
-          videoCodec: "hevc",
+          videoCodec: codec,
           width: 1920,
           height: 1080,
           bitDepth: 8,
@@ -1855,7 +1895,12 @@ describe("ISO remux and custom audio arguments", () => {
         mkvmerge,
         conservative: false,
       });
-      expect(result.output.videoCodec).toBe("hevc");
+      const [result, retry] = await Promise.all([runAttempt(), runAttempt()]);
+      expect(result.sidecarPath).not.toBe(retry.sidecarPath);
+      expect(result.stageMs).toMatchObject({ mux: expect.any(Number), validate: expect.any(Number) });
+      expect(result.stageMs?.encode).toBeUndefined();
+      expect(readFileSync(retry.sidecarPath, "utf8")).toBe("muxed");
+      expect(result.output.videoCodec).toBe(codec);
       expect(result.output.audio).toHaveLength(1);
       expect(result.videoEncoded).toBe(false);
       expect(readFileSync(sourcePath, "utf8")).toBe("source");
@@ -1954,6 +1999,8 @@ describe("ISO remux and custom audio arguments", () => {
         "#!/usr/bin/env node",
         "const fs = require('node:fs');",
         "const dest = process.argv.at(-1);",
+        "if (!process.argv.includes('0:1') || process.argv.includes('0:2') || process.argv.includes('0:a?')) process.exit(4);",
+        "if (!process.argv.includes('0:t?') || !process.argv.includes('-map_chapters')) process.exit(5);",
         "fs.writeFileSync(dest, 'encoded');",
       ].join("\n"));
       await writeFile(mkvmerge, [
@@ -1975,6 +2022,7 @@ describe("ISO remux and custom audio arguments", () => {
         "  format: { duration: '7492.96' },",
         "  streams: [",
         "    { index: 0, codec_type: 'video', codec_name: encoded ? 'hevc' : 'h264', width: 1920, height: 1080, bits_per_raw_sample: '8' },",
+        "    ...encoded ? [] : [{ index: 2, codec_type: 'audio', codec_name: 'ac3', channels: 6 }],",
         "    { index: 1, codec_type: 'audio', codec_name: 'truehd', channels: 8, tags: { language: 'eng' } }",
         "  ]",
         "}));",
@@ -2020,7 +2068,7 @@ describe("ISO remux and custom audio arguments", () => {
         backend: "cuda",
         ffmpeg,
         ffprobe,
-        mkvmerge,
+        mkvmerge: join(dir, 'must-not-remux'),
         conservative: false,
       });
       expect(result.output.videoCodec).toBe("hevc");

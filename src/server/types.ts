@@ -418,6 +418,7 @@ export type ReviewItem = {
   encodeApi?: string | null;
   gpuName?: string | null;
   encodeMs?: number | null;
+  stageMs?: import("./stage-timing.ts").StageTimes;
   intentOrigin?: ReplacementOrigin | null;
   intentRequestedAt?: number | null;
   waitReason?: string | null;
@@ -427,7 +428,7 @@ export type ReviewItem = {
   cancellable?: boolean;
 };
 
-export type HistoryComparison = Pick<ReviewItem, "nodeName" | "encodeMs" | "intentOrigin" | "flagReason"> & {
+export type HistoryComparison = Pick<ReviewItem, "nodeName" | "encodeMs" | "stageMs" | "intentOrigin" | "flagReason"> & {
   before: ReviewCompareFrame;
   after: ReviewCompareFrame;
 };

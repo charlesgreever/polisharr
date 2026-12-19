@@ -1,4 +1,5 @@
-import { access, rename, unlink } from "node:fs/promises";
+import { constants } from "node:fs";
+import { copyFile, link, access, rename, unlink } from "node:fs/promises";
 import { extname } from "node:path";
 import { notifyPlayers } from "./notify.ts";
 import { placeFile, type PlaceMethod } from "./fs-copy.ts";
@@ -71,6 +72,23 @@ export async function replaceLibraryFile(outputPath: string, destPath: string, o
   if (await pathExists(backup)) {
     throw new Error("A previous Keep is still being recovered for this library file.");
   }
+  if (originalPath !== destPath) {
+    // An external library scan can create the destination between a check and a rename.
+    let method: PlaceMethod;
+    try {
+      await link(outputPath, destPath);
+      method = "link";
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "EEXIST") {
+        throw new Error("A file already exists at the new library path. Both files are unchanged.");
+      }
+      await copyFile(outputPath, destPath, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+      method = "copy";
+    }
+    await removeReviewArtifact(outputPath);
+    await removeReviewArtifact(originalPath);
+    return method;
+  }
   let destMoved = false;
   try {
     await rename(destPath, backup);
@@ -90,7 +108,6 @@ export async function replaceLibraryFile(outputPath: string, destPath: string, o
   await unlink(backup).catch(() => undefined);
   await unlink(stagedNewPath(destPath)).catch(() => undefined);
   if (outputPath !== destPath) await removeReviewArtifact(outputPath);
-  if (originalPath !== destPath) await removeReviewArtifact(originalPath);
   return method;
 }
 

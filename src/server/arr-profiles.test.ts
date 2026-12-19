@@ -231,6 +231,22 @@ describe("Arr profile HTTP", () => {
     expect(calls.some((c) => /search|command/i.test(c))).toBe(false);
   });
 
+  it("shares a simultaneous series lookup and leaves the selected Sonarr profile unchanged", async () => {
+    const calls: string[] = [];
+    const opts = {
+      kind: "sonarr" as const, connection: { url: "http://sonarr", apiKey: "k" },
+      seriesId: 42, profileName: "Polisharr TV 1080p",
+      fetch: (async (url, init) => {
+        calls.push(init?.method ?? "GET");
+        return Response.json(String(url).endsWith("/qualityprofile")
+          ? [{ id: 7, name: "Polisharr TV 1080p", upgradeAllowed: false, items: [] }]
+          : { id: 42, qualityProfileId: 7 });
+      }) as typeof fetch,
+    };
+    expect(await Promise.all([assignProfile(opts), assignProfile(opts)])).toEqual([null, null]);
+    expect(calls).toEqual(["GET", "GET"]);
+  });
+
   it("assigns a Sonarr profile to the whole series without searching", async () => {
     const calls: string[] = [];
     const warning = await assignProfile({

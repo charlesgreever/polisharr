@@ -183,6 +183,20 @@ function insertPending(ctx: ReturnType<typeof harness>, id = "rev-1"): void {
 }
 
 describe("deferred replacement", () => {
+  it("refuses a finished file changed between validation and Keep", async () => {
+    const ctx = harness();
+    const queued = ctx.jobs.enqueueCustom(ctx.itemId, copyPlan(), { assignedNodeId: "worker-1" });
+    if (!("id" in queued)) throw new Error(queued.error);
+    const [claim] = ctx.jobs.claimForNode("worker-1", 1);
+    writeFileSync(ctx.sidecarPath, "SIDECAR!!!");
+    await ctx.jobs.completeRemote(queued.id, claim!.leaseToken, ctx.sidecarPath, { ...reportFor(ctx.sidecarPath, 10), stageMs: { encode: 110, mux: -1, replace: 900 } });
+    const review = ctx.store.listReviews()[0]!;
+    expect(review.stageMs).toEqual({ encode: 110 });
+    writeFileSync(ctx.sidecarPath, "cut");
+    expect(await ctx.jobs.keep(review.id)).toMatchObject({ status: 409 });
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
+  });
+
   it("records Keep during playback, preserves both files, and cancels wait without a move", async () => {
     const ctx = harness({
       playback: {

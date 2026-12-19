@@ -446,6 +446,8 @@ describe("interrupted Keep recovery", () => {
 
   it("asks Radarr to rename after Keep and stores the new library path", async () => {
     const ctx = setup();
+    const observed: string[] = [];
+    ctx.store.upsertInstance({ kind: "plex", name: "Plex", url: "http://plex", secret: "enc", enabled: true });
     const oldPath = join(ctx.dir, "Film [WEBRip-1080p EAC3 5.1].mkv");
     const newPath = join(ctx.dir, "Film [WEBRip-1080p AAC 2.0].mkv");
     writeFileSync(oldPath, "ORIGINAL!");
@@ -478,6 +480,7 @@ describe("interrupted Keep recovery", () => {
       sleep: async () => undefined,
       fetch: (async (input, init) => {
         const url = String(input);
+        if (url.startsWith("http://plex/")) observed.push(ctx.store.getItem(ctx.itemId)!.path);
         const method = init?.method ?? "GET";
         const body = init?.body ? JSON.parse(String(init.body)) as { name?: string; movieId?: number } : {};
         if (method === "POST" && body.name === "RefreshMovie") {
@@ -504,6 +507,9 @@ describe("interrupted Keep recovery", () => {
     const keep = await jobs.keep("rev-1");
     expect(keep).toMatchObject({ accepted: true, disposition: "started" });
     await vi.waitFor(() => expect(ctx.store.getReview("rev-1")).toBeUndefined());
+    expect(observed).toEqual([newPath]);
+    expect(ctx.store.listHistory().find((row) => row.outcome === "kept")?.comparison?.stageMs)
+      .toMatchObject({ replace: expect.any(Number), sync: expect.any(Number), notify: expect.any(Number) });
     expect(existsSync(newPath)).toBe(true);
     expect(existsSync(oldPath)).toBe(false);
     expect(ctx.store.getItem(ctx.itemId)?.path).toBe(newPath);

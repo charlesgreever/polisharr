@@ -2354,7 +2354,15 @@ export function createApp(opts: AppOptions) {
   app.get("/api/history", (c) => {
     const { offset, limit } = pageRequest(c.req.query("offset"), c.req.query("limit"));
     const outcome = activityOutcomes.find((name) => name === c.req.query("outcome"));
-    return c.json(store.historyPage(offset, limit, { outcome, query: c.req.query("q")?.trim() }));
+    const from = Number(c.req.query("from"));
+    const until = Number(c.req.query("until"));
+    const dated = c.req.query("from") != null || c.req.query("until") != null;
+    if (dated && (!Number.isSafeInteger(from) || !Number.isSafeInteger(until) || from < 0 || until <= from)) {
+      return c.json({ error: "Choose a valid date range." }, 400);
+    }
+    return c.json(store.historyPage(offset, limit, {
+      outcome, query: c.req.query("q")?.trim(), range: dated ? { from, until } : undefined,
+    }));
   });
 
   app.get("/api/work", (c) => {
@@ -2375,7 +2383,7 @@ export function createApp(opts: AppOptions) {
   app.get("/api/home", (c) => {
     const sav = store.savings();
     const work = store.workSummary();
-    const activity = store.activityWindow();
+    const activity = store.activityWindow(opts.clock?.() ?? Date.now());
     return c.json({
       filesOptimized: sav.filesOptimized,
       spaceSavedBytes: sav.spaceSavedBytes,
@@ -2388,6 +2396,7 @@ export function createApp(opts: AppOptions) {
       status: homeStatus(work),
       nodes: publicWorkNodes(),
       savingsByWeek: activity.savingsByWeek,
+      activityByDay: activity.activityByDay,
       outcomes: activity.outcomes,
     });
   });

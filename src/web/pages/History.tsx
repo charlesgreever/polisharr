@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { rangeLabel, readHistoryRange } from "../activity-dates";
+import { Link, useSearchParams } from "react-router-dom";
 import { api, formatGbHour, formatSize, type HistoryComparison, type HistoryRow } from "../api";
 import { Icons } from "../components/icons";
 import { StateLabel } from "../components/ListControls";
@@ -15,7 +16,18 @@ const outcomes: Record<Outcome, string> = {
 };
 
 export function HistoryPage() {
-  const [outcome, setOutcome] = useState<Outcome | "">("");
+  const [params, setParams] = useSearchParams();
+  const range = readHistoryRange(params);
+  const outcome = (Object.keys(outcomes) as Outcome[]).find((key) => key === params.get("outcome")) ?? "";
+  function changeFilter(key: "outcome" | "range", value?: string) {
+    const next = new URLSearchParams(params);
+    if (key === "range") {
+      next.delete("from");
+      next.delete("until");
+    } else if (value) next.set("outcome", value);
+    else next.delete("outcome");
+    setParams(next);
+  }
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
   useEffect(() => {
@@ -23,9 +35,9 @@ export function HistoryPage() {
     return () => clearTimeout(timer);
   }, [search]);
   const list = usePagedList({
-    loadPage: (offset, limit) => api.history(offset, limit, outcome, query),
+    loadPage: (offset, limit) => api.history(offset, limit, outcome, query, range),
     keyOf: (row: HistoryRow) => row.id,
-    queryKey: JSON.stringify([outcome, query]),
+    queryKey: JSON.stringify([outcome, query, range]),
   });
 
   return (
@@ -37,44 +49,46 @@ export function HistoryPage() {
       </PageHead>
       <div className="list-toolbar">
         <strong>{list.total.toLocaleString()} {list.total === 1 ? "event" : "events"}</strong>
+        {range && (
+          <button className="btn-secondary" type="button" aria-label="Clear date filter" onClick={() => changeFilter("range")}>
+            {rangeLabel(range, true)} UTC {Icons.close()}
+          </button>
+        )}
         <label className="history-search">
           {Icons.search()}
           <input type="search" aria-label="Search history by title" placeholder="Search history by title"
             value={search} onChange={(event) => setSearch(event.target.value)} />
         </label>
-        <select value={outcome} aria-label="Filter by outcome" onChange={(event) => {
-          const selected = event.target.value;
-          if (selected === "" || Object.hasOwn(outcomes, selected)) setOutcome(selected as Outcome | "");
-        }}>
+        <select value={outcome} aria-label="Filter by outcome" onChange={(event) => changeFilter("outcome", event.target.value)}>
           <option value="">All outcomes</option>
           {Object.entries(outcomes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
       </div>
       {list.items.length === 0 && !list.error && (
         <div className="empty">
-          {list.loading ? "Loading history…" : outcome || query ? "No events match these filters." : "No finished work yet."}
+          {list.loading ? "Loading history…" : outcome || query || range ? "No events match these filters." : "No finished work yet."}
         </div>
       )}
-      {list.items.length > 0 && <HistoryTable items={list.items} />}
+      {list.items.length > 0 && <HistoryTable items={list.items} utc={Boolean(range)} />}
       <PagedListControls loading={list.loading} error={list.error} nextOffset={list.nextOffset} noun="events" onLoadMore={list.loadMore} onRetry={list.reload} />
     </section>
   );
 }
 
-export function HistoryTable({ items }: { items: HistoryRow[] }) {
+export function HistoryTable({ items, utc = false }: { items: HistoryRow[]; utc?: boolean }) {
   return (
     <div className="list-panel history-list">
       <div className="history-grid list-head">
         <span>Title &amp; time</span><span>Outcome</span><span>File changes</span><span>Library space</span>
       </div>
-      {items.map((row) => <HistoryEvent key={row.id} row={row} />)}
+      {items.map((row) => <HistoryEvent key={row.id} row={row} utc={utc} />)}
     </div>
   );
 }
 
-function HistoryEvent({ row }: { row: HistoryRow }) {
+function HistoryEvent({ row, utc }: { row: HistoryRow; utc: boolean }) {
   const [expanded, setExpanded] = useState(false);
-  const { comparison, outcome } = row;
+  const { comparison, recovered, outcome } = row;
   const tone = outcome === "kept" ? "good" : outcome === "failed" ? "bad" : outcome === "flagged" ? "warn" : "neutral";
   const when = new Date(row.createdAt);
   return (
@@ -83,7 +97,7 @@ function HistoryEvent({ row }: { row: HistoryRow }) {
         <div>
           {row.href ? <Link className="media-title" to={row.href}>{row.displayTitle}</Link> : <strong>{row.displayTitle}</strong>}
           <small><time dateTime={when.toISOString()} title={when.toLocaleString()}>
-            {when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
+            {when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short", timeZone: utc ? "UTC" : undefined })}{utc && " UTC"}
           </time></small>
         </div>
         <div>
@@ -95,9 +109,14 @@ function HistoryEvent({ row }: { row: HistoryRow }) {
             <strong>{changeSummary(comparison)}</strong>
             <small>{formatSize(comparison.before.sizeBytes)} {Icons.arrow()} {formatSize(comparison.after.sizeBytes)}</small>
           </div>
+        ) : recovered ? (
+          <div className="change-summary">
+            <strong>Recovered details</strong>
+            <small>{formatSize(recovered.beforeBytes)} {Icons.arrow()} {recovered.afterBytes ? formatSize(recovered.afterBytes) : "Size unknown"}</small>
+          </div>
         ) : <div className="event-description">{eventDescription(row)}</div>}
         <SpaceChange row={row} />
-        {comparison && (
+        {(comparison || recovered) && (
           <button className="compare-button btn-secondary" type="button" aria-expanded={expanded}
             aria-label={`${expanded ? "Hide comparison" : "Compare files"} for ${row.displayTitle}`}
             onClick={() => setExpanded(!expanded)}>
@@ -106,6 +125,7 @@ function HistoryEvent({ row }: { row: HistoryRow }) {
         )}
       </div>
       {comparison && expanded && <Comparison comparison={comparison} outcome={outcome} />}
+      {recovered && expanded && <RecoveredComparison recovered={recovered} />}
     </article>
   );
 }
@@ -145,8 +165,8 @@ export function changeSummary({ before, after }: HistoryComparison): string {
 
 function SpaceChange({ row }: { row: HistoryRow }) {
   if (row.outcome !== "kept") return <span className="space-note">{row.outcome === "flagged" || row.outcome === "discarded" ? "Unchanged" : "—"}</span>;
-  const before = row.comparison?.before.sizeBytes;
-  const after = row.comparison?.after.sizeBytes;
+  const before = row.comparison?.before.sizeBytes ?? row.recovered?.beforeBytes;
+  const after = row.comparison?.after.sizeBytes ?? row.recovered?.afterBytes;
   const delta = before != null && after != null ? before - after : row.bytesSaved;
   if (!delta) return <span className="space-note">{before != null && after != null ? "Unchanged" : "No savings recorded"}</span>;
   const percent = before ? Math.round(Math.abs(delta) / before * 100) : null;
@@ -202,16 +222,41 @@ function Comparison({ comparison, outcome }: { comparison: HistoryComparison; ou
         <span>{[operation, nodeName, encodeMs != null && clock(encodeMs / 1000)].filter(Boolean).join(" · ")}</span>
       </div>
       {comparison.flagReason && <p className="job-warning">{comparison.flagReason}</p>}
-      <table>
-        <thead><tr><th>File details</th><th>Before</th><th>{applied ? "After" : outcome === "discarded" ? "Discarded copy" : "Flagged copy"}</th></tr></thead>
-        <tbody>
-          {comparisonRows(comparison).map(({ name, original, result }) => (
-            <tr key={name} className={original && result && original !== result ? "changed-field" : undefined}>
-              <th scope="row">{name}</th><td>{original || "—"}</td><td>{result || "—"}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      <ComparisonTable heading={applied ? "After" : outcome === "discarded" ? "Discarded copy" : "Flagged copy"}
+        rows={comparisonRows(comparison)} />
     </div>
+  );
+}
+
+function RecoveredComparison({ recovered }: { recovered: NonNullable<HistoryRow["recovered"]> }) {
+  const { beforeBytes, afterBytes, beforeContainer, afterContainer } = recovered;
+  return (
+    <div className="file-comparison">
+      <div className="comparison-heading">
+        <strong>Recovered from the original job</strong>
+        <span>{afterBytes
+          ? "Polisharr calculated the finished size from the original size and recorded savings."
+          : "The job recorded zero savings. The finished file may have stayed the same size or grown."} Video and track details are unavailable.</span>
+      </div>
+      <ComparisonTable heading="After" rows={[
+        { name: "File size", original: formatSize(beforeBytes), result: afterBytes ? formatSize(afterBytes) : undefined },
+        { name: "Container", original: beforeContainer, result: afterContainer },
+      ]} />
+    </div>
+  );
+}
+
+function ComparisonTable({ heading, rows }: { heading: string; rows: ReturnType<typeof comparisonRows> }) {
+  return (
+    <table>
+      <thead><tr><th>File details</th><th>Before</th><th>{heading}</th></tr></thead>
+      <tbody>
+        {rows.map(({ name, original, result }) => (
+          <tr key={name} className={original && result && original !== result ? "changed-field" : undefined}>
+            <th scope="row">{name}</th><td>{original || "—"}</td><td>{result || "—"}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   );
 }

@@ -418,18 +418,27 @@ export type HistoryComparison = Pick<ReviewItem, "nodeName" | "encodeMs" | "inte
   after: ReviewCompareFrame;
 };
 
+export type RecoveredSizes = {
+  beforeBytes: number;
+  afterBytes?: number;
+  beforeContainer?: string;
+  afterContainer: "MKV";
+};
+
 export type HistoryRow = {
   id: string;
   itemId: string;
   displayTitle: string;
   outcome: ActivityOutcome;
   comparison?: HistoryComparison;
+  recovered?: RecoveredSizes;
   error?: string;
   bytesSaved: number;
   createdAt: number;
   href?: string;
 };
 
+export type ActivityDay = { dayStart: number; bytesSaved: number; outcomes: ActivityOutcomes };
 export type ActivityWeek = { weekStart: number; bytesSaved: number; files: number };
 
 export type ActivityOutcomes = {
@@ -465,6 +474,7 @@ export type HomePayload = {
   recent: HistoryRow[];
   status: string;
   savingsByWeek: ActivityWeek[];
+  activityByDay: ActivityDay[];
   outcomes: ActivityOutcomes;
 };
 

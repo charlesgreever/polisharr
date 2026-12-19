@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { defaultAlertState, parseAlertState, type AlertState } from "./alerts.ts";
 import type {
+  ActivityDay,
   ActivityOutcome,
   ActivityOutcomes,
   ActivityWeek,
@@ -25,6 +26,7 @@ import type {
   PreviewTask,
   PreviewTaskStatus,
   PreviewWaitReason,
+  RecoveredSizes,
   ReplacementOrigin,
   ReviewItem,
   ReviewStatus,
@@ -35,7 +37,7 @@ import type {
 } from "./types.ts";
 import { activityOutcomes, PLAYBACK_HISTORY_DAYS, PLAYBACK_HISTORY_MAX } from "./types.ts";
 import { suggestionWorkKey } from "./suggest.ts";
-import { parseFileRevision } from "./file-revision.ts";
+import { isTrustedRevision, parseFileRevision } from "./file-revision.ts";
 import { parseAudioMix, parseVideoTarget, type AudioMix } from "./types.ts";
 import { normalizeInspection } from "./inspect.ts";
 import { displayTitle, displayTitleForFile, titleSearchText, tokenize } from "./titles.ts";
@@ -419,6 +421,8 @@ export class Store {
       CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status, position);
       CREATE INDEX IF NOT EXISTS reviews_item ON reviews(item_id);
       CREATE INDEX IF NOT EXISTS reviews_job ON reviews(job_id);
+      CREATE INDEX IF NOT EXISTS keeps_by_item ON kept_events(item_id, bytes_saved, created_at);
+      CREATE INDEX IF NOT EXISTS history_by_item ON history(item_id, outcome, bytes_saved, created_at);
       CREATE INDEX IF NOT EXISTS file_errors_item ON file_errors(item_id);
     `);
     this.migrateSeriesVideoTargets();
@@ -1970,9 +1974,15 @@ export class Store {
     return this.historyPage(0, -1).items;
   }
 
-  historyPage(offset: number, limit: number, filters: { outcome?: ActivityOutcome; query?: string; summary?: boolean } = {}): Page<HistoryRow> {
+  historyPage(offset: number, limit: number, filters: {
+    outcome?: ActivityOutcome; query?: string; summary?: boolean; range?: { from: number; until: number };
+  } = {}): Page<HistoryRow> {
     const conditions: string[] = [];
-    const params: string[] = [];
+    const params: (string | number)[] = [];
+    if (filters.range) {
+      conditions.push("h.created_at >= ? AND h.created_at < ?");
+      params.push(filters.range.from, filters.range.until);
+    }
     if (filters.outcome) {
       conditions.push("h.outcome = ?");
       params.push(filters.outcome);
@@ -1995,11 +2005,14 @@ export class Store {
        FROM history h ${join} ${where}
        ORDER BY h.created_at DESC, h.id LIMIT ? OFFSET ?`,
     ).all(...params, limit, offset) as Record<string, unknown>[];
+    const legacy = filters.summary ? [] : rows.filter((row) => row.outcome === "kept" && row.comparison == null);
+    const recovered = this.recoverKeptSizes(legacy.map((row) => String(row.id)));
     return page(rows.map((row) => {
       const itemId = String(row.item_id);
       return {
         id: String(row.id),
         itemId,
+        recovered: recovered.get(String(row.id)),
         displayTitle: row.event_title == null ? joinedDisplayTitle(row, itemId) : String(row.event_title),
         outcome: activityOutcome(row.outcome),
         bytesSaved: Number(row.bytes_saved),
@@ -2011,25 +2024,72 @@ export class Store {
     }), total, offset, limit);
   }
 
-  activityWindow(now = Date.now()): { savingsByWeek: ActivityWeek[]; outcomes: ActivityOutcomes } {
+  private recoverKeptSizes(ids: string[]): Map<string, RecoveredSizes> {
+    const recovered = new Map<string, RecoveredSizes>();
+    if (!ids.length) return recovered;
+
+    // Older releases wrote the two rows a few milliseconds apart and named each
+    // copy <title>-<job UUID>.mkv. Check uniqueness beyond the current page.
+    const candidates = this.db.prepare(`
+      SELECT h.id, h.bytes_saved, j.source_revision
+      FROM history h
+      JOIN kept_events k ON k.item_id = h.item_id AND k.bytes_saved = h.bytes_saved
+        AND k.created_at BETWEEN h.created_at - 1000 AND h.created_at
+      JOIN jobs j ON j.id = substr(k.sidecar_path, -40, 36) AND j.item_id = k.item_id
+        AND substr(k.sidecar_path, -41) = '-' || j.id || '.mkv' AND j.status = 'succeeded'
+      WHERE h.id IN (SELECT value FROM json_each(?))
+        AND NOT EXISTS (SELECT 1 FROM kept_events other WHERE other.item_id = h.item_id
+          AND other.bytes_saved = h.bytes_saved AND other.created_at BETWEEN h.created_at - 1000 AND h.created_at
+          AND other.sidecar_path != k.sidecar_path)
+        AND NOT EXISTS (SELECT 1 FROM history other WHERE other.item_id = k.item_id AND other.outcome = 'kept'
+          AND other.bytes_saved = k.bytes_saved AND other.created_at BETWEEN k.created_at AND k.created_at + 1000
+          AND other.id != h.id)
+    `).all(JSON.stringify(ids)) as Array<{ id: string; bytes_saved: number; source_revision: string | null }>;
+    for (const row of candidates) {
+      const source = parseFileRevision(row.source_revision);
+      if (!source || !isTrustedRevision(source) || source.sizeBytes == null) continue;
+      const beforeBytes = source.sizeBytes;
+      const saved = row.bytes_saved;
+      if (!Number.isSafeInteger(beforeBytes) || !Number.isSafeInteger(saved) || saved < 0 || saved >= beforeBytes) continue;
+      // Legacy savings stopped at zero, even when the replacement grew.
+      recovered.set(row.id, {
+        beforeBytes,
+        afterBytes: saved > 0 ? beforeBytes - saved : undefined,
+        beforeContainer: MEDIA_FILE_SUFFIXES.find((suffix) => source.canonicalPath.toLowerCase().endsWith(suffix))?.slice(1).toUpperCase(),
+        afterContainer: "MKV",
+      });
+    }
+    return recovered;
+  }
+
+  activityWindow(now = Date.now()): { savingsByWeek: ActivityWeek[]; activityByDay: ActivityDay[]; outcomes: ActivityOutcomes } {
     const current = mondayStartUtc(now);
-    const starts = Array.from({ length: 12 }, (_, index) => current - (11 - index) * WEEK_MS);
-    const from = starts[0] ?? current;
+    const first = current - 11 * WEEK_MS;
+    const today = Math.floor(now / DAY_MS) * DAY_MS;
+    const weeks = Array.from({ length: 12 }, (_, index) => ({
+      weekStart: first + index * WEEK_MS, bytesSaved: 0, files: 0,
+    }));
+    const days = Array.from({ length: 30 }, (_, index) => ({
+      dayStart: today - (29 - index) * DAY_MS, bytesSaved: 0, outcomes: emptyOutcomes(),
+    }));
     const rows = this.db.prepare(
-      "SELECT outcome, bytes_saved, created_at FROM history WHERE created_at >= ?",
-    ).all(from) as Array<{ outcome: unknown; bytes_saved: number; created_at: number }>;
-    const weeks = new Map(starts.map((weekStart) => [weekStart, { weekStart, bytesSaved: 0, files: 0 }]));
+      `SELECT CAST(created_at / ? AS INTEGER) AS day, outcome, COUNT(*) AS n, SUM(bytes_saved) AS saved
+       FROM history WHERE created_at BETWEEN ? AND ? GROUP BY day, outcome`,
+    ).all(DAY_MS, first, now) as Array<{ day: number; outcome: unknown; n: number; saved: number }>;
     const outcomes = emptyOutcomes();
     for (const row of rows) {
+      const time = row.day * DAY_MS;
+      const day = days[29 - (today - time) / DAY_MS];
+      const week = weeks[Math.floor((time - first) / WEEK_MS)];
       const outcome = activityOutcome(row.outcome);
-      outcomes[outcome] += 1;
+      outcomes[outcome] += row.n;
+      if (day) day.outcomes[outcome] += row.n;
       if (outcome !== "kept") continue;
-      const bucket = weeks.get(mondayStartUtc(Number(row.created_at)));
-      if (!bucket) continue;
-      bucket.bytesSaved += Number(row.bytes_saved);
-      bucket.files += 1;
+      if (day) day.bytesSaved += row.saved;
+      week.bytesSaved += row.saved;
+      week.files += row.n;
     }
-    return { savingsByWeek: starts.map((weekStart) => weeks.get(weekStart) ?? { weekStart, bytesSaved: 0, files: 0 }), outcomes };
+    return { savingsByWeek: weeks, activityByDay: days, outcomes };
   }
 
   workSummary(): {
@@ -3175,7 +3235,8 @@ function itemHref(itemType: unknown, itemId: string): string {
   return itemType === "episode" ? `/series/episodes/${itemId}` : `/movies/${itemId}`;
 }
 
-const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const WEEK_MS = 7 * DAY_MS;
 
 function mondayStartUtc(at: number): number {
   const date = new Date(at);

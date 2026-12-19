@@ -13,6 +13,62 @@ describe("store schema migration", () => {
     stores.length = 0;
   });
 
+  it("recovers only unique older replacements without using the current file or changing totals", () => {
+    const path = join(mkdtempSync(join(tmpdir(), "opt-old-keeps-")), "polisharr.db");
+    const store = new Store(path);
+    stores.push(store);
+    const legacy = new Database(path);
+    const job = "37a311e7-a9e4-4347-a2a2-6d9237a66cdd";
+    store.insertJob({
+      id: job, itemId: "movie", suggestionId: null, status: "succeeded", phase: "idle",
+      progress: 1, error: null, warning: null, runNow: false, createdAt: 50, plan: {},
+    });
+    store.updateJob(job, { sourceRevision: { canonicalPath: "/private/file.mp4", sizeBytes: 90, mtimeMs: 15, fileId: "1" } });
+    const keep = legacy.prepare("INSERT INTO kept_events (sidecar_path, review_id, item_id, bytes_saved, created_at) VALUES (?, ?, 'movie', ?, ?)");
+    keep.run(`/private/first-${job}.mkv`, "one", 30, 100);
+    store.addHistory("movie", "kept", 30, 113);
+    store.addHistory("movie", "kept", 30, 2000);
+    store.addHistory("movie", "discarded", 0, 2001);
+    store.clearFinishedJobs();
+    const initial = store.historyPage(2, 1).items[0];
+    expect(initial?.recovered).toEqual({ beforeBytes: 90, afterBytes: 60, beforeContainer: "MP4", afterContainer: "MKV" });
+    expect(JSON.stringify(initial)).not.toContain("private");
+    expect(store.historyPage(0, 2).items.every((row) => !row.recovered)).toBe(true);
+    expect(store.historyPage(2, 1, { summary: true }).items[0]?.recovered).toBeUndefined();
+    expect(store.savings()).toEqual({ filesOptimized: 2, spaceSavedBytes: 60 });
+
+    store.addHistory("movie", "kept", 30, 114);
+    expect(store.historyPage(3, 1).items[0]?.recovered).toBeUndefined();
+    keep.run(`/private/zero-${job}.mkv`, "two", 0, 3000);
+    store.addHistory("movie", "kept", 0, 3000);
+    expect(store.historyPage(0, 1).items[0]?.recovered?.beforeBytes).toBe(90);
+    expect(store.historyPage(0, 1).items[0]?.recovered?.afterBytes).toBeUndefined();
+    keep.run(`/private/another-${job}.mkv`, "three", 0, 2999);
+    expect(store.historyPage(0, 1).items[0]?.recovered).toBeUndefined();
+    keep.run(`/private/impossible-${job}.mkv`, "four", 101, 5000);
+    store.addHistory("movie", "kept", 101, 5000);
+    expect(store.historyPage(0, 1).items[0]?.recovered).toBeUndefined();
+    legacy.close();
+  });
+
+  it("groups daily and weekly activity at UTC boundaries and ignores future events", () => {
+    const store = new Store(":memory:");
+    stores.push(store);
+    const today = Date.UTC(2026, 11, 14);
+    store.addHistory("one", "kept", 100, today - 1);
+    store.addHistory("two", "kept", 40, today);
+    store.addHistory("three", "kept", 0, today + 1);
+    store.addHistory("four", "discarded", 500, today + 1);
+    store.addHistory("future", "kept", 10, today + 2);
+    const activity = store.activityWindow(today + 1);
+    expect(activity.activityByDay).toHaveLength(30);
+    expect(activity.activityByDay.at(-1)).toMatchObject({ dayStart: today, bytesSaved: 40, outcomes: { kept: 2, discarded: 1 } });
+    expect(activity.activityByDay.at(-2)?.bytesSaved).toBe(100);
+    expect(activity.savingsByWeek.at(-1)).toEqual({ weekStart: today, files: 2, bytesSaved: 40 });
+    expect(activity.savingsByWeek.at(-2)?.files).toBe(1);
+    expect(activity.outcomes.kept).toBe(3);
+  });
+
   it("adds a missing jobs.position column on an existing database", () => {
     const dir = mkdtempSync(join(tmpdir(), "opt-schema-"));
     const path = join(dir, "polisharr.db");

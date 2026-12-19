@@ -1,217 +1,148 @@
 import { useEffect, useId, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, formatSize, type ActivityOutcomes, type ActivityWeek, type HistoryRow, type HomePayload } from "../api";
-import { Card } from "../components/Card";
-import { PageHead } from "../components/Shell";
-import { nodeActivityLine } from "../nav-work";
+import { api, type HistoryRow, type HomePayload } from "../api";
+import { ActivityChart } from "../components/ActivityChart";
+import { Icons } from "../components/icons";
+import { StateLabel } from "../components/ListControls";
 import { RefreshLibrary } from "../components/RefreshLibrary";
-import { Pill, Tip } from "../components/ui";
-
-const KEPT_TIP = "Counts after you Keep a sidecar or after a successful direct write.";
-const STATUS_TIP = "The running title, how many jobs are waiting, or Idle.";
-const OUTCOME_LABELS: Record<keyof ActivityOutcomes, string> = {
-  kept: "Kept",
-  discarded: "Discarded",
-  flagged: "Flagged",
-  failed: "Failed",
-  cancelled: "Cancelled",
-  searched: "Asked to search",
-  removed: "Removed",
-};
+import { PageHead } from "../components/Shell";
+import { Tip } from "../components/ui";
+import { outcomeLabels, storage, type Metric } from "../home-activity";
+import { nodeActivityLine } from "../nav-work";
 
 export function HomePage() {
   const [data, setData] = useState<HomePayload | null>(null);
+  const [error, setError] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  const reload = () => setRefresh((version) => version + 1);
   useEffect(() => {
-    void api.home().then(setData);
-  }, []);
-  if (!data) return <p className="help">Loading dashboard…</p>;
-  return <HomeDashboard data={data} onRefresh={() => void api.home().then(setData)} />;
+    const controller = new AbortController();
+    let timer: number;
+    async function load() {
+      try {
+        const next = await api.home(controller.signal);
+        if (controller.signal.aborted) return;
+        setData(next);
+        setError("");
+      } catch {
+        if (!controller.signal.aborted) setError("Polisharr could not refresh Home.");
+      } finally {
+        if (!controller.signal.aborted) timer = window.setTimeout(load, 20000);
+      }
+    }
+    void load();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [refresh]);
+  return (
+    <>
+      {error && <div className="form-error" role="alert">{error} <button type="button" className="underline" onClick={reload}>Retry</button></div>}
+      {data ? <HomeDashboard data={data} onRefresh={reload} /> : !error && <p className="help">Loading dashboard…</p>}
+    </>
+  );
 }
 
 export function HomeDashboard({ data, onRefresh }: { data: HomePayload; onRefresh?: () => void }) {
-  const empty = data.filesOptimized === 0 && data.suggestions === 0 && data.recent.length === 0;
+  const empty = data.filesOptimized === 0 && data.suggestions === 0 && data.recent.length === 0 && !data.review && !data.queueActive;
   return (
-    <section className="space-y-5">
-      <PageHead title="Home">
-        <RefreshLibrary onDone={onRefresh} />
-      </PageHead>
-      <Card>
-        <div className="flex items-center gap-1 text-xs font-medium uppercase tracking-wide text-muted">
-          Status
-          <Tip label="Status">{STATUS_TIP}</Tip>
-        </div>
-        {data.nodes && data.nodes.length > 1 ? (
-          <ul className="mt-2 space-y-1">
-            {data.nodes.map((node) => (
-              <li key={node.id} className="font-mono text-sm font-medium leading-6 text-ink">
-                {node.name} · {nodeActivityLine(node)}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="mt-1 font-mono text-sm font-medium leading-6 text-ink">{data.status}</p>
-        )}
-      </Card>
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <Card>
-          <div className="flex items-center gap-1 text-xs font-medium uppercase tracking-wide text-muted">
-            Files optimized
-            <Tip label="Files optimized">{KEPT_TIP}</Tip>
-          </div>
-          <p className="mt-2 font-mono text-2xl font-medium tabular-nums text-ink">{data.filesOptimized}</p>
-        </Card>
-        <Card>
-          <div className="flex items-center gap-1 text-xs font-medium uppercase tracking-wide text-muted">
-            Space saved
-            <Tip label="Space saved">{KEPT_TIP}</Tip>
-          </div>
-          <p className="mt-2 font-mono text-2xl font-medium tabular-nums text-ink">{formatSize(data.spaceSavedBytes)}</p>
-        </Card>
-      </div>
-      <ActivityCard data={data} />
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <WorkStat label="Suggestions" value={data.suggestions} to="/suggestions" />
-        <WorkStat label="Queue" value={data.queueActive ?? data.queued} to="/queue" />
-        <WorkStat label="Review" value={data.review} to="/review" />
-        <WorkStat label="Errors" value={data.errors} to="/errors" />
-      </div>
-      {empty && (
-        <p className="help m-0">
-          Nothing has been kept yet. Refresh the library to pull titles, then work Suggestions and Review.
-        </p>
-      )}
-      <Card title="Recent activity" padded={data.recent.length === 0}>
-        {data.recent.length === 0 ? (
-          <p className="help m-0">No finished work yet.</p>
-        ) : (
-          <table className="dense">
-            <thead>
-              <tr>
-                <th>Title</th>
-                <th>Outcome</th>
-                <th>Saved</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.recent.map((row) => (
-                <tr key={row.id}>
-                  <td><ActivityTitle row={row} /></td>
-                  <td><Pill tone={activityTone(row.outcome)}>{activityOutcomeLabel(row.outcome)}</Pill></td>
-                  <td className="font-mono text-sm text-muted">{row.bytesSaved ? formatSize(row.bytesSaved) : "—"}</td>
-                </tr>
+    <section className="home collection">
+      <PageHead title="Home"><RefreshLibrary onDone={onRefresh} /></PageHead>
+      <div className="home-sections">
+        <div className="home-status">
+          <Link to="/queue"><StateLabel tone={data.status === "Idle" ? "good" : "accent"}>{data.status}</StateLabel></Link>
+          <Tip label="Status">Open Queue to see progress and why jobs are waiting. A drained machine accepts no new jobs.</Tip>
+          {data.nodes && data.nodes.length > 0 && (
+            <div className="home-nodes">
+              {data.nodes.map((node) => (
+                <span key={node.id}>
+                  {Icons.node()} <strong>{node.name}</strong> {nodeActivityLine(node)}
+                </span>
               ))}
-            </tbody>
-          </table>
+            </div>
+          )}
+        </div>
+        <div className="home-totals">
+          <Lifetime data={data} metric="bytesSaved" />
+          <Lifetime data={data} metric="files" />
+        </div>
+        {empty && (
+          <p className="help">Connect Radarr or Sonarr in <Link className="underline" to="/settings">Settings</Link>, refresh your library and wait for Polisharr to inspect the files. Savings appear after the first replacement.</p>
         )}
-      </Card>
+        <ActivityChart data={data} />
+        <nav className="home-work" aria-label="Library work">
+          <WorkStat label="Suggestions" value={data.suggestions} to="suggestions" />
+          <WorkStat label="Queue" value={data.queueActive ?? data.queued} to="queue" />
+          <WorkStat label="Review" value={data.review} to="review" />
+          <WorkStat label="Errors" value={data.errors} to="errors" />
+        </nav>
+        <section className="home-recent list-panel">
+          <div className="home-report-head">
+            <h2>Recent activity</h2>
+            <Link to="/history" className="section-link">View history {Icons.arrow()}</Link>
+          </div>
+          {data.recent.length ? data.recent.map((row) => <RecentEvent key={row.id} row={row} />)
+            : <div className="empty">No finished work yet.</div>}
+        </section>
+      </div>
     </section>
   );
 }
 
-export function activityOutcomeLabel(outcome: HistoryRow["outcome"]): string {
-  return OUTCOME_LABELS[outcome];
-}
-
-function activityTone(outcome: HistoryRow["outcome"]): "good" | "warn" | "bad" | "neutral" {
-  if (outcome === "kept") return "good";
-  if (outcome === "flagged") return "warn";
-  if (outcome === "failed") return "bad";
-  return "neutral";
-}
-
-function ActivityTitle({ row }: { row: HistoryRow }) {
-  if (!row.href) return <span className="font-medium text-ink">{row.displayTitle}</span>;
-  return <Link className="font-medium text-ink hover:text-accent" to={row.href}>{row.displayTitle}</Link>;
-}
-
-export function activityWindowIsEmpty(data: Pick<HomePayload, "savingsByWeek" | "outcomes">): boolean {
-  return data.savingsByWeek.every((week) => week.bytesSaved === 0) && Object.values(data.outcomes).every((count) => count === 0);
-}
-
-function ActivityCard({ data }: { data: HomePayload }) {
-  if (activityWindowIsEmpty(data)) {
-    return <Card><p className="help m-0">Nothing kept in the last 12 weeks.</p></Card>;
-  }
-  const saved = data.savingsByWeek.some((week) => week.bytesSaved > 0);
-  const outcomeRows = outcomeLegend(data.outcomes);
+function Lifetime({ data, metric }: { data: HomePayload; metric: Metric }) {
+  const size = metric === "bytesSaved";
+  const label = size ? "Space saved" : "Files optimized";
+  const current = data.savingsByWeek.at(-1)?.[metric] ?? 0;
+  const total = size ? data.spaceSavedBytes : data.filesOptimized;
+  const id = useId();
+  const counts = data.savingsByWeek.map((week) => week[metric]);
+  const max = Math.max(...counts, 1);
+  const line = counts.map((value, i) => [i * 120 / (counts.length - 1), 40 - 36 * value / max].join(",")).join(" ");
   return (
-    <Card>
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1.4fr)_minmax(12rem,0.8fr)]">
-        <div>
-          <h2 className="text-xs font-medium uppercase tracking-wide text-muted">Space saved, last 12 weeks</h2>
-          {saved ? <SavingsChart weeks={data.savingsByWeek} /> : <p className="help m-0 mt-3">No space saved in the last 12 weeks.</p>}
-        </div>
-        <div>
-          <h2 className="text-xs font-medium uppercase tracking-wide text-muted">Outcomes, last 12 weeks</h2>
-          <ul className="mt-3 space-y-2">
-            {outcomeRows.map((row) => (
-              <li key={row.key} className="flex items-center justify-between gap-3 text-sm">
-                <span className="text-muted">{OUTCOME_LABELS[row.key]}</span>
-                <span className="font-mono tabular-nums text-ink">{row.count}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
+    <div className="lifetime list-panel" data-metric={metric}>
+      <div className="lifetime-title">
+        {size ? Icons.layers() : Icons.film()} {label}
+        <Tip label={label}>{size
+          ? "Total savings from files you kept and successful direct writes. The small chart shows the last 12 weeks."
+          : "Each successful replacement counts once, including direct writes. The small chart shows the last 12 weeks."}</Tip>
       </div>
-    </Card>
+      <strong>{size ? storage(total) : total.toLocaleString()}</strong>
+      <small>All time · {size ? storage(current) : current.toLocaleString()} this week</small>
+      {counts.some(Boolean) && (
+        <svg className="lifetime-spark" viewBox="-3 0 126 44" aria-hidden="true">
+          <defs><linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
+            <stop stopColor="currentColor" stopOpacity=".26" /><stop offset="1" stopColor="currentColor" stopOpacity="0" />
+          </linearGradient></defs>
+          <polygon points={"0,44 " + line + " 120,44"} fill={`url(#${id})`} />
+          <polyline points={line} fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
+          <circle cx="120" cy={40 - 36 * current / max} r="2.6" fill="currentColor" />
+        </svg>
+      )}
+    </div>
   );
 }
 
-function outcomeLegend(outcomes: ActivityOutcomes): Array<{ key: keyof ActivityOutcomes; count: number }> {
-  const primary: Array<keyof ActivityOutcomes> = ["kept", "discarded", "failed"];
-  const extra: Array<keyof ActivityOutcomes> = ["flagged", "cancelled", "searched", "removed"];
-  return [
-    ...primary.map((key) => ({ key, count: outcomes[key] })),
-    ...extra.filter((key) => outcomes[key] > 0).map((key) => ({ key, count: outcomes[key] })),
-  ];
-}
-
-export function weekLabel(weekStart: number): string {
-  return new Date(weekStart).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
-}
-
-function SavingsChart({ weeks }: { weeks: ActivityWeek[] }) {
-  const captionId = useId();
-  const width = 360;
-  const height = 128;
-  const gap = 6;
-  const barWidth = (width - gap * (weeks.length - 1)) / weeks.length;
-  const max = Math.max(...weeks.map((week) => week.bytesSaved), 1);
+function WorkStat({ label, value, to }: {
+  label: string; value: number; to: "suggestions" | "queue" | "review" | "errors";
+}) {
   return (
-    <figure className="mt-3">
-      <figcaption id={captionId} className="sr-only">
-        {weeks.map((week) => `${weekLabel(week.weekStart)}: ${formatSize(week.bytesSaved)}, ${week.files} files`).join(". ")}
-      </figcaption>
-      <svg viewBox={`0 0 ${width} ${height}`} className="h-32 w-full" role="img" aria-labelledby={captionId}>
-        {weeks.map((week, index) => {
-          const barHeight = week.bytesSaved === 0 ? 0 : Math.max(3, (week.bytesSaved / max) * (height - 8));
-          const x = index * (barWidth + gap);
-          return (
-            <rect
-              key={week.weekStart}
-              x={x}
-              y={height - barHeight}
-              width={barWidth}
-              height={barHeight}
-              rx="2"
-              fill="var(--accent)"
-            />
-          );
-        })}
-      </svg>
-      <div className="mt-1 flex justify-between text-xs text-muted">
-        <span>{weekLabel(weeks[0]?.weekStart ?? 0)}</span>
-        <span>{weekLabel(weeks.at(-1)?.weekStart ?? 0)}</span>
-      </div>
-    </figure>
-  );
-}
-
-function WorkStat({ label, value, to }: { label: string; value: number; to: string }) {
-  return (
-    <Link to={to} className="block rounded-2xl border border-gray-200 bg-white px-5 py-5 shadow-theme-sm hover:border-brand-300 dark:border-gray-800 dark:bg-white/[0.03]">
-      <div className="text-xs font-medium uppercase tracking-wide text-gray-500">{label}</div>
-      <div className="mt-2 font-mono text-xl font-medium tabular-nums text-gray-800 dark:text-white/90">{value}</div>
+    <Link to={"/" + to} className="work-stat list-panel" data-active={value > 0} data-page={to}>
+      {Icons[to]()}<span>{label}</span><strong>{value.toLocaleString()}</strong>{Icons.chevron()}
     </Link>
+  );
+}
+
+export function activityOutcomeLabel(outcome: HistoryRow["outcome"]): string {
+  return outcomeLabels[outcome];
+}
+
+function RecentEvent({ row }: { row: HistoryRow }) {
+  const date = new Date(row.createdAt);
+  const tone = row.outcome === "kept" ? "good" : row.outcome === "failed" ? "bad" : row.outcome === "flagged" ? "warn" : "neutral";
+  return (
+    <div className="recent-event">
+      {row.href ? <Link className="media-title" to={row.href}>{row.displayTitle}</Link> : <strong>{row.displayTitle}</strong>}
+      <StateLabel tone={tone}>{activityOutcomeLabel(row.outcome)}</StateLabel>
+      <span>{row.outcome === "kept" && row.bytesSaved > 0 ? storage(row.bytesSaved) + " saved" : ""}</span>
+      <time dateTime={date.toISOString()}>{date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</time>
+    </div>
   );
 }

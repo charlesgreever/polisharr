@@ -76,6 +76,27 @@ describe("History comparisons", () => {
     }
   });
 
+  it("shows recovered sizes and leaves the result unknown when an older job saved zero bytes", async () => {
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const previous: HistoryRow = {
+      id: "1", displayTitle: "Film", outcome: "kept", createdAt: 1, bytesSaved: 0,
+      recovered: { beforeBytes: 4 * 1024 ** 3, beforeContainer: "MP4", afterContainer: "MKV" },
+    };
+    try {
+      await act(async () => root.render(createElement(MemoryRouter, null, createElement(HistoryTable, { items: [previous] }))));
+      expect(container.textContent).toContain("Recovered details");
+      expect(container.textContent).toContain("Size unknown");
+      await act(async () => container.querySelector("button")?.click());
+      expect(container.textContent).toContain("4.00 GB");
+      expect(container.textContent).toContain("MP4");
+      expect(container.textContent).not.toContain("Unchanged");
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
   it("reports growth, failures and older results without inventing savings or measurements", () => {
     const html = renderToStaticMarkup(createElement(MemoryRouter, null, createElement(HistoryTable, {
       items: [

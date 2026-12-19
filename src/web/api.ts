@@ -1,5 +1,5 @@
-import type { HistoryComparison, SeriesSort } from "../server/types";
-export type { HistoryComparison, SeriesSort };
+import type { ActivityDay, ActivityOutcomes, ActivityWeek, HistoryComparison, RecoveredSizes, SeriesSort } from "../server/types";
+export type { ActivityDay, ActivityOutcomes, ActivityWeek, HistoryComparison, SeriesSort };
 
 async function connectionTest(path: string): Promise<{ ok: boolean; message?: string }> {
   const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" } });
@@ -165,9 +165,11 @@ export const api = {
     req<PreviewStatus>(`/api/review/${encodeURIComponent(reviewId)}/previews/${encodeURIComponent(taskId)}`, init),
   cancelReviewPreview: (reviewId: string, taskId: string) =>
     req<{ ok: true }>(`/api/review/${encodeURIComponent(reviewId)}/previews/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }),
-  history: (offset = 0, limit = 50, outcome: HistoryRow["outcome"] | "" = "", q = "") =>
-    req<LibraryPage<HistoryRow>>(`/api/history?offset=${offset}&limit=${limit}&outcome=${outcome}&q=${encodeURIComponent(q)}`),
-  home: () => req<HomePayload>("/api/home"),
+  history: (offset = 0, limit = 50, outcome: HistoryRow["outcome"] | "" = "", q = "", range?: { from: number; until: number }) => {
+    const dates = range ? `&from=${range.from}&until=${range.until}` : "";
+    return req<LibraryPage<HistoryRow>>(`/api/history?offset=${offset}&limit=${limit}&outcome=${outcome}&q=${encodeURIComponent(q)}${dates}`);
+  },
+  home: (signal?: AbortSignal) => req<HomePayload>("/api/home", { signal }),
   search: (q: string) => req<{ items: SearchHit[] }>(`/api/search?q=${encodeURIComponent(q)}`),
   force: (id: string) => req(`/api/library/items/${id}/force`, { method: "POST" }),
   stereo: (id: string) => req(`/api/library/items/${id}/stereo`, { method: "POST" }),
@@ -603,19 +605,10 @@ export type HistoryRow = {
   outcome: "kept" | "discarded" | "flagged" | "failed" | "cancelled" | "searched" | "removed";
   bytesSaved: number;
   comparison?: HistoryComparison;
+  recovered?: RecoveredSizes;
   error?: string;
   createdAt: number;
   href?: string;
-};
-export type ActivityWeek = { weekStart: number; bytesSaved: number; files: number };
-export type ActivityOutcomes = {
-  kept: number;
-  discarded: number;
-  flagged: number;
-  failed: number;
-  cancelled: number;
-  searched: number;
-  removed: number;
 };
 export type HomePayload = {
   filesOptimized: number;
@@ -629,6 +622,7 @@ export type HomePayload = {
   status: string;
   nodes?: WorkNode[];
   savingsByWeek: ActivityWeek[];
+  activityByDay: ActivityDay[];
   outcomes: ActivityOutcomes;
 };
 

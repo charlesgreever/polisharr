@@ -1739,6 +1739,7 @@ describe("public HTTP behavior", () => {
     const home = await (await ctx.app.app.request("/api/home", { headers })).json() as {
       filesOptimized: number;
       spaceSavedBytes: number;
+      activityByDay: Array<{ dayStart: number; bytesSaved: number }>;
       savingsByWeek: Array<{ weekStart: number; bytesSaved: number; files: number }>;
       outcomes: { kept: number; discarded: number; failed: number; flagged: number; cancelled: number; searched: number; removed: number };
       recent: Array<{ displayTitle: string; href?: string }>;
@@ -1746,6 +1747,13 @@ describe("public HTTP behavior", () => {
     expect(home.filesOptimized).toBe(2);
     expect(home.spaceSavedBytes).toBe(11_000_000_000);
     expect(home.savingsByWeek).toHaveLength(12);
+    expect(home.activityByDay).toHaveLength(30);
+    expect(home.activityByDay.reduce((sum, row) => sum + row.bytesSaved, 0)).toBe(2_000_000_000);
+    const range = await ctx.app.app.request(`/api/history?from=${now - 3000}&until=${now}&limit=1`, { headers });
+    expect(await range.json()).toMatchObject({ total: 2, nextOffset: 1, items: [{ outcome: "discarded" }] });
+    const kept = await ctx.app.app.request(`/api/history?from=${now}&until=${now + 1}&q=film&outcome=kept`, { headers });
+    expect(await kept.json()).toMatchObject({ total: 1, items: [{ bytesSaved: 2_000_000_000 }] });
+    expect((await ctx.app.app.request("/api/history?from=100&until=foo", { headers })).status).toBe(400);
     expect(home.savingsByWeek.reduce((sum, row) => sum + row.bytesSaved, 0)).toBe(2_000_000_000);
     expect(home.savingsByWeek.at(-1)).toMatchObject({ bytesSaved: 2_000_000_000, files: 1 });
     expect(home.savingsByWeek[0]!.weekStart + 11 * week).toBe(home.savingsByWeek[11]!.weekStart);

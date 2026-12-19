@@ -41,20 +41,20 @@ describe("suggestion defaults settings", () => {
   it("shows the opt-in MP4 conversion beside the automatic operations", () => {
     const html = markup(false, "sidecar");
 
-    expect(html).toContain("Default suggestion operations");
+    expect(html).toContain("Automatic Imports");
     expect(html).toContain("Transcode video below the encode target (Movies HEVC, TV HEVC)");
     expect(html).toContain("Convert MP4 to MKV");
     expect(html).toContain("Convert ISO to MKV");
-    expect(html).toContain("Identify unknown languages on new imports and suggested files");
-    expect(html).toContain("75% confidence");
-    expect(html).toContain("Suggestions already wants to change");
+    expect(html).toContain("Check untagged audio and subtitles on new imports");
+    expect(html).toContain("confidence reaches 75%");
+    expect(html).toContain("files that already need changes");
     expect(html).toContain("keeps its current tags until a new copy arrives");
-    expect(html).toContain("Queue new Arr imports automatically");
+    expect(html).toContain("Queue new imports automatically");
     expect(html).toContain("It does not queue that file again");
-    expect(html).toContain("A later Arr upgrade can still queue that file");
+    expect(html).toContain("A later upgrade from Radarr or Sonarr can still queue that file");
     expect(html).toContain("waits five minutes after the path or size last changes");
     expect(html).toContain("A later path or size change starts those five minutes again");
-    expect(html).toContain("Turning that on does not queue your existing library");
+    expect(html).toContain("This leaves your existing library out of the queue");
     expect(html).toContain("Save suggestion defaults");
   });
 
@@ -72,9 +72,9 @@ describe("suggestion defaults settings", () => {
     const select = importSelect(html);
     expect(select).not.toContain("disabled");
     expect(select).toContain('value="follow" selected=""');
-    expect(html).toContain("Sidecar for Review waits in Review");
-    expect(html).toContain("Use Write finished files follows the Write finished files setting");
-    expect(html).toContain("Direct write replaces the library file after the integrity check");
+    expect(markup(true, "sidecar")).toContain("You get a separate copy in Review");
+    expect(html).toContain("Polisharr checks Write finished files when each import starts");
+    expect(markup(true, "direct")).toContain("Direct write replaces the library file after the integrity check");
   });
 
   it("names the below-target checkbox after the Movies and TV targets", () => {

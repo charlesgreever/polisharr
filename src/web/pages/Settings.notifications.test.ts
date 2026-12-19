@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { MemoryRouter } from "react-router-dom";
 import { createElement } from "react";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -119,13 +120,25 @@ describe("notification settings", () => {
     document.body.appendChild(host);
     root = createRoot(host);
     await act(async () => {
-      root?.render(createElement(SettingsPage, { firstRun, onChange: () => undefined }));
+      root?.render(createElement(MemoryRouter, { initialEntries: ["/settings#alerts"] },
+        createElement(SettingsPage, { firstRun, onChange: () => undefined })));
     });
 
+    const finder = host.querySelector<HTMLInputElement>('input[aria-label="Find a setting"]')!;
+    await act(async () => {
+      finder.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(finder, "ntfy");
+      finder.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    expect(host.querySelector('[role="option"]')?.textContent).toContain("Notification webhook");
+    await act(async () => finder.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
     expect(host.textContent).toContain("A webhook is a web address that receives a message");
     const url = [...host.querySelectorAll("input")].find((input) => input.placeholder === "https://example.test/hook");
     const token = [...host.querySelectorAll("input")].find((input) => input.placeholder === "Optional");
     if (!url || !token) throw new Error("Missing webhook fields");
+    expect(url.closest("details")?.open).toBe(true);
+    expect(document.activeElement === url).toBe(true);
     const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
     await act(async () => {
       setValue?.call(url, "http://hooks.test/notify");
@@ -148,12 +161,9 @@ describe("notification settings", () => {
     });
     expect(host.textContent).toContain("Notifications saved.");
     expect(host.querySelector("#alerts")?.textContent).toContain("Notifications saved.");
-    expect(host.querySelector("#agent")?.textContent ?? "").not.toContain("Notifications saved.");
-    let afterAgent = host.querySelector("#agent")?.nextElementSibling ?? null;
-    while (afterAgent) {
-      expect(afterAgent.textContent ?? "").not.toContain("Notifications saved.");
-      afterAgent = afterAgent.nextElementSibling;
-    }
+    expect(host.querySelectorAll(".ok")).toHaveLength(1);
+    expect(url.value).toBe("");
+    expect(token.value).toBe("");
     expect(host.textContent).not.toContain("secret-token");
     expect(host.textContent).not.toContain("hooks.test");
   });

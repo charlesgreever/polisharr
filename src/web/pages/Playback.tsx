@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, type PlaybackDiagnostic, type PlaybackObservation } from "../api";
 import { Icons } from "../components/icons";
 import { StateLabel } from "../components/ListControls";
 import { PlaybackStatus, playbackTime, usePlaybackStatus, type PlaybackConnection } from "../components/PlaybackStatus";
 import { PagedListControls } from "../components/PagedListControls";
+import { ListSearch } from "../components/Search";
 import { PageHead } from "../components/Shell";
 import { playbackFamilyLabel } from "../settings-copy";
 import { usePagedList } from "../use-paged-list";
@@ -24,7 +25,7 @@ export function PlaybackPage() {
   const observations = params.get("view") === "observations";
   const [days, setDays] = useState<7 | 30>(7);
   const [filters, setFilters] = useState(emptyFilters);
-  const [search, setSearch] = useState({ title: "", client: "" });
+  const [searchKey, setSearchKey] = useState(0);
   const [expanded, setExpanded] = useState(false);
   const [message, setMessage] = useState("");
   const health = usePlaybackStatus();
@@ -33,16 +34,12 @@ export function PlaybackPage() {
   const extraCount = [client.trim(), connectionId, unmatched].filter(Boolean).length;
   const filtered = Boolean(title.trim() || reasonFamily || extraCount);
   const settings = connections?.length ? "/settings#playback" : "/settings#connections";
-  useEffect(() => {
-    const timer = setTimeout(() => setSearch({ title: title.trim(), client: client.trim() }), 250);
-    return () => clearTimeout(timer);
-  }, [title, client]);
   function clear() {
     setFilters(emptyFilters);
-    setSearch({ title: "", client: "" });
+    setSearchKey((key) => key + 1);
   }
 
-  const query = { days, ...search, connectionId, reasonFamily, unmatched };
+  const query = { days, title: title.trim(), client: client.trim(), connectionId, reasonFamily, unmatched };
   const list = usePagedList<PlaybackEntry>({
     queryKey: JSON.stringify([observations, query]),
     pollMs: 10_000,
@@ -76,11 +73,7 @@ export function PlaybackPage() {
         <select value={days} aria-label="Time range" onChange={(event) => setDays(event.target.value === "30" ? 30 : 7)}>
           <option value="7">Last 7 days</option><option value="30">Last 30 days</option>
         </select>
-        <label className="history-search">
-          {Icons.search()}
-          <input type="search" aria-label="Search titles" placeholder="Search titles" value={title}
-            onChange={(event) => setFilters({ ...filters, title: event.target.value })} />
-        </label>
+        <ListSearch key={searchKey} label="Search titles" value={title} onQuery={(title) => setFilters((prev) => ({ ...prev, title }))} />
         <select value={reasonFamily} aria-label="Conversion reason"
           onChange={(event) => setFilters({ ...filters, reasonFamily: event.target.value })}>
           <option value="">All reasons</option>
@@ -90,13 +83,9 @@ export function PlaybackPage() {
           {Icons.sliders()} Filters{extraCount > 0 && ` (${extraCount})`}
         </button>
       </div>
-      {expanded && (
+      <div hidden={!expanded}>
         <div className="list-toolbar playback-extra">
-          <label className="history-search">
-            {Icons.search()}
-            <input type="search" aria-label="Filter by player" placeholder="Filter by player" value={client}
-              onChange={(event) => setFilters({ ...filters, client: event.target.value })} />
-          </label>
+          <ListSearch key={searchKey} label="Filter by player" value={client} onQuery={(client) => setFilters((prev) => ({ ...prev, client }))} />
           <select value={connectionId} aria-label="Jellyfin connection"
             onChange={(event) => setFilters({ ...filters, connectionId: event.target.value })}>
             <option value="">All connections</option>
@@ -105,7 +94,7 @@ export function PlaybackPage() {
           <label><input type="checkbox" checked={unmatched}
             onChange={(event) => setFilters({ ...filters, unmatched: event.target.checked })} /> Unmatched only</label>
         </div>
-      )}
+      </div>
       <div className="ops-count">
         {list.loaded && <strong>{observations ? `${list.total} ${list.total === 1 ? "viewing" : "viewings"} in the last ${days} days` : problemWindowLabel(list.total, days)}</strong>}
         {filtered && <button type="button" className="section-link" onClick={clear}>Clear filters</button>}

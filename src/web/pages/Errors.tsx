@@ -4,6 +4,7 @@ import { api, type FileError } from "../api";
 import { Icons } from "../components/icons";
 import { StateLabel } from "../components/ListControls";
 import { PagedListControls } from "../components/PagedListControls";
+import { ListSearch } from "../components/Search";
 import { PageHead } from "../components/Shell";
 import { usePagedList } from "../use-paged-list";
 
@@ -33,20 +34,14 @@ export function fileGuidance(reason: string) {
 }
 
 export function ErrorsPage() {
-  const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
   const [resolved, setResolved] = useState("");
-  useEffect(() => {
-    const timer = setTimeout(() => setQuery(search.trim()), 250);
-    return () => clearTimeout(timer);
-  }, [search]);
   const list = usePagedList({
-    loadPage: (offset, limit) => api.errors(offset, limit, query),
+    loadPage: (offset, limit) => api.errors(offset, limit, query.trim()),
     queryKey: query, keyOf: (row: FileError) => row.path,
   });
   function reset() {
     setQuery("");
-    setSearch("");
   }
   return (
     <section className="collection operations errors-page">
@@ -61,11 +56,7 @@ export function ErrorsPage() {
           <strong>{list.loaded ? `${list.total.toLocaleString()} ${list.total === 1 ? "file" : "files"} ${query ? "found" : "to check"}` : "File checks"}</strong>
           <small>Polisharr skips titles that are still downloading.</small>
         </div>
-        <label className="history-search">
-          {Icons.search()}
-          <input type="search" value={search} onChange={(event) => setSearch(event.target.value)}
-            aria-label="Search errors" placeholder="Search titles, paths or reasons" />
-        </label>
+        <ListSearch label="Search errors" placeholder="Search titles, paths or reasons" value={query} onQuery={setQuery} />
       </div>
       {resolved && <div className="ops-notice" role="status">{Icons.check()} {resolved} passed inspection.</div>}
       {!list.loaded && list.loading && <div className="empty">Loading file errors…</div>}

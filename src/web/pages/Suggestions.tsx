@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, formatGbHour, formatSize, type ClusterNode, type SuggestionFilters, type SuggestionRow } from "../api";
 import { ConfirmAll, DetailToggle, LoadedSelection, SizeComparison } from "../components/DecisionControls";
@@ -6,6 +6,7 @@ import { EncodeNodeSelect } from "../components/EncodeNodeSelect";
 import { Icons } from "../components/icons";
 import { Poster, StateLabel } from "../components/ListControls";
 import { PagedListControls } from "../components/PagedListControls";
+import { ListSearch } from "../components/Search";
 import { PageHead } from "../components/Shell";
 import { PlanSummary, SuggestionPlan } from "../components/SuggestionPlan";
 import { FilterChip, Tip } from "../components/ui";
@@ -19,7 +20,8 @@ export function SuggestionsPage() {
   const [params, setParams] = useSearchParams();
   const query = params.get("q") ?? "";
   const sort = params.get("sort") === "savings" ? "savings" : "title";
-  const [search, setSearch] = useState(query);
+  const [typing, setTyping] = useState(false);
+  const [searchKey, setSearchKey] = useState(0);
   const [filters, setFilters] = useState<SuggestionFilters>({});
   const [showFilters, setShowFilters] = useState(false);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
@@ -33,16 +35,12 @@ export function SuggestionsPage() {
   const [defaultNodeId, setDefaultNodeId] = useState("");
   const [node, setNode] = useState("");
 
-  useEffect(() => {
-    if (search === query) return;
-    const timer = setTimeout(() => {
-      const next = new URLSearchParams(params);
-      if (search) next.set("q", search);
-      else next.delete("q");
-      setParams(next, { replace: true });
-    }, 280);
-    return () => clearTimeout(timer);
-  }, [search, query, params, setParams]);
+  function changeQuery(text: string) {
+    const next = new URLSearchParams(params);
+    if (text) next.set("q", text);
+    else next.delete("q");
+    setParams(next, { replace: true });
+  }
 
   useEffect(() => {
     void api.nodes().then((payload) => {
@@ -65,14 +63,14 @@ export function SuggestionsPage() {
   const capable = capableEncodeNodes(nodes, need);
   const nodeId = nodes.length <= 1 ? node || undefined
     : node === ANY_OPEN_NODE_ID || capable.some((n) => n.id === node) ? node : capable[0]?.id ?? ANY_OPEN_NODE_ID;
-  const filtered = suggestionViewIsFiltered(search, filters);
+  const filtered = typing || suggestionViewIsFiltered(query, filters);
   const filterCount = Object.values(filters).filter(Boolean).length;
-  const locked = busy || search !== query;
+  const locked = busy || typing;
   const canQueue = !locked && (available.length > 0 || list.nextOffset != null);
   const direct = items[0]?.writeMode === "direct";
 
   function resetSelection() {
-    setSelected({});
+    setSelected((current) => Object.keys(current).length ? {} : current);
     setAnchorId(null);
     setMessage("");
     setError(undefined);
@@ -80,7 +78,8 @@ export function SuggestionsPage() {
 
   function clearFilters() {
     setFilters({});
-    setSearch("");
+    setSearchKey((key) => key + 1);
+    changeQuery("");
     resetSelection();
   }
 
@@ -93,7 +92,7 @@ export function SuggestionsPage() {
   }
 
   async function run(action: () => Promise<string>, item?: SuggestionRow) {
-    if (locked) return;
+    if (busy) return;
     setBusy(true);
     setError(undefined);
     setMessage("");
@@ -111,6 +110,7 @@ export function SuggestionsPage() {
   }
 
   function queueBatch(which: "selected" | "next" | "all") {
+    if (locked) return;
     void run(async () => {
       const result = which === "selected"
         ? await api.queueSelected(chosen.map((row) => row.id), nodeId)
@@ -130,6 +130,19 @@ export function SuggestionsPage() {
     }, item);
   }
 
+  // A disabled fieldset locks the previous results without rendering every row on the first key.
+  const rows = useMemo(() => (
+    <tbody>
+      {items.map((item) => <Suggestion key={item.id} item={item} locked={busy}
+        checked={!item.destination && Boolean(selected[item.id])} onSelect={(range) => {
+          const checked = !selected[item.id];
+          setSelected((current) => range ? toggleRange(loadedIds, current, anchorId, item.id, checked)
+            : selectLoaded([item.id], current, checked));
+          setAnchorId(item.id);
+        }} onAction={(action) => apply(item, action)} error={error?.id === item.id ? error.text : undefined} />)}
+    </tbody>
+  ), [items, busy, selected, anchorId, error, nodeId]);
+
   return (
     <>
       <section className="collection decisions">
@@ -148,11 +161,8 @@ export function SuggestionsPage() {
         </PageHead>
         <div className="list-toolbar suggestion-tools">
           <strong>{total.toLocaleString()} {total === 1 ? "suggestion" : "suggestions"}</strong>
-          <label className="history-search">
-            {Icons.search({ width: 16, height: 16 })}
-            <input type="search" value={search} placeholder="Search suggestions" aria-label="Search suggestions"
-              onChange={(e) => { resetSelection(); setSearch(e.target.value); }} />
-          </label>
+          <ListSearch key={searchKey} label="Search suggestions" value={query} onQuery={changeQuery}
+            onPending={(pending) => { if (pending) resetSelection(); setTyping(pending); }} />
           <button className="btn-secondary" type="button" aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)}>
             {Icons.sliders()} Filters{filterCount ? ` (${filterCount})` : ""}
           </button>
@@ -196,25 +206,19 @@ export function SuggestionsPage() {
                 <Tip label="Queue suggestions">Shift-click to select a range. Queue next 10 takes up to ten available files in this order. Queue all includes every matching page and asks for confirmation.</Tip>
               </div>
             </div>
-            <table className="suggestion-list">
-              <thead><tr>
-                <th>Title &amp; source</th>
-                <th>Planned changes</th>
-                <th aria-sort={sort === "savings" ? "descending" : undefined}>
-                  <button type="button" onClick={() => changeSort(sort === "savings" ? "title" : "savings")}>Estimated size</button>
-                </th>
-                <th>Actions</th>
-              </tr></thead>
-              <tbody>
-                {items.map((item) => <Suggestion key={item.id} item={item} locked={locked}
-                  checked={!item.destination && Boolean(selected[item.id])} onSelect={(range) => {
-                    const checked = !selected[item.id];
-                    setSelected((current) => range ? toggleRange(loadedIds, current, anchorId, item.id, checked)
-                      : selectLoaded([item.id], current, checked));
-                    setAnchorId(item.id);
-                  }} onAction={(action) => apply(item, action)} error={error?.id === item.id ? error.text : undefined} />)}
-              </tbody>
-            </table>
+            <fieldset disabled={typing} className="suggestion-results">
+              <table className="suggestion-list">
+                <thead><tr>
+                  <th>Title &amp; source</th>
+                  <th>Planned changes</th>
+                  <th aria-sort={sort === "savings" ? "descending" : undefined}>
+                    <button type="button" onClick={() => changeSort(sort === "savings" ? "title" : "savings")}>Estimated size</button>
+                  </th>
+                  <th>Actions</th>
+                </tr></thead>
+                {rows}
+              </table>
+            </fieldset>
           </div>
         )}
         <PagedListControls loading={list.loading} error={list.error} nextOffset={list.nextOffset} noun="suggestions" onLoadMore={list.loadMore} onRetry={list.reload} />

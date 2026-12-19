@@ -1,11 +1,12 @@
 import { stageLabels } from "../../server/stage-timing";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { rangeLabel, readHistoryRange } from "../activity-dates";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, formatSize, type HistoryComparison, type HistoryRow } from "../api";
 import { Icons } from "../components/icons";
 import { StateLabel } from "../components/ListControls";
 import { PagedListControls } from "../components/PagedListControls";
+import { ListSearch } from "../components/Search";
 import { PageHead } from "../components/Shell";
 import { audioLabels, clock, comparisonRows, ComparisonTable } from "../components/FileComparison";
 import { usePagedList } from "../use-paged-list";
@@ -29,14 +30,9 @@ export function HistoryPage() {
     else next.delete("outcome");
     setParams(next);
   }
-  const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
-  useEffect(() => {
-    const timer = setTimeout(() => setQuery(search.trim()), 250);
-    return () => clearTimeout(timer);
-  }, [search]);
   const list = usePagedList({
-    loadPage: (offset, limit) => api.history(offset, limit, outcome, query, range),
+    loadPage: (offset, limit) => api.history(offset, limit, outcome, query.trim(), range),
     keyOf: (row: HistoryRow) => row.id,
     queryKey: JSON.stringify([outcome, query, range]),
   });
@@ -55,11 +51,7 @@ export function HistoryPage() {
             {rangeLabel(range, true)} UTC {Icons.close()}
           </button>
         )}
-        <label className="history-search">
-          {Icons.search()}
-          <input type="search" aria-label="Search history by title" placeholder="Search history by title"
-            value={search} onChange={(event) => setSearch(event.target.value)} />
-        </label>
+        <ListSearch label="Search history by title" value={query} onQuery={setQuery} />
         <select value={outcome} aria-label="Filter by outcome" onChange={(event) => changeFilter("outcome", event.target.value)}>
           <option value="">All outcomes</option>
           {Object.entries(outcomes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}

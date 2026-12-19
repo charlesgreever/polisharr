@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { MemoryRouter } from "react-router-dom";
 import { createElement } from "react";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -98,18 +99,23 @@ describe("automatic import finish choice", () => {
     document.body.appendChild(host);
     root = createRoot(host);
     await act(async () => {
-      root?.render(createElement(SettingsPage, { firstRun, onChange: () => undefined }));
+      root?.render(createElement(MemoryRouter, { initialEntries: ["/settings#language"] },
+        createElement(SettingsPage, { firstRun, onChange: () => undefined })));
     });
 
+    expect(houseSelect(host).value).toBe("sidecar");
+    expect(host.textContent).toContain("Preferred language decides which audio and subtitle tracks stay.");
+    const language = host.querySelector<HTMLInputElement>('input[aria-label="Preferred language"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(language, "spa");
+      language.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(host.textContent).toContain("Unsaved changes");
+    await act(async () => host.querySelector<HTMLAnchorElement>('a[href$="#suggestions"]')!.click());
     expect(importSelect(host).disabled).toBe(true);
     expect(importSelect(host).value).toBe("sidecar");
-    expect(houseSelect(host).value).toBe("sidecar");
-    expect(host.textContent).toContain("Queue new Arr imports uses the choice under that checkbox");
-    expect(host.textContent).toContain("Preferred language decides which audio and subtitle tracks stay.");
-    expect(host.textContent).not.toContain("Preferred language decides which audio and subtitle tracks stay. Confirm it once before any optimize. The review folder");
-
     const box = [...host.querySelectorAll("label")].find((label) =>
-      label.textContent?.includes("Queue new Arr imports automatically"),
+      label.textContent?.includes("Queue new imports automatically"),
     )?.querySelector("input");
     if (!box) throw new Error("Missing automatic import checkbox");
     await act(async () => {
@@ -132,11 +138,16 @@ describe("automatic import finish choice", () => {
     });
 
     expect(saved).toHaveLength(1);
-    expect(saved[0]?.writeMode).toBe("sidecar");
+    expect(saved[0]?.writeMode).toBeUndefined();
+    expect(saved[0]?.preferredLanguage).toBeUndefined();
     expect(saved[0]?.queueNewImportWriteMode).toBe("direct");
     expect((saved[0]?.suggestionDefaults as { queueNewImports: boolean }).queueNewImports).toBe(true);
     expect(importSelect(host).value).toBe("direct");
     expect(importSelect(host).disabled).toBe(false);
+    await act(async () => host.querySelector<HTMLAnchorElement>('a[href$="#language"]')!.click());
     expect(houseSelect(host).value).toBe("sidecar");
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Preferred language"]')?.value).toBe("spa");
+    await act(async () => [...host.querySelectorAll("button")].find((item) => item.textContent === "Discard changes")!.click());
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Preferred language"]')?.value).toBe("eng");
   });
 });

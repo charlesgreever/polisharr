@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { MemoryRouter } from "react-router-dom";
 import { createElement } from "react";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -95,7 +96,7 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-async function renderSettings() {
+async function renderSettings(section = "connections") {
   api.playbackSettings = async () => {
     throw new Error("playback unused");
   };
@@ -106,7 +107,8 @@ async function renderSettings() {
   document.body.appendChild(host);
   root = createRoot(host);
   await act(async () => {
-    root?.render(createElement(SettingsPage, { firstRun, onChange: () => undefined }));
+    root?.render(createElement(MemoryRouter, { initialEntries: [`/settings#${section}`] },
+        createElement(SettingsPage, { firstRun, onChange: () => undefined })));
   });
   return host;
 }
@@ -115,17 +117,6 @@ function connectionRow(host: HTMLElement, name: string) {
   const row = [...host.querySelectorAll("li")].find((item) => item.textContent?.includes(name));
   if (!row) throw new Error(`Missing connection row for ${name}`);
   return row;
-}
-
-function textAfterAgent(host: HTMLElement) {
-  const agent = host.querySelector("#agent");
-  const parts: string[] = [];
-  let sibling = agent?.nextElementSibling ?? null;
-  while (sibling) {
-    parts.push(sibling.textContent ?? "");
-    sibling = sibling.nextElementSibling;
-  }
-  return parts.join("");
 }
 
 describe("settings action notes", () => {
@@ -143,7 +134,7 @@ describe("settings action notes", () => {
     expect(row.textContent).toContain("Greever Radarr is reachable.");
     expect(row.querySelector(".form-error")).toBeNull();
     expect(row.querySelector(".ok")?.textContent).toContain("Greever Radarr is reachable.");
-    expect(textAfterAgent(host)).not.toContain("Greever Radarr is reachable.");
+    expect(host.textContent?.replace(row.textContent ?? "", "")).not.toContain("Greever Radarr is reachable.");
   });
 
   it("shows a failed connection test as an error on that connection", async () => {
@@ -161,7 +152,7 @@ describe("settings action notes", () => {
     expect(error?.textContent).toContain("Sonarr refused the key.");
     expect(error?.className).not.toContain("ok");
     expect(row.querySelector(".ok")).toBeNull();
-    expect(textAfterAgent(host)).not.toContain("Sonarr refused the key.");
+    expect(host.textContent?.replace(row.textContent ?? "", "")).not.toContain("Sonarr refused the key.");
   });
 });
 
@@ -170,10 +161,34 @@ it("shows a profile sync failure beside the Sync quality profiles button", async
   api.syncProfiles = async () => ({
     results: [{ instanceId: "radarr-1", created: [], updated: [], failed: ["Could not list quality profiles."] }],
   });
-  const host = await renderSettings();
+  const host = await renderSettings("caps");
   const sync = [...host.querySelectorAll("button")].find((button) => button.textContent === "Sync quality profiles");
   if (!sync) throw new Error("Missing Sync quality profiles button");
   await act(async () => sync.click());
   expect(host.querySelector(".ok")?.textContent).toBeUndefined();
   expect(host.querySelector(".form-error")?.textContent ?? "").toMatch(/Greever Radarr.*could not/i);
+});
+
+it("keeps a failed immediate change out of the saved settings and preserves the edited folder", async () => {
+  api.settings = async () => settings();
+  const requests: Record<string, unknown>[] = [];
+  api.saveSettings = async (patch) => {
+    requests.push(patch);
+    throw new Error("Could not write settings.");
+  };
+  const host = await renderSettings("language");
+  const path = host.querySelector<HTMLInputElement>('input[aria-label="Review folder"]')!;
+  const mode = host.querySelector<HTMLSelectElement>('select[aria-label="Write finished files"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(path, "/review/draft");
+    path.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => {
+    mode.value = "direct";
+    mode.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(requests).toEqual([{ writeMode: "direct" }]);
+  expect(mode.value).toBe("sidecar");
+  expect(path.value).toBe("/review/draft");
+  expect(host.querySelector(".form-error")?.textContent).toContain("Could not write settings.");
 });

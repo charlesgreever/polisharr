@@ -71,6 +71,26 @@ function button(host: HTMLElement, label: string): HTMLButtonElement {
 }
 
 describe("Suggestions batch queue", () => {
+  it("keeps the current rows locked while typing and queues only the settled query", async () => {
+    const host = await renderPage();
+    const search = vi.spyOn(api, "suggestions");
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="Search suggestions"]')!;
+    for (const text of ["b", "br", "bravo"]) {
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, text);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(input.value).toBe(text);
+      expect(button(host, "Queue next 10").disabled).toBe(true);
+    }
+    expect(search).not.toHaveBeenCalled();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 260)); });
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(search.mock.calls[0][0]).toBe("bravo");
+    await act(async () => button(host, "Queue next 10").click());
+    expect(queueFiltered).toHaveBeenCalledWith("bravo", {}, undefined, { sort: "title", limit: 10 });
+  });
+
   it("queues the next 10 in the current sort", async () => {
     const host = await renderPage();
     await act(async () => {

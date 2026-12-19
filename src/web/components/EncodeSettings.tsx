@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import type { SettingsPayload } from "../api";
 import { FIELD_CONTROL } from "../settings-copy";
-import { Tip } from "./ui";
+import { SettingRow, SettingSwitch, SettingsActions } from "./SettingRow";
 
 type EncodeSettingsData = Pick<
   SettingsPayload,
@@ -25,7 +25,7 @@ function TargetField({
       <select
         className={FIELD_CONTROL}
         aria-label={`${label} encode target`}
-        value={av1Available ? value : "hevc"}
+        value={value}
         onChange={(event) => {
           const target = event.target.value;
           if (target === "hevc" || (target === "av1" && av1Available)) onChange(target);
@@ -33,6 +33,11 @@ function TargetField({
       >
         <option value="hevc">HEVC</option>
         {av1Available && <option value="av1">AV1</option>}
+        {!av1Available && value === "av1" && (
+          <option value="av1" disabled>
+            AV1 (unavailable)
+          </option>
+        )}
       </select>
     </label>
   );
@@ -45,6 +50,8 @@ export function EncodeSettings({
   onChange,
   onSave,
   status = null,
+  onReset,
+  busy,
 }: {
   data: EncodeSettingsData;
   hardwareLabel: string;
@@ -52,66 +59,84 @@ export function EncodeSettings({
   onChange: (patch: Partial<EncodeSettingsData>) => void;
   onSave: () => void;
   status?: ReactNode;
+  onReset?: () => void;
+  busy?: boolean;
 }) {
   return (
-    <div className="glass space-y-3 p-4">
-      <h2 className="flex items-center gap-1 font-semibold">
-        Encode
-        <Tip label="Encode">Automatic Suggestions that re-encode video use the Movies target or the TV target. A movie or a series can still choose its own codec. AV1 appears only when an encode node can encode it.</Tip>
-      </h2>
-      <p className="m-0 text-sm text-muted">Detected hardware: {hardwareLabel}.</p>
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <TargetField
-          label="Movies"
-          value={data.movieVideoTarget}
-          av1Available={av1Available}
-          onChange={(movieVideoTarget) => onChange({ movieVideoTarget })}
-        />
-        <TargetField
-          label="TV"
-          value={data.tvVideoTarget}
-          av1Available={av1Available}
-          onChange={(tvVideoTarget) => onChange({ tvVideoTarget })}
+    <>
+      <div className="prefs-block" data-setting="target">
+        <h3>Video Format</h3>
+        <p>Suggestions use the Movies target or the TV target when changing video. You can override it for one movie or series.</p>
+        <p className="hardware-note">Local hardware · {hardwareLabel}</p>
+        {!av1Available && <small>AV1 requires a machine with an available AV1 encoder.</small>}
+        <div className="prefs-pair">
+          <TargetField
+            label="Movies"
+            value={data.movieVideoTarget}
+            av1Available={av1Available}
+            onChange={(movieVideoTarget) => onChange({ movieVideoTarget })}
+          />
+          <TargetField
+            label="TV"
+            value={data.tvVideoTarget}
+            av1Available={av1Available}
+            onChange={(tvVideoTarget) => onChange({ tvVideoTarget })}
+          />
+        </div>
+      </div>
+      <div className="prefs-block" data-setting="jobs">
+        <h3>Local Performance</h3>
+        <SettingRow
+          label="Concurrent jobs"
+          help="How many files this computer can process at once. Start with one if you also use it for playback."
+        >
+          <input
+            aria-label="Concurrent jobs"
+            type="number"
+            min={1}
+            max={16}
+            value={data.concurrency || ""}
+            onChange={(event) => onChange({ concurrency: Number(event.target.value) })}
+          />
+        </SettingRow>
+        <SettingSwitch
+          name="conservative"
+          label="Conservative performance mode"
+          value={data.conservativeMode}
+          help="Uses a lower bitrate for new AAC audio tracks. The number of simultaneous jobs stays the same."
+          onChange={(conservativeMode) => onChange({ conservativeMode })}
         />
       </div>
-      <label className="block space-y-1.5 text-sm">
-        <span className="font-medium text-muted">Concurrent jobs</span>
-        <input
-          className="h-10 w-24"
-          type="number"
-          min={1}
-          value={data.concurrency}
-          onChange={(event) => onChange({ concurrency: Number(event.target.value) })}
+      <div className="prefs-block" data-setting="hours">
+        <h3>Off-Peak Hours</h3>
+        <SettingSwitch
+          label="Hold jobs outside off-peak hours"
+          value={data.offPeakEnabled}
+          help="Start new jobs only during this window, using the server clock. Jobs already running can finish."
+          onChange={(offPeakEnabled) => onChange({ offPeakEnabled })}
         />
-      </label>
-      <label className="flex items-center gap-2 text-sm">
-        <input
-          type="checkbox"
-          checked={data.conservativeMode}
-          onChange={(event) => onChange({ conservativeMode: event.target.checked })}
-        />
-        Conservative performance mode (does not change job count)
-      </label>
-      <label className="flex items-center gap-2 text-sm">
-        <input
-          type="checkbox"
-          checked={data.offPeakEnabled}
-          onChange={(event) => onChange({ offPeakEnabled: event.target.checked })}
-        />
-        Hold jobs outside off-peak
-      </label>
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <label className="block space-y-1.5 text-sm">
-          <span className="font-medium text-muted">Off-peak start</span>
-          <input className={FIELD_CONTROL} value={data.offPeakStart} onChange={(event) => onChange({ offPeakStart: event.target.value })} />
-        </label>
-        <label className="block space-y-1.5 text-sm">
-          <span className="font-medium text-muted">Off-peak end</span>
-          <input className={FIELD_CONTROL} value={data.offPeakEnd} onChange={(event) => onChange({ offPeakEnd: event.target.value })} />
-        </label>
+        <div className="prefs-pair">
+          <label>
+            Off-peak start
+            <input
+              type="time"
+              disabled={!data.offPeakEnabled}
+              value={data.offPeakStart}
+              onChange={(event) => onChange({ offPeakStart: event.target.value })}
+            />
+          </label>
+          <label>
+            Off-peak end
+            <input
+              type="time"
+              disabled={!data.offPeakEnabled}
+              value={data.offPeakEnd}
+              onChange={(event) => onChange({ offPeakEnd: event.target.value })}
+            />
+          </label>
+        </div>
       </div>
-      <button className="btn" type="button" onClick={onSave}>Save encode settings</button>
-      {status}
-    </div>
+      <SettingsActions onSave={onSave} label="Save encode settings" busy={busy} onReset={onReset} status={status} />
+    </>
   );
 }

@@ -1,11 +1,12 @@
-import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
+import { Link, NavLink, useLocation } from "react-router-dom";
 import { useEffect, useRef, useState } from "react";
-import { api, type InspectState, type SearchHit } from "../api";
+import { api, type InspectState } from "../api";
 import { inspectBannerView } from "../inspect-banner";
 import { emptyWorkSnapshot, headerWorkLine, navBadgeCount } from "../nav-work";
 import { buildReportIssueUrl, type ReportKind } from "../reportIssue";
 import { Icons } from "./icons";
 import { Tip } from "./ui";
+import { LibrarySearch } from "./Search";
 import { ThemeToggle } from "./ThemeToggle";
 
 const NAV = [
@@ -22,23 +23,11 @@ const NAV = [
 ];
 
 export function Shell({ children, version }: { children: React.ReactNode; version?: string }) {
-  const [q, setQ] = useState("");
-  const [hits, setHits] = useState<SearchHit[]>([]);
   const [inspect, setInspect] = useState<InspectState | null>(null);
   const [work, setWork] = useState(emptyWorkSnapshot());
   const [dismissedFailed, setDismissedFailed] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const menuBtnRef = useRef<HTMLButtonElement>(null);
-  const navigate = useNavigate();
-
-  useEffect(() => {
-    const t = setTimeout(() => {
-      if (q.trim()) void api.search(q).then((r) => setHits(r.items)).catch(() => setHits([]));
-      else setHits([]);
-    }, 280);
-    return () => clearTimeout(t);
-  }, [q]);
-
   useEffect(() => {
     void api.refresh().catch(() => undefined);
   }, []);
@@ -154,36 +143,7 @@ export function Shell({ children, version }: { children: React.ReactNode; versio
           >
             {Icons.menu()}
           </button>
-          <div className="global-search min-w-0 flex-1">
-            <label>
-              {Icons.search()}
-              <input
-                placeholder="Search library"
-                value={q}
-                onChange={(e) => setQ(e.target.value)}
-                aria-label="Search movies and episodes"
-              />
-            </label>
-            {hits.length > 0 && (
-              <div className="search-results">
-                {hits.map((hit) => (
-                  <button
-                    key={hit.itemId}
-                    type="button"
-                    onClick={() => {
-                      navigate(hit.href);
-                      setQ("");
-                      setHits([]);
-                      setSidebarOpen(false);
-                    }}
-                  >
-                    {hit.displayTitle}
-                    <span className="muted">{hit.instanceName}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+          <LibrarySearch />
           <div className="hidden max-w-[28%] shrink-0 truncate font-mono text-xs text-gray-500 dark:text-gray-400 md:block">
             {headerWorkLine(inspecting, inspect?.pending ?? 0, work.runningTitle, work.nodes)}
           </div>

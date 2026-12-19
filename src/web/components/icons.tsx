@@ -11,6 +11,11 @@ function lineIcon(path: string) {
 }
 
 export const Icons = {
+  user: lineIcon("M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0M4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2"),
+  bell: lineIcon("M18 10a6 6 0 1 0-12 0c0 4-2 5-2 7h16c0-2-2-3-2-7M10 21h4"),
+  link: lineIcon("M9 15l6-6m-5-2 2-2a5 5 0 1 1 7 7l-2 2m-3 3-2 2a5 5 0 1 1-7-7l2-2"),
+  key: lineIcon("M10 14a6 6 0 1 0 0-6 6 6 0 0 0-.5 5L3 19v3h4v-3h3v-2l2-2M16 8h.1"),
+  exclude: lineIcon("M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M6 6l12 12"),
   refresh: lineIcon("M20 5v5h-5M4 19v-5h5M20 10a8.2 8.2 0 0 0-15-2M4 14a8.2 8.2 0 0 0 15 2"),
   more: lineIcon("M5 12h.6m6 0h.6m6 0h.6M5 11v2m7-2v2m7-2v2"),
   chevron: lineIcon("m9 6 6 6-6 6"),

@@ -181,7 +181,7 @@ export const api = {
     return req<LibraryPage<HistoryRow>>(`/api/history?offset=${offset}&limit=${limit}&outcome=${outcome}&q=${encodeURIComponent(q)}${dates}`);
   },
   home: (signal?: AbortSignal) => req<HomePayload>("/api/home", { signal }),
-  search: (q: string) => req<{ items: SearchHit[] }>(`/api/search?q=${encodeURIComponent(q)}`),
+  search: (q: string, signal?: AbortSignal) => req<{ items: SearchHit[] }>(`/api/search?q=${encodeURIComponent(q)}`, { signal }),
   force: (id: string) => req(`/api/library/items/${id}/force`, { method: "POST" }),
   stereo: (id: string) => req(`/api/library/items/${id}/stereo`, { method: "POST" }),
   exempt: (id: string, exempt: boolean) => req(`/api/library/items/${id}/exempt`, { method: "POST", body: JSON.stringify({ exempt }) }),

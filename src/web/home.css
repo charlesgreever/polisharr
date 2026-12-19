@@ -1,10 +1,10 @@
 .home {
-  --storage: #445ce7;
+  --storage: #ab5713;
   --files: #00866c;
   --pad: 22px;
   font-variant-numeric: tabular-nums;
 }
-.dark .home { --storage: #8397ff; --files: #37d6b3; }
+.dark .home { --storage: #f3b578; --files: #37d6b3; }
 .home-sections { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .home :is(.home-status, .home-nodes, .home-nodes > span, .home-report-head, .lifetime-title, h2, h3,
   .plot-detail, .plot-detail > div, .outcome-list a, .work-stat) {
@@ -57,7 +57,7 @@
 .trend-chart { display: flex; flex-direction: column; flex: 1; }
 .chart-space { margin: 29px 21px 43px 62px; min-height: 170px; flex: 1; position: relative; }
 .trend-plot { position: absolute; inset: 0; touch-action: pan-y; cursor: crosshair; }
-.trend-plot:focus-visible { outline: 2px solid var(--accent); outline-offset: 6px; border-radius: 3px; }
+.trend-plot:focus-visible { outline: 2px solid var(--interactive); outline-offset: 6px; border-radius: 3px; }
 .trend-plot > * { position: absolute; pointer-events: none; }
 .trend-plot > svg { inset: 0; width: 100%; height: 100%; overflow: visible; color: var(--series); }
 .plot-rule { width: 100%; border-top: 1px dashed var(--rule); }
@@ -143,7 +143,7 @@
 .work-stat > svg:last-child { width: 15px; }
 .home .work-stat strong { margin-left: auto; font-size: 19px; color: var(--text); }
 .work-stat[data-page="errors"][data-active="true"] :is(strong, svg:first-child) { color: var(--negative); }
-.work-stat:hover { border-color: var(--accent); }
+.work-stat:hover { border-color: var(--interactive); }
 .recent-event {
   display: grid;
   grid-template-columns: minmax(0,1fr) 130px 138px 145px;

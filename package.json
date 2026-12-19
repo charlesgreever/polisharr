@@ -1,6 +1,6 @@
 {
   "name": "polisharr",
-  "version": "0.2.83",
+  "version": "0.2.84",
   "private": true,
   "type": "module",
   "description": "Companion Arr app that inspects Radarr/Sonarr libraries and optimizes media",
@@ -25,6 +25,8 @@
     "hono": "^4.13.2"
   },
   "devDependencies": {
+    "@fontsource-variable/geist": "^5.3.1",
+    "@radix-ui/react-tabs": "^1.2.6",
     "@tailwindcss/vite": "^4.3.3",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^24.3.0",

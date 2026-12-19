@@ -1,3 +1,4 @@
+import { NativeSelect } from "./controls";
 import { FIELD_CONTROL } from "../settings-copy";
 import type { ClusterNode } from "../api";
 import { ANY_OPEN_NODE_ID, capableEncodeNodes, encodeNodeOptionLabel, nodeCanEncode, type EncodeNeed } from "../encode-node";
@@ -23,7 +24,7 @@ export function EncodeNodeSelect({
   return (
     <label className="block min-w-[12rem] text-sm">
       <span className="mb-1 block font-medium text-muted">Encode node</span>
-      <select
+      <NativeSelect
         className={FIELD_CONTROL}
         value={selected}
         disabled={disabled || capable.length === 0}
@@ -36,7 +37,7 @@ export function EncodeNodeSelect({
             {encodeNodeOptionLabel(node)}{node.id === defaultNodeId ? " (house default)" : ""}
           </option>
         ))}
-      </select>
+      </NativeSelect>
       {capable.length === 0 && (
         <span className="help mt-1 block">
           {need === "av1"

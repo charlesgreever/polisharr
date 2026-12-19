@@ -1,22 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
-  audioActionSelectClass,
-  audioChannelSelectClass,
   canIdentifyLanguage,
   canIdentifySubtitle,
-  applyPlaybackAudioDraft,
-  canQueueCustomPlan,
   formatClipClock,
   isImageSubtitle,
   MISSING_WHISPER_LID,
   parseClipClock,
-  playbackVideoMode,
   titleOptimizeLocked,
   untaggedAudioNeedsLanguageIdHint,
 } from "./title-plan";
 
 describe("title plan gating", () => {
-  it("locks unreadable and uninspected titles and waits for a previewed plan", () => {
+  it("locks unreadable and uninspected titles", () => {
     expect(titleOptimizeLocked({ mediaState: "unreadable", error: "Path is unreadable." })).toBe(true);
     expect(titleOptimizeLocked({ mediaState: "waiting", inspected: false })).toBe(true);
     expect(titleOptimizeLocked({ mediaState: "inspected", inspected: true, error: null })).toBe(false);
@@ -26,23 +21,6 @@ describe("title plan gating", () => {
       error: "ffprobe failed.",
       path: "/mnt/nas/Cars 3.iso",
     })).toBe(false);
-    expect(canQueueCustomPlan(null, [], false)).toBe(false);
-    expect(canQueueCustomPlan({ video: { kind: "size" } }, [], false)).toBe(true);
-    expect(canQueueCustomPlan({ video: { kind: "copy" } }, ["Do nothing"], false)).toBe(false);
-  });
-
-  it("applies a playback add-stereo draft onto the custom editor", () => {
-    expect(playbackVideoMode({ video: { mode: "copy" } })).toBe("copy");
-    expect(applyPlaybackAudioDraft(
-      { 1: { action: "keep" } },
-      [{ index: 1, action: "add_downmix", channels: 2 }],
-    )).toEqual({ 1: { action: "add_downmix", channels: 2 } });
-  });
-
-  it("gives the audio action select a width that fits Replace with downmix", () => {
-    expect(audioActionSelectClass).toContain("w-56");
-    expect(audioActionSelectClass).toContain("h-10");
-    expect(audioChannelSelectClass).toContain("w-24");
   });
 
   it("offers language identification only for untagged audio when the listener is installed", () => {

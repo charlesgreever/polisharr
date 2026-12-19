@@ -1,66 +1,81 @@
-import { formatSize, type ExternalLink, type LibraryRow } from "../api";
+import { formatSize, type LibraryRow } from "../api";
+import { containerName } from "../title-changes";
 import { fileNameFromPath, formatDuration, hdrLabel } from "../title-display";
-import { Pill } from "./ui";
+import { codecName } from "./FileComparison";
+import { Poster } from "./ListControls";
+import { Icons } from "./icons";
+
+export function sourcePicture(item: LibraryRow) {
+  const r = item.report;
+  if (!r?.videoCodec) return item.videoLabel || "Unknown format";
+  return [codecName(r.videoCodec), r.width && r.height ? `${r.width} × ${r.height}` : null].filter(Boolean).join(" · ");
+}
+
+export function pictureDetail(item: LibraryRow) {
+  const r = item.report;
+  if (!r) return null;
+  return [r.bitDepth && `${r.bitDepth}-bit`, r.hdr && hdrLabel(r.hdr), r.doviProfile && `Profile ${r.doviProfile}`]
+    .filter(Boolean)
+    .join(" · ");
+}
 
 export function TitleFacts({ item }: { item: LibraryRow }) {
-  const report = item.report;
-  const fileName = fileNameFromPath(item.path);
-  const duration = formatDuration(report?.durationSec);
-  const hdr = hdrLabel(report?.hdr);
-  const facts = [
-    item.instanceName,
-    item.quality || null,
-    formatSize(item.sizeBytes),
-    item.videoLabel,
-    duration,
-    hdr,
-    report?.bitDepth ? `${report.bitDepth}-bit` : null,
-    report?.sizePerHourGb != null ? `${report.sizePerHourGb.toFixed(2)} GB/hr` : null,
-    item.sharedFileLabel,
-  ].filter((value): value is string => Boolean(value));
-
+  const r = item.report;
+  const metadata = [item.instanceName, item.quality, formatDuration(r?.durationSec), r?.chapterCount && `${r.chapterCount} chapters`];
   return (
-    <div className="glass flex flex-col gap-5 p-5 sm:flex-row">
-      {item.hasPoster ? (
-        <img
-          src={`/api/library/${item.id}/poster`}
-          alt=""
-          className="h-48 w-32 shrink-0 rounded-lg object-cover ring-1 ring-white/10"
-        />
-      ) : (
-        <div className="h-48 w-32 shrink-0 rounded bg-canvas ring-1 ring-ink/15" />
-      )}
-      <div className="min-w-0 flex-1 space-y-3">
-        <div className="flex flex-wrap gap-1.5">
-          {facts.map((fact) => (
-            <Pill key={fact}>{fact}</Pill>
-          ))}
-        </div>
-        <dl className="space-y-2 text-sm">
-          <div>
-            <dt className="text-xs font-medium uppercase tracking-wide text-muted">File</dt>
-            <dd className="mt-0.5 break-all font-medium text-ink">{fileName || "No file name from Radarr or Sonarr yet."}</dd>
+    <header className="file-header">
+      <Poster itemId={item.hasPoster ? item.id : null} series={item.type === "episode"} />
+      <div className="file-identity">
+        <h1>{item.displayTitle}</h1>
+        <p>{metadata.filter(Boolean).join(" · ")}</p>
+        {item.links?.length ? (
+          <div className="file-links">
+            {item.links.map((link) => (
+              <a key={link.href} href={link.href} target="_blank" rel="noreferrer">
+                {link.label}
+                {Icons.open()}
+              </a>
+            ))}
           </div>
-          <div>
-            <dt className="text-xs font-medium uppercase tracking-wide text-muted">Path</dt>
-            <dd className="mt-0.5 break-all font-mono text-xs leading-5 text-muted">
-              {item.path || "No file path from Radarr or Sonarr yet."}
-            </dd>
-          </div>
-          {item.links && item.links.length > 0 && (
-            <div>
-              <dt className="text-xs font-medium uppercase tracking-wide text-muted">Open</dt>
-              <dd className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-sm">
-                {item.links.map((link: ExternalLink) => (
-                  <a key={link.href} className="text-brand-500 underline-offset-2 hover:underline" href={link.href} target="_blank" rel="noreferrer">
-                    {link.label}
-                  </a>
-                ))}
-              </dd>
-            </div>
-          )}
-        </dl>
+        ) : null}
       </div>
-    </div>
+      <dl className="file-stats">
+        <div>
+          <dt>File size</dt>
+          <dd>{item.sizeBytes > 0 ? formatSize(item.sizeBytes) : "Unknown"}</dd>
+        </div>
+        <div>
+          <dt>Container</dt>
+          <dd>{containerName(item.path)}</dd>
+        </div>
+        {r?.sizePerHourGb != null && (
+          <div>
+            <dt>GB per hour</dt>
+            <dd>{r.sizePerHourGb.toFixed(2)}</dd>
+          </div>
+        )}
+        {r?.listingState === "complete" && (
+          <>
+            <div>
+              <dt>Audio</dt>
+              <dd>{r.audio.length}</dd>
+            </div>
+            <div>
+              <dt>Subtitles</dt>
+              <dd>{r.subtitles.length}</dd>
+            </div>
+          </>
+        )}
+      </dl>
+      <details className="file-location">
+        <summary>
+          {Icons.chevron()}
+          <span>{fileNameFromPath(item.path) || "File details"}</span>
+        </summary>
+        <p>{item.path || "No file path from Radarr or Sonarr yet."}</p>
+        {r && <p>{[sourcePicture(item), pictureDetail(item), r.sourceMethod].filter(Boolean).join(" · ")}</p>}
+      </details>
+      {item.sharedFileLabel && <p className="plan-alert">{item.sharedFileLabel}. Changes affect every episode in this file.</p>}
+    </header>
   );
 }

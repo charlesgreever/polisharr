@@ -8,7 +8,7 @@ import { ActionNote } from "./ui";
 const gridBtn =
   "inline-flex h-11 items-center justify-center gap-1 rounded-lg px-2.5 text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 disabled:cursor-not-allowed disabled:opacity-40 lg:h-8";
 const queueBtn =
-  `${gridBtn} border border-brand-500 bg-brand-500 text-white hover:border-brand-600 hover:bg-brand-600`;
+  `${gridBtn} border border-transparent bg-ink text-canvas hover:opacity-85`;
 const textBtn =
   `${gridBtn} border border-gray-200 bg-white text-gray-700 hover:border-brand-300 hover:bg-gray-50 dark:border-gray-800 dark:bg-white/[0.03] dark:text-gray-300 dark:hover:bg-white/5`;
 const dangerBtn =

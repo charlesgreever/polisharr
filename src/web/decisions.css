@@ -1,5 +1,5 @@
 .decisions {
-  --selected: color-mix(in srgb, var(--accent) 6%, var(--panel));
+  --selected: color-mix(in srgb, var(--interactive) 6%, var(--panel));
   --meter-track: color-mix(in srgb, var(--text) 9%, var(--panel));
 }
 .decision-empty { display: grid; justify-items: center; text-align: center; padding: 44px 16px; gap: 10px; }
@@ -10,7 +10,7 @@
   flex: none;
   width: 16px;
   height: 16px;
-  accent-color: var(--accent);
+  accent-color: var(--interactive);
   cursor: pointer;
 }
 .decisions input[type="checkbox"]:disabled { cursor: default; opacity: .5; }
@@ -82,7 +82,7 @@
 .file-meter i { display: block; border-radius: 5px; height: 6px; }
 .file-meter > i { background: var(--meter-track); }
 .file-meter > i i { background: currentColor; }
-.file-meter:first-of-type > i i { background: color-mix(in srgb, var(--muted) 70%, transparent); }
+.file-meter:first-of-type > i i { background: color-mix(in srgb, var(--muted-foreground) 70%, transparent); }
 .track-match, .track-difference { display: block; }
 .track-match { font-weight: 400; color: var(--quiet); }
 .track-before { color: var(--caution); }
@@ -117,7 +117,7 @@
 
 .review-list { display: grid; gap: 14px; margin-top: 16px; }
 .review-card { min-width: 0; padding: 16px 18px 12px; overflow-wrap: anywhere; }
-.review-card[data-selected="true"] { border-color: var(--accent); background: var(--selected); }
+.review-card[data-selected="true"] { border-color: var(--interactive); background: var(--selected); }
 .review-heading > div { flex: 1; min-width: 0; }
 .review-heading .media-title, .review-heading strong { font-size: 16px; }
 .review-heading > .state-label { flex: none; }

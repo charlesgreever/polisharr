@@ -1,3 +1,4 @@
+import { NativeSelect } from "./controls";
 import { FIELD_CONTROL } from "../settings-copy";
 import { Tip } from "./ui";
 
@@ -29,7 +30,7 @@ export function EncodeTargetSelect({
           {tip ? <Tip label="Encode target">{tip}</Tip> : null}
         </span>
       ) : null}
-      <select
+      <NativeSelect
         className={FIELD_CONTROL}
         value={value ?? ""}
         disabled={disabled}
@@ -43,7 +44,7 @@ export function EncodeTargetSelect({
         <option value="">{compact ? "Default" : "House default"} ({houseLabel})</option>
         <option value="hevc">HEVC</option>
         {(av1Available || value === "av1") && <option value="av1">AV1</option>}
-      </select>
+      </NativeSelect>
     </label>
   );
 }

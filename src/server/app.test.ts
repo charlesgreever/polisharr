@@ -2989,6 +2989,48 @@ describe("public HTTP behavior", () => {
     expect(healthy.items[0]?.reasons ?? []).toEqual([]);
   });
 
+  it("shows the same track changes before queueing and on both episodes sharing a queued file", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    const path = "/media/series/Two Parts.mkv";
+    for (const episode of [1, 2]) {
+      seedSuggestion(ctx, { id: `ep${episode}`, title: "Two Parts", type: "episode", episode, path, arrId: episode, savings: null });
+    }
+    const source = ctx.store.getSuggestion("sug-ep1")!;
+    ctx.store.saveSuggestion("ep1", {
+      ...source, actions: ["add_stereo"], stereoSource: 1, stripAudio: [1], keepSubs: [2], stripSubs: [3],
+    });
+    const read = async (id: string) => (await ctx.app.app.request(`/api/library/items/${id}`, { headers })).json();
+    const plan = {
+      video: { kind: "copy" }, writeMode: "sidecar",
+      audio: [{ index: 1, op: "replace_downmix", channels: 2 }],
+      subtitles: [{ index: 2, op: "keep" }, { index: 3, op: "remove" }],
+    };
+    expect(await read("ep1")).toMatchObject({ item: { suggestedPlan: plan, existingWork: null } });
+    const queued = await ctx.app.app.request("/api/queue", {
+      method: "POST", headers, body: JSON.stringify({ suggestionId: source.id }),
+    });
+    expect(queued.status).toBe(200);
+    for (const id of ["ep1", "ep2"]) {
+      const detail = await read(id);
+      expect(detail).toMatchObject({ item: { suggestedPlan: null, existingWork: { destination: "queue", plan } } });
+      expect(JSON.stringify(detail)).not.toContain("approvedInput");
+    }
+  });
+
+  it("keeps replacement searches separate from plans on the movie page", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    seedSuggestion(ctx, { id: "film", title: "First Snow", arrId: 1, savings: null });
+    ctx.store.saveSuggestion("film", { ...ctx.store.getSuggestion("sug-film")!, actions: ["search_language"] });
+    const detail = await ctx.app.app.request("/api/library/items/film", { headers });
+    expect(await detail.json()).toMatchObject({
+      item: { suggestion: { actions: ["search_language"] }, suggestedPlan: null, existingWork: null },
+    });
+  });
+
   it("rejects a do-nothing custom plan with a field error", async () => {
     const ctx = await setup();
     apps.push(ctx);

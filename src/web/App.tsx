@@ -1,5 +1,5 @@
 import { Navigate, Route, Routes } from "react-router-dom";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { api, type FirstRun } from "./api";
 import { Shell } from "./components/Shell";
 import { HomePage } from "./pages/Home";
@@ -12,11 +12,20 @@ import { ErrorsPage } from "./pages/Errors";
 import { HistoryPage } from "./pages/History";
 import { SettingsPage } from "./pages/Settings";
 import { PlaybackPage } from "./pages/Playback";
-import { TitlePage } from "./pages/Title";
 import { LoginPage } from "./pages/Login";
 import { SetupPage } from "./pages/Setup";
 import { WorkerPage } from "./pages/Worker";
 import { OgImagePage } from "./pages/OgImage";
+
+const TitlePage = lazy(() => import("./pages/Title").then(({ TitlePage }) => ({ default: TitlePage })));
+
+function TitleRoute() {
+  return (
+    <Suspense fallback={<p className="empty" role="status">Loading file details…</p>}>
+      <TitlePage />
+    </Suspense>
+  );
+}
 
 export function App() {
   const ogImage = window.location.pathname === "/og-image";
@@ -55,9 +64,9 @@ export function App() {
       <Routes>
         <Route path="/" element={<HomePage />} />
         <Route path="/movies" element={<MoviesPage />} />
-        <Route path="/movies/:id" element={<TitlePage />} />
+        <Route path="/movies/:id" element={<TitleRoute />} />
         <Route path="/series" element={<SeriesPage />} />
-        <Route path="/series/episodes/:id" element={<TitlePage />} />
+        <Route path="/series/episodes/:id" element={<TitleRoute />} />
         <Route path="/suggestions" element={<SuggestionsPage />} />
         <Route path="/queue" element={<QueuePage />} />
         <Route path="/review" element={<ReviewPage />} />

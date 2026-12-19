@@ -4,6 +4,7 @@ import { api, type InspectState } from "../api";
 import { inspectBannerView } from "../inspect-banner";
 import { emptyWorkSnapshot, headerWorkLine, navBadgeCount } from "../nav-work";
 import { buildReportIssueUrl, type ReportKind } from "../reportIssue";
+import { Button } from "./controls";
 import { Icons } from "./icons";
 import { Tip } from "./ui";
 import { LibrarySearch } from "./Search";
@@ -82,7 +83,7 @@ export function Shell({ children, version }: { children: React.ReactNode; versio
   const inspecting = banner.inspecting;
 
   return (
-    <div className="flex h-screen overflow-hidden bg-gray-50 dark:bg-gray-900">
+    <div className="flex h-screen overflow-hidden bg-canvas">
       {sidebarOpen && (
         <button
           type="button"
@@ -95,19 +96,19 @@ export function Shell({ children, version }: { children: React.ReactNode; versio
         />
       )}
       <aside
-        className={`fixed top-0 left-0 z-50 flex h-screen w-72 flex-col border-r border-gray-200 bg-white duration-300 motion-reduce:transition-none lg:static lg:translate-x-0 dark:border-gray-800 dark:bg-gray-900 ${
+        className={`fixed top-0 left-0 z-50 flex h-screen w-60 flex-col border-r border-gray-200 bg-white duration-300 motion-reduce:transition-none lg:static lg:translate-x-0 dark:border-gray-800 dark:bg-gray-dark ${
           sidebarOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
-        <div className="flex items-center gap-3 px-6 py-6">
-          <b className="grid h-8 w-8 place-items-center rounded-lg bg-brand-500 text-sm font-semibold text-white">P</b>
+        <div className="flex items-center gap-3 px-5 py-4">
+          <b className="grid h-8 w-8 place-items-center rounded-lg bg-ink text-sm font-semibold text-canvas">P</b>
           <div className="min-w-0">
-            <strong className="block text-base font-semibold text-gray-800 dark:text-white/90">Polisharr</strong>
-            {version && <span className="text-xs font-medium text-gray-400">{version}</span>}
+            <strong className="block text-base font-semibold tracking-tight text-ink">Polisharr</strong>
+            {version && <span className="text-xs font-medium text-muted">{version}</span>}
           </div>
         </div>
-        <nav className="flex flex-col gap-1 overflow-y-auto px-4 pb-6">
-          <h2 className="mb-2 px-3 text-xs font-medium uppercase tracking-wide text-gray-400">Menu</h2>
+        <nav className="app-nav flex flex-col gap-0.5 overflow-y-auto px-3 pb-6">
+          <h2 className="sr-only">Menu</h2>
           {NAV.map((item) => (
             <NavLink
               key={item.to}
@@ -115,9 +116,9 @@ export function Shell({ children, version }: { children: React.ReactNode; versio
               end={item.to === "/"}
               onClick={() => setSidebarOpen(false)}
               className={({ isActive }) =>
-                `flex min-h-11 items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium ${
+                `flex min-h-10 items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium ${
                   isActive
-                    ? "bg-brand-50 text-brand-500 dark:bg-brand-500/12 dark:text-brand-400"
+                    ? "bg-[var(--sidebar-accent)] text-ink"
                     : "text-gray-700 hover:bg-gray-100 hover:text-gray-700 dark:text-gray-300 dark:hover:bg-white/5 dark:hover:text-gray-300"
                 }`
               }
@@ -125,14 +126,14 @@ export function Shell({ children, version }: { children: React.ReactNode; versio
               {item.icon()}
               <span>{item.label}</span>
               {navBadgeCount(item.to, work) != null && (
-                <span className="ml-auto rounded-full bg-brand-50 px-2 py-0.5 text-xs font-medium tabular-nums text-brand-500 dark:bg-brand-500/15 dark:text-brand-400">{navBadgeCount(item.to, work)}</span>
+                <span className="ml-auto rounded-md border border-gray-200 bg-canvas px-1.5 py-0.5 text-xs font-medium tabular-nums text-muted dark:border-gray-700">{navBadgeCount(item.to, work)}</span>
               )}
             </NavLink>
           ))}
         </nav>
       </aside>
       <div className="relative flex flex-1 flex-col overflow-x-hidden overflow-y-auto">
-        <header className="sticky top-0 z-30 flex items-center gap-3 border-b border-gray-200 bg-white px-4 py-3 md:px-6 dark:border-gray-800 dark:bg-gray-900">
+        <header className="sticky top-0 z-30 flex items-center gap-3 border-b border-gray-200 bg-white px-4 py-3 md:px-6 dark:border-gray-800 dark:bg-gray-dark">
           <button
             ref={menuBtnRef}
             type="button"
@@ -162,9 +163,7 @@ export function Shell({ children, version }: { children: React.ReactNode; versio
               {banner.failed} files could not be probed.{" "}
               <Link className="font-medium text-brand-500 hover:text-brand-600" to="/errors">Open Errors</Link>
             </span>
-            <button className="btn-secondary" type="button" onClick={() => setDismissedFailed(true)}>
-              Dismiss
-            </button>
+            <Button variant="outline" onClick={() => setDismissedFailed(true)}>Dismiss</Button>
           </div>
         )}
         <main className="mx-auto w-full max-w-screen-2xl p-4 md:p-6">{children}</main>
@@ -194,12 +193,12 @@ function ReportBug({ inspect, version }: { inspect: InspectState | null; version
 
   return (
     <div className="report-controls flex shrink-0 items-center gap-1">
-      <button className="btn-secondary" type="button" aria-label="Report a bug" onClick={() => void report("bug")} disabled={busy}>
+      <Button variant="outline" aria-label="Report a bug" onClick={() => void report("bug")} disabled={busy}>
         <span className="sm:hidden">{Icons.bug()}</span><span className="hidden sm:inline">Bug</span>
-      </button>
-      <button className="btn-secondary" type="button" aria-label="Change request" onClick={() => void report("change")} disabled={busy}>
+      </Button>
+      <Button variant="outline" aria-label="Change request" onClick={() => void report("change")} disabled={busy}>
         <span className="sm:hidden">{Icons.suggestions()}</span><span className="hidden sm:inline">Change request</span>
-      </button>
+      </Button>
     </div>
   );
 }

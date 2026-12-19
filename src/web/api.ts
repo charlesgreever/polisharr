@@ -1,9 +1,10 @@
 import type {
+  ExecutablePlan, AudioTrack, SubtitleTrack, CustomPlanDraft, JobStatus, ReviewStatus, WriteMode, VideoTarget,
   ActivityDay, ActivityOutcomes, ActivityWeek, HistoryComparison, RecoveredSizes,
   PlaybackSelectedTracks, ReviewAudioTrack, ReviewCompareFrame as MeasuredFrame, SeriesSort, SuggestionListing,
 } from "../server/types";
 import type { QueueRequest, QueueSummary } from "../queue-view";
-export type { ActivityDay, ActivityOutcomes, ActivityWeek, HistoryComparison, ReviewAudioTrack, SeriesSort };
+export type { ExecutablePlan, CustomPlanDraft, ActivityDay, ActivityOutcomes, ActivityWeek, HistoryComparison, ReviewAudioTrack, SeriesSort };
 
 async function connectionTest(path: string): Promise<{ ok: boolean; message?: string }> {
   const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" } });
@@ -17,9 +18,9 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
   });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string; removed?: boolean };
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string; errors?: { message?: string }[]; removed?: boolean };
   if (!res.ok) {
-    const message = data.error || `Request failed (${res.status})`;
+    const message = data.error || data.errors?.[0]?.message || `Request failed (${res.status})`;
     if (data.removed === true) throw new RemovedFileError(message);
     throw new Error(message);
   }
@@ -63,21 +64,22 @@ export const api = {
     item: LibraryRow;
     hardware: Hardware;
     av1Available?: boolean;
-    settings: { writeMode: string; movieVideoTarget: string; tvVideoTarget: string; preferredLanguage?: string };
+    settings: { writeMode: WriteMode; movieVideoTarget: VideoTarget; tvVideoTarget: VideoTarget; preferredLanguage?: string };
     languageId?: { available?: boolean };
     pgsOcr?: { available?: boolean };
     playback?: PlaybackTitleSummary;
   }>(`/api/library/items/${id}`),
-  previewPlan: async (id: string, draft: Record<string, unknown>) => {
+  previewPlan: async (id: string, draft: CustomPlanDraft, signal?: AbortSignal) => {
     const res = await fetch(`/api/library/items/${id}/plan`, {
+      signal,
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ draft }),
     });
     return (await res.json()) as { ok?: boolean; plan?: ExecutablePlan; errors?: Array<{ field: string; message: string }>; error?: string };
   },
-  queueCustom: (id: string, draft: Record<string, unknown>, runNow = false, assignedNodeId?: string, playbackDiagnosticId?: string) =>
-    req(`/api/library/items/${id}/queue`, { method: "POST", body: JSON.stringify({ draft, runNow, assignedNodeId, playbackDiagnosticId }) }),
+  queueCustom: (id: string, draft: CustomPlanDraft, runNow = false, assignedNodeId?: string, playbackDiagnosticId?: string) =>
+    req<{ ok: true; id: string; plan: ExecutablePlan }>(`/api/library/items/${id}/queue`, { method: "POST", body: JSON.stringify({ draft, runNow, assignedNodeId, playbackDiagnosticId }) }),
   requestSearch: (id: string, action: "search-preferred" | "replace-search" | "retry-search") =>
     req<{ ok: true; healthyCount?: number; suggestionCount?: number }>(`/api/library/items/${id}/${action}`, {
       method: "POST",
@@ -446,6 +448,8 @@ export type LibraryRow = {
   error: string | null;
   reasons: string[];
   suggestion: { id: string; actions: string[]; reasons: string[] } | null;
+  suggestedPlan?: ExecutablePlan | null;
+  existingWork?: { destination: "queue" | "review"; status?: JobStatus | ReviewStatus; plan: ExecutablePlan | null } | null;
   href?: string;
   listingState?: string | null;
   sourceMethod?: string | null;
@@ -639,14 +643,12 @@ export type InspectionReport = {
   sizeBytes: number;
   durationSec: number;
   sizePerHourGb?: number;
-  audio: Array<{ index: number; language: string; channels: number; codec: string; title: string; untagged?: boolean }>;
-  subtitles: Array<{ index: number; language: string; codec: string; title: string; sdh?: boolean; forced?: boolean; untagged?: boolean }>;
-};
-export type ExecutablePlan = {
-  reasons: string[];
-  warning: string | null;
-  estimatedOutputBytes: number | null;
-  video: { kind: "copy" | "size" | "quality" };
+  audio: Array<Omit<AudioTrack, "untagged" | "commentary"> & Partial<Pick<AudioTrack, "untagged" | "commentary">>>;
+  subtitles: Array<Omit<SubtitleTrack, "untagged" | "forced" | "sdh"> & Partial<Pick<SubtitleTrack, "untagged" | "forced" | "sdh">>>;
+  hasChapters?: boolean;
+  chapterCount?: number;
+  hasAttachments?: boolean;
+  isoPlaylist?: number | null;
 };
 export type PlaybackListParams = {
   offset?: number;
@@ -725,7 +727,7 @@ export type PlaybackRepairDraft = {
   href: string;
   explanation: string;
   kind: string;
-  draft: Record<string, unknown>;
+  draft: CustomPlanDraft;
   queued: boolean;
 };
 export type PlaybackTitleSummary = {

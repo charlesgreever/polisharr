@@ -17,12 +17,12 @@
   font-weight: 500;
   overflow-wrap: anywhere;
 }
-.global-search .search-results button > svg { color: var(--muted); width: 17px; }
+.global-search .search-results button > svg { color: var(--muted-foreground); width: 17px; }
 .global-search .search-results [aria-selected="true"] {
-  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
-  box-shadow: inset 3px 0 0 var(--accent);
+  background: color-mix(in srgb, var(--interactive) 12%, var(--panel));
+  box-shadow: inset 3px 0 0 var(--interactive);
 }
-.global-search .search-results small, .search-note { display: block; font-size: 13px; margin: 2px 0 0; color: var(--muted); font-weight: 400; }
+.global-search .search-results small, .search-note { display: block; font-size: 13px; margin: 2px 0 0; color: var(--muted-foreground); font-weight: 400; }
 .search-note { padding: 12px; }
 .suggestion-results { min-width: 0; margin: 0; padding: 0; border: 0; }
 .suggestion-results:disabled button { cursor: wait; }
@@ -65,8 +65,8 @@
 .prefs-nav svg { width: 17px; height: 17px; }
 .prefs-nav a[aria-current] {
   color: var(--highlight);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+  background: color-mix(in srgb, var(--interactive) 12%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--interactive) 22%, transparent);
 }
 .prefs-nav i { margin-left: auto; height: 7px; width: 7px; border-radius: 50%; background: var(--caution); }
 .prefs-panel { min-width: 0; max-width: 940px; color: var(--text); overflow-wrap: anywhere; }
@@ -127,7 +127,7 @@
   padding: 0;
   border: 0;
   border-radius: 16px;
-  background: color-mix(in srgb, var(--muted) 55%, var(--panel));
+  background: color-mix(in srgb, var(--muted-foreground) 55%, var(--panel));
   cursor: pointer;
 }
 .preferences .setting-switch::before {
@@ -141,7 +141,7 @@
   transform: translateX(3px);
   transition: transform .15s ease;
 }
-.preferences .setting-switch:checked { background: var(--accent); }
+.preferences .setting-switch:checked { background: var(--interactive); }
 .preferences .setting-switch:checked::before { transform: translateX(21px); }
 .prefs-pair, .exclusion-fields { display: grid; gap: 16px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .prefs-pair label { display: grid; gap: 6px; font-weight: 500; margin: 0; color: var(--quiet); }

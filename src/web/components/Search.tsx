@@ -1,3 +1,4 @@
+import { Input } from "./controls";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { api } from "../api";
@@ -96,7 +97,7 @@ export function QuickSearch({
     <div className="global-search min-w-0 flex-1">
       <label>
         {Icons.search()}
-        <input
+        <Input
           ref={input}
           role="combobox"
           type="search"
@@ -195,7 +196,7 @@ export function ListSearch({
   return (
     <label className="history-search">
       {Icons.search({ width: 16, height: 16 })}
-      <input
+      <Input
         type="search"
         value={text}
         placeholder={placeholder}

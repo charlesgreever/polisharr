@@ -1,674 +1,356 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { api, formatSize, type ClusterNode, type ExecutablePlan, type InspectionReport, type LibraryRow, type PlaybackTitleSummary } from "../api";
-import { PageHead } from "../components/Shell";
-import { EncodeNodeSelect } from "../components/EncodeNodeSelect";
+import { useEffect, useState } from "react";
+import { Link, useParams, useSearchParams } from "react-router-dom";
+import { api, type LibraryRow, type NodesPayload, type PlaybackRepairDraft, type PlaybackTitleSummary } from "../api";
 import { EncodeTargetSelect } from "../components/EncodeTargetSelect";
 import { TitleFacts } from "../components/TitleFacts";
-import { Pill, Tip } from "../components/ui";
-import {
-  applyPlaybackAudioDraft,
-  audioActionSelectClass,
-  audioChannelSelectClass,
-  canIdentifyLanguage,
-  canIdentifySubtitle,
-  canQueueCustomPlan,
-  isImageSubtitle,
-  isUntaggedTrack,
-  MISSING_WHISPER_LID,
-  playbackVideoMode,
-  untaggedAudioNeedsLanguageIdHint,
-  formatClipClock,
-  parseClipClock,
-  titleOptimizeLocked,
-} from "../title-plan";
-import { channelLabel, fileNameFromPath, usefulTrackTitle } from "../title-display";
-import { arrAppName, replaceSearchConfirm, requestReplacement, untrackConfirm } from "../library-replace";
+import { TitleTracks } from "../components/TitleTracks";
+import { TitleVideo } from "../components/TitleVideo";
+import { TitleManagement } from "../components/TitleManagement";
+import { TitleOutput, type PreviewState } from "../components/TitleOutput";
+import { Button } from "../components/controls";
+import { Tabs, TabsList, TabsTrigger, TabsContent } from "../components/tabs";
+import "../title.css";
+import { Icons } from "../components/icons";
+import { titleOptimizeLocked } from "../title-plan";
+import { conditionalEncode, copyVideoOnly, draftFromSuggestion, titleDraft, videoResult, type TitleDraft } from "../title-changes";
 
-type AudioAction = "keep" | "remove" | "replace_aac" | "replace_downmix" | "add_downmix";
+type TitleData = Awaited<ReturnType<typeof api.title>>;
+type LoadedTitle = { detail: TitleData; nodes: NodesPayload; nodeError?: string; repair: PlaybackRepairDraft | null };
+type CheckedDraft = PreviewState & { item: LibraryRow; draft: TitleDraft };
 
 export function TitlePage() {
   const { id = "" } = useParams();
   const [params] = useSearchParams();
   const repairId = params.get("repair");
-  const navigate = useNavigate();
-  const [item, setItem] = useState<LibraryRow | null>(null);
-  const [av1, setAv1] = useState(false);
-  const [nodes, setNodes] = useState<ClusterNode[]>([]);
-  const [defaultNodeId, setDefaultNodeId] = useState("");
-  const [encodeNodeId, setEncodeNodeId] = useState("");
-  const [writeDefault, setWriteDefault] = useState("sidecar");
-  const [houseVideoTarget, setHouseVideoTarget] = useState<"hevc" | "av1">("hevc");
-  const [preferredLanguage, setPreferredLanguage] = useState("eng");
-  const [msg, setMsg] = useState("");
-  const [errors, setErrors] = useState<string[]>([]);
-  const [plan, setPlan] = useState<ExecutablePlan | null>(null);
-  const [videoMode, setVideoMode] = useState<"copy" | "size" | "quality">("copy");
-  const [targetGb, setTargetGb] = useState(4);
-  const [quality, setQuality] = useState(22);
-  const [codec, setCodec] = useState<"hevc" | "av1">("hevc");
-  const [downscale, setDownscale] = useState(false);
-  const [writeMode, setWriteMode] = useState<"default" | "sidecar" | "direct">("default");
-  const [audio, setAudio] = useState<Record<number, { action: AudioAction; channels?: number }>>({});
-  const [subs, setSubs] = useState<Record<number, "keep" | "remove">>({});
-  const [languageIdAvailable, setLanguageIdAvailable] = useState(false);
-  const [pgsOcrAvailable, setPgsOcrAvailable] = useState(false);
-  const [lid, setLid] = useState<{
-    trackIndex: number;
-    listening: boolean;
-    ok: boolean | null;
-    language?: string;
-    languageName?: string;
-    probability?: number;
-    startSec?: number;
-    suggestedNextSec?: number;
-    reason?: string;
-    timeInput: string;
-  } | null>(null);
-  const [playback, setPlayback] = useState<PlaybackTitleSummary | null>(null);
-  const [repairNote, setRepairNote] = useState("");
-  const [subLid, setSubLid] = useState<{
-    trackIndex: number;
-    listening: boolean;
-    ok: boolean | null;
-    language?: string;
-    languageName?: string;
-    probability?: number;
-    startSec?: number;
-    suggestedNextSec?: number;
-    reason?: string;
-    timeInput: string;
-  } | null>(null);
+  return <LoadTitle key={JSON.stringify([id, repairId])} id={id} repairId={repairId} />;
+}
 
-  const report = item?.report as InspectionReport | null | undefined;
-  const is4k = (item?.resolution === "2160") || (report?.height ?? 0) >= 2160 || (report?.width ?? 0) >= 3840;
-  const iso = (item?.path ?? "").toLowerCase().endsWith(".iso");
-  const listed = report?.listingState === "complete";
-  const fileName = fileNameFromPath(item?.path ?? "");
+function message(error: unknown) {
+  return error instanceof Error ? error.message : "Could not load this file. Try again.";
+}
 
+function LoadTitle({ id, repairId }: { id: string; repairId: string | null }) {
+  const [data, setData] = useState<LoadedTitle>();
+  const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
   useEffect(() => {
-    void api.title(id).then((r) => {
-      setItem(r.item);
-      setWriteDefault(r.settings.writeMode);
-      const house = r.item.type === "episode"
-        ? (r.settings.tvVideoTarget === "av1" ? "av1" : "hevc")
-        : (r.settings.movieVideoTarget === "av1" ? "av1" : "hevc");
-      const av1Ready = Boolean(r.av1Available ?? r.hardware.av1);
-      setHouseVideoTarget(house);
-      setAv1(av1Ready);
-      if (!repairId) {
-        setCodec((r.item.videoTarget ?? house) === "av1" && av1Ready ? "av1" : "hevc");
-      }
-      if (r.settings.preferredLanguage) setPreferredLanguage(r.settings.preferredLanguage);
-      setLanguageIdAvailable(Boolean(r.languageId?.available));
-      setPgsOcrAvailable(Boolean(r.pgsOcr?.available));
-      const nextAudio: Record<number, { action: AudioAction; channels?: number }> = {};
-      const nextSubs: Record<number, "keep" | "remove"> = {};
-      for (const t of r.item.report?.audio ?? []) nextAudio[t.index] = { action: "keep" };
-      for (const t of r.item.report?.subtitles ?? []) nextSubs[t.index] = "keep";
-      setAudio(nextAudio);
-      setSubs(nextSubs);
-      setPlayback(r.playback ?? null);
-      if (repairId) {
-        return api.playbackRepairDraft(repairId).then((result) => {
-          setVideoMode(playbackVideoMode(result.draft));
-          const audioChoices = Array.isArray(result.draft.audio) ? result.draft.audio as Array<{ index?: number; action?: string; channels?: number }> : undefined;
-          setAudio((current) => applyPlaybackAudioDraft(current, audioChoices));
-          setRepairNote(result.explanation);
-        });
-      }
-    }).catch((e: Error) => setMsg(e.message));
-    void api.nodes().then((payload) => {
-      setNodes(payload.nodes);
-      setDefaultNodeId(payload.defaultEncodeNodeId);
-      setEncodeNodeId((current) => current || payload.defaultEncodeNodeId);
-    }).catch(() => undefined);
-  }, [id, repairId]);
+    let current = true;
+    setError("");
+    const availableNodes = api.nodes().catch((e: unknown) => ({ error: message(e) }));
+    void Promise.all([api.title(id), availableNodes, repairId ? api.playbackRepairDraft(repairId) : null])
+      .then(([detail, nodes, repair]) => {
+        if (!current) return;
+        if (repair && repair.itemId !== id) throw new Error("This playback repair belongs to a different title.");
+        if ("error" in nodes) {
+          setData({ detail, repair, nodes: { nodes: [], defaultEncodeNodeId: "", thisNodeId: "" }, nodeError: nodes.error });
+        } else setData({ detail, nodes, repair });
+      })
+      .catch((e) => {
+        if (current) setError(message(e));
+      });
+    return () => {
+      current = false;
+    };
+  }, [id, repairId, retry]);
+  if (error)
+    return (
+      <div className="empty">
+        <p role="alert">{error}</p>
+        <Button variant="outline" onClick={() => setRetry(retry + 1)}>
+          Try again
+        </Button>
+        {repairId && <Link to=".">Open without repair</Link>}
+      </div>
+    );
+  if (!data)
+    return (
+      <p role="status" className="empty">
+        Loading file details…
+      </p>
+    );
+  return <FileDetail {...data} />;
+}
 
-  const draft = useMemo(() => ({
-    remuxToMkv: iso,
-    video: videoMode === "copy"
-      ? { mode: "copy" }
-      : videoMode === "size"
-        ? { mode: "size", targetBytes: Math.round(targetGb * 1024 ** 3), codec, downscale1080p: downscale }
-        : { mode: "quality", quality, codec, downscale1080p: downscale },
-    audio: Object.entries(audio).map(([index, choice]) => ({ index: Number(index), ...choice })),
-    subtitles: Object.entries(subs).map(([index, action]) => ({ index: Number(index), action })),
-    writeMode,
-  }), [iso, videoMode, targetGb, quality, codec, downscale, audio, subs, writeMode]);
-
+function useCustomPreview(item: LibraryRow, draft: TitleDraft, enabled: boolean): PreviewState {
+  const [checked, setChecked] = useState<CheckedDraft>();
   useEffect(() => {
-    if (!item) return;
-    const t = setTimeout(() => {
-      void api.previewPlan(id, draft).then((r) => {
-        setPlan(r.plan ?? null);
-        setErrors((r.errors ?? []).map((e) => e.message).concat(r.error ? [r.error] : []));
-      });
-    }, 200);
-    return () => clearTimeout(t);
-  }, [draft, id, item]);
-
-  async function listenForLanguage(trackIndex: number, startSec?: number) {
-    setLid({
-      trackIndex,
-      listening: true,
-      ok: null,
-      timeInput: formatClipClock(startSec ?? 90),
-    });
-    try {
-      const result = await api.detectLanguage(id, trackIndex, startSec);
-      if (result.ok && result.language) {
-        setLid({
-          trackIndex,
-          listening: false,
-          ok: true,
-          language: result.language,
-          languageName: result.languageName,
-          probability: result.probability,
-          startSec: result.startSec,
-          suggestedNextSec: result.suggestedNextSec,
-          timeInput: formatClipClock(result.suggestedNextSec ?? (result.startSec ?? 0) + 600),
+    if (!enabled) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = window.setTimeout(() => {
+      void api
+        .previewPlan(item.id, draft, signal)
+        .then((result) => {
+          if (signal.aborted) return;
+          const unchanged = result.errors?.length === 1 && result.errors[0].field === "plan";
+          const errors = result.errors?.map((e) => e.message) ?? [result.error || "Could not validate this plan."];
+          const plan = result.ok && !result.errors?.length && result.plan ? result.plan : null;
+          setChecked({ item, draft, plan, unchanged, errors: plan ? [] : errors });
+        })
+        .catch((e) => {
+          if (!signal.aborted) setChecked({ item, draft, plan: null, errors: [message(e)] });
         });
-        return;
-      }
-      setLid({
-        trackIndex,
-        listening: false,
-        ok: false,
-        reason: result.reason,
-        startSec: result.startSec,
-        suggestedNextSec: result.suggestedNextSec,
-        timeInput: formatClipClock(result.suggestedNextSec ?? 600),
-      });
-    } catch (error) {
-      setLid({
-        trackIndex,
-        listening: false,
-        ok: false,
-        reason: error instanceof Error ? error.message : "Language identification failed.",
-        startSec: startSec ?? 90,
-        timeInput: formatClipClock(startSec ?? 90),
-      });
-    }
-  }
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [item, draft, enabled]);
+  // An edit invalidates the previous preview during render, before the next request starts.
+  return checked?.draft === draft && checked.item === item ? checked : { plan: null, pending: enabled };
+}
 
-  async function useDetectedLanguage(trackIndex: number) {
-    if (!lid?.language || lid.probability == null) return;
+function useFilePlan({ detail, repair, nodes }: LoadedTitle) {
+  const [item, setItem] = useState(detail.item);
+  const [draft, setDraft] = useState(() => titleDraft(item, repair?.draft));
+  const [mode, setMode] = useState<"suggested" | "custom">(item.suggestedPlan && !repair ? "suggested" : "custom");
+  const [nodeId, setNodeId] = useState(nodes.defaultEncodeNodeId);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const locked = titleOptimizeLocked(item) || !item.report;
+  const custom = !locked && !item.existingWork && (mode === "custom" || !item.suggestedPlan);
+  const incompatible = copyVideoOnly(item) && draft.video.mode !== "copy";
+  const checked = useCustomPreview(item, draft, custom && !incompatible);
+  let preview: PreviewState = { plan: locked ? null : (item.suggestedPlan ?? null) };
+  if (item.existingWork) preview = { plan: item.existingWork.plan };
+  if (custom) preview = incompatible ? { plan: null, errors: ["Choose Copy video for Dolby Vision Profile 5."] } : checked;
+
+  async function save(action: () => Promise<LibraryRow>) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
     try {
-      const result = await api.applyLanguage(id, trackIndex, lid.language, lid.probability);
-      if (result.item) setItem(result.item);
-      setLid(null);
-      setMsg(`Saved ${result.languageName ?? lid.languageName} on this soundtrack.`);
-    } catch (error) {
-      setMsg(error instanceof Error ? error.message : "Could not save that language.");
+      const result = await action();
+      setItem({ ...result, links: result.links ?? item.links });
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
     }
   }
 
-  async function listenForSubtitleLanguage(trackIndex: number, startSec?: number) {
-    setSubLid({
-      trackIndex,
-      listening: true,
-      ok: null,
-      timeInput: formatClipClock(startSec ?? 90),
+  function queue(assignedNodeId?: string) {
+    const plan = preview.plan;
+    if (!plan || locked || item.existingWork) return;
+    void save(async () => {
+      if (custom) {
+        const result = await api.queueCustom(item.id, draft, false, assignedNodeId, repair?.diagnosticId);
+        return { ...item, existingWork: { destination: "queue", plan: result.plan } };
+      }
+      if (!item.suggestion) throw new Error("Reload this title to check its current suggestion.");
+      await api.queue({ suggestionId: item.suggestion.id, assignedNodeId });
+      return { ...item, existingWork: { destination: "queue", plan } };
     });
-    try {
-      const result = await api.detectSubtitleLanguage(id, trackIndex, startSec);
-      if (result.ok && result.language) {
-        setSubLid({
-          trackIndex,
-          listening: false,
-          ok: true,
-          language: result.language,
-          languageName: result.languageName,
-          probability: result.probability,
-          startSec: result.startSec,
-          suggestedNextSec: result.suggestedNextSec,
-          timeInput: formatClipClock(result.suggestedNextSec ?? (result.startSec ?? 0) + 600),
-        });
-        return;
-      }
-      setSubLid({
-        trackIndex,
-        listening: false,
-        ok: false,
-        reason: result.reason,
-        startSec: result.startSec,
-        suggestedNextSec: result.suggestedNextSec,
-        timeInput: formatClipClock(result.suggestedNextSec ?? 600),
-      });
-    } catch (error) {
-      setSubLid({
-        trackIndex,
-        listening: false,
-        ok: false,
-        reason: error instanceof Error ? error.message : "Language identification failed.",
-        timeInput: formatClipClock(startSec ?? 90),
-      });
-    }
   }
-
-  async function useDetectedSubtitleLanguage(trackIndex: number) {
-    if (!subLid?.language || subLid.probability == null) return;
-    try {
-      const result = await api.applySubtitleLanguage(id, trackIndex, subLid.language, subLid.probability);
-      if (result.item) setItem(result.item);
-      setSubLid(null);
-      setMsg(`Saved ${result.languageName ?? subLid.languageName} on this subtitle track.`);
-    } catch (error) {
-      setMsg(error instanceof Error ? error.message : "Could not save that language.");
-    }
+  function edit(next: TitleDraft) {
+    setError("");
+    setDraft(next);
   }
+  function switchMode(next: string) {
+    setError("");
+    setMode(next === "suggested" ? "suggested" : "custom");
+  }
+  return { item, custom, draft, edit, switchMode, preview, locked, save, queue, error, busy, nodeId, setNodeId };
+}
 
-  if (!item) return <p className="help">{msg || "Loading title…"}</p>;
+type FilePlan = ReturnType<typeof useFilePlan>;
 
-  const locked = titleOptimizeLocked(item);
-  const queueReady = canQueueCustomPlan(plan, errors, locked);
-  const usableAudio = (report?.audio ?? []).filter((track) => track.channels > 0);
-  const onlyWrongLanguage = usableAudio.length === 1
-    && (usableAudio[0]?.language ?? "und") !== "und"
-    && (usableAudio[0]?.language ?? "und") !== preferredLanguage
-    && !locked;
-  const arrName = item.type === "episode" ? "Sonarr" : "Radarr";
-
+function PlanSelector({ state, repair }: { state: FilePlan; repair: PlaybackRepairDraft | null }) {
+  const { item, custom, edit, busy } = state;
+  if (item.existingWork)
+    return <h2 className="plan-heading">{item.existingWork.destination === "review" ? "Plan Sent to Review" : "Queued Plan"}</h2>;
+  const suggested = item.suggestedPlan;
+  function copySuggestion() {
+    if (!suggested) return;
+    edit(draftFromSuggestion(item, suggested));
+    state.switchMode("custom");
+  }
   return (
-    <section className="space-y-5">
-      <PageHead title={item.displayTitle}>
-        <Link className="btn-secondary" to={item.type === "movie" ? "/movies" : "/series"}>Back</Link>
-      </PageHead>
+    <div className="file-mode">
+      {suggested && !repair ? (
+        <TabsList aria-label="Plan to queue">
+          <TabsTrigger value="suggested" disabled={busy}>
+            Suggested
+          </TabsTrigger>
+          <TabsTrigger value="custom" disabled={busy}>
+            Custom
+          </TabsTrigger>
+        </TabsList>
+      ) : (
+        <h2>{repair ? "Playback Repair" : "Custom Plan"}</h2>
+      )}
+      <div>
+        {suggested && !repair && (
+          <Button variant="outline" onClick={copySuggestion}>
+            {Icons.sliders()}
+            {custom ? "Use suggestion" : "Edit suggestion"}
+          </Button>
+        )}
+        {custom && (
+          <Button variant="outline" onClick={() => edit(titleDraft(item, repair?.draft))}>
+            {Icons.refresh()}Reset
+          </Button>
+        )}
+      </div>
+      {custom && suggested && conditionalEncode(suggested.video) && state.draft.video.mode === "size" && (
+        <p className="custom-notice">
+          Custom target size always re-encodes the video. The suggested plan can skip encoding after track changes.
+        </p>
+      )}
+    </div>
+  );
+}
 
-      {(locked || item.error) && (
-        <p className="help">{item.error || "This title is still uninspected or unreadable. Optimize stays off until inspect finishes."}</p>
+function SuggestionSettings({ state, house, av1 }: { state: FilePlan; house: "av1" | "hevc"; av1: boolean }) {
+  const { item, save } = state;
+  const reasons = item.suggestion?.reasons ?? [];
+  return (
+    <details className="file-panel suggestion-settings">
+      <summary>
+        {Icons.chevron()}
+        {item.type === "movie" ? "Suggestions and Encode Target" : "Series Suggestions"}
+      </summary>
+      {reasons.length > 0 && (
+        <ul>
+          {reasons.map((reason, i) => (
+            <li key={i}>{reason}</li>
+          ))}
+        </ul>
       )}
-      {iso && !listed && !item.error && (
-        <p className="help">Streams could not be listed yet. You can still remux this disc image to Matroska, or pick a size or quality encode.</p>
-      )}
-      <TitleFacts item={item} />
-      <PlaybackTitleSummary playback={playback} />
-      {repairNote && (
-        <p className="rounded-lg border border-brand-200 bg-brand-50 px-3 py-2 text-sm text-ink dark:border-brand-500/30 dark:bg-brand-500/10">{repairNote}</p>
-      )}
-      {item.type === "movie" && (
-        <div className="glass max-w-xs p-4">
+      {item.type === "episode" ? (
+        <p>Series suggestions use {(item.videoTarget ?? house).toUpperCase()}. Change this on the Series page.</p>
+      ) : (
+        <>
+          <p>This setting applies to future suggestions for this movie. Polisharr saves it immediately.</p>
           <EncodeTargetSelect
             value={item.videoTarget ?? null}
-            houseTarget={houseVideoTarget}
+            houseTarget={house}
             av1Available={av1}
-            tip="Automatic Suggestions for this movie use this codec. House default follows the Movies target in Settings. The custom plan Codec below is only for one queued job."
-            onChange={(videoTarget) => {
-              void api.setItemVideoTarget(item.id, videoTarget).then((result) => {
-                setItem(result.item);
-                setMsg("Encode target saved.");
-              }).catch((error: Error) => setMsg(error.message));
-            }}
+            onChange={(value) => void save(async () => (await api.setItemVideoTarget(item.id, value)).item)}
           />
-        </div>
+        </>
       )}
+    </details>
+  );
+}
 
-      {item.suggestion && (
-        <Section title="Automatic suggestion">
-          <ul className="space-y-1 text-sm leading-5 text-muted">
-            {item.suggestion.reasons.map((reason) => <li key={reason}>{reason}</li>)}
-          </ul>
-          <div className="mt-3 max-w-xs">
-            <EncodeNodeSelect
-              nodes={nodes}
-              value={encodeNodeId}
-              defaultNodeId={defaultNodeId}
-              need={!item.suggestion.actions.includes("transcode")
-                ? "copy"
-                : (item.videoTarget ?? houseVideoTarget) === "av1" && av1 ? "av1" : "hevc"}
-              disabled={locked}
-              onChange={setEncodeNodeId}
-            />
-          </div>
-          <button
-            className="btn mt-1"
-            type="button"
-            disabled={locked || item.suggestion.actions.every((action) => action === "search_language" || action === "search_release")}
-            onClick={() => void api.queue({ itemId: item.id, assignedNodeId: encodeNodeId || undefined }).then(() => setMsg("Bulk plan queued.")).catch((e: Error) => setMsg(e.message))}
-          >
-            Queue suggested work
-          </button>
-        </Section>
+function OutputShortcut({ state }: { state: FilePlan }) {
+  const { preview, error, item } = state;
+  if (state.locked && !item.existingWork) return null;
+  const { plan } = preview;
+  const status = plan
+    ? videoResult(plan.video)
+    : preview.pending
+      ? "Checking changes…"
+      : preview.unchanged
+        ? "No changes yet"
+        : "Check plan";
+  return (
+    <a href="#plan-output" className="jump-output">
+      <span>{error ? "Check plan" : status}</span>
+      <strong>
+        {item.existingWork ? "View plan" : "Review plan"} {Icons.down()}
+      </strong>
+    </a>
+  );
+}
+
+function FileContents({ state, detail }: { state: FilePlan; detail: TitleData }) {
+  const { item, custom, save, preview, edit, draft, locked } = state;
+  const av1 = Boolean(detail.av1Available ?? detail.hardware.av1);
+  const target = item.type === "episode" ? detail.settings.tvVideoTarget : detail.settings.movieVideoTarget;
+  const house = target === "av1" ? "av1" : "hevc";
+  const defaultCodec = (item.videoTarget ?? house) === "av1" && av1 ? "av1" : "hevc";
+  const languages =
+    locked || item.existingWork
+      ? undefined
+      : { audio: Boolean(detail.languageId?.available), pgs: Boolean(detail.pgsOcr?.available), save };
+  const tracks = { item, custom, plan: preview.plan, draft, onChange: edit, languages };
+  return (
+    <div className="file-contents">
+      {item.report && (
+        <TitleVideo
+          item={item}
+          custom={custom}
+          plan={preview.plan}
+          video={draft.video}
+          defaultCodec={defaultCodec}
+          av1={av1}
+          onChange={(video) => edit({ ...draft, video })}
+        />
       )}
-      <div className="grid gap-5 lg:grid-cols-2">
-        <Section title="Video">
-          <fieldset disabled={locked} className="space-y-3 border-0 p-0">
-          <div className="grid gap-2 sm:grid-cols-3">
-            <ModeChoice name="video-mode" checked={videoMode === "copy"} onChange={() => setVideoMode("copy")} label="Copy / remux" />
-            <ModeChoice name="video-mode" checked={videoMode === "size"} onChange={() => setVideoMode("size")} label="Target file size" />
-            <ModeChoice name="video-mode" checked={videoMode === "quality"} onChange={() => setVideoMode("quality")} label="Encoder quality" />
-          </div>
-          {videoMode === "size" && (
-            <label className="block text-sm">
-              <span className="mb-1 flex items-center gap-1 font-medium text-muted">
-                Target GB
-                <Tip label="Target GB">Size mode aims at a file size you type.</Tip>
-              </span>
-              <input className="w-28" type="number" min={0.1} step={0.1} value={targetGb} onChange={(e) => setTargetGb(Number(e.target.value))} />
-            </label>
-          )}
-          {videoMode === "quality" && (
-            <label className="block text-sm">
-              <span className="mb-1 flex items-center gap-1 font-medium text-muted">
-                Quality 1–51
-                <Tip label="Quality">Quality mode aims at an encoder quality number. Lower is larger.</Tip>
-              </span>
-              <input className="w-28" type="number" min={1} max={51} value={quality} onChange={(e) => setQuality(Number(e.target.value))} />
-            </label>
-          )}
-          {videoMode !== "copy" && (
-            <div className="space-y-3">
-              <label className="block text-sm">
-                <span className="mb-1 flex items-center gap-1 font-medium text-muted">
-                  Codec
-                  <Tip label="Codec">Codec replace turns one soundtrack into AAC at the same layout. Downmix makes a smaller layout such as stereo.</Tip>
-                </span>
-                <select value={av1 ? codec : "hevc"} onChange={(e) => {
-                  const value = e.target.value;
-                  if (value === "hevc" || (value === "av1" && av1)) setCodec(value);
-                }}>
-                  <option value="hevc">HEVC</option>
-                  {av1 && <option value="av1">AV1</option>}
-                </select>
-              </label>
-              {is4k && (
-                <label className="flex items-center gap-2 text-sm">
-                  <input className="accent-accent" type="checkbox" checked={downscale} onChange={(e) => setDownscale(e.target.checked)} />
-                  Downscale 4K to 1080p
-                </label>
-              )}
-            </div>
-          )}
-          </fieldset>
-        </Section>
-        <Section title="Write mode" help={`House default is ${writeDefault}. Direct write replaces the library file after an integrity check.`}>
-          <select value={writeMode} disabled={locked} onChange={(e) => {
-            const value = e.target.value;
-            if (value === "default" || value === "sidecar" || value === "direct") setWriteMode(value);
-          }}>
-            <option value="default">Use house default</option>
-            <option value="sidecar">Sidecar for Review</option>
-            <option value="direct">Direct write</option>
-          </select>
-        </Section>
-      </div>
-      <Section title="Audio" help="Identify language listens to a 45-second audio clip. Saving a language does not rewrite the library file.">
-        <fieldset disabled={locked} className="space-y-2 border-0 p-0">
-        {!listed && <p className="help m-0">Track edits stay hidden until streams can be listed.</p>}
-        {listed && (
-          <div className="space-y-2">
-            {report?.audio.map((track) => {
-              const title = usefulTrackTitle(track.title, fileName);
-              return (
-                <div key={track.index} className="flex flex-col gap-3 rounded-lg border border-gray-200 bg-white px-3 py-2 sm:flex-row sm:items-center sm:justify-between dark:border-gray-800 dark:bg-white/[0.03]">
-                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                    <Pill>{track.language || "und"}</Pill>
-                    <Pill>{track.codec}</Pill>
-                    <Pill>{channelLabel(track.channels)}</Pill>
-                    {title && <span className="max-w-64 truncate text-xs text-muted">{title}</span>}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <select
-                      className={audioActionSelectClass}
-                      value={audio[track.index]?.action ?? "keep"}
-                      onChange={(e) => setAudio({
-                        ...audio,
-                        [track.index]: { action: parseAudioAction(e.target.value), channels: audio[track.index]?.channels ?? 2 },
-                      })}
-                    >
-                      <option value="keep">Keep</option>
-                      <option value="remove">Remove</option>
-                      <option value="replace_aac">Replace with AAC</option>
-                      {track.channels > 2 && <option value="replace_downmix">Replace with downmix</option>}
-                      {track.channels > 2 && <option value="add_downmix">Add downmix</option>}
-                    </select>
-                    {(audio[track.index]?.action === "replace_downmix" || audio[track.index]?.action === "add_downmix") && (
-                      <select
-                        className={audioChannelSelectClass}
-                        value={audio[track.index]?.channels ?? 2}
-                        onChange={(e) => setAudio({
-                          ...audio,
-                          [track.index]: { ...audio[track.index], action: audio[track.index]?.action ?? "add_downmix", channels: Number(e.target.value) },
-                        })}
-                      >
-                        {track.channels > 6 && <option value={6}>5.1</option>}
-                        <option value={2}>stereo</option>
-                      </select>
-                    )}
-                    {canIdentifyLanguage(track, languageIdAvailable, locked) && (
-                      <button
-                        className="btn-secondary"
-                        type="button"
-                        disabled={lid?.listening === true}
-                        onClick={() => void listenForLanguage(track.index, lid?.trackIndex === track.index ? parseClipClock(lid.timeInput) ?? lid.suggestedNextSec : undefined)}
-                      >
-                        {lid?.listening && lid.trackIndex === track.index ? "Listening…" : "Identify language"}
-                      </button>
-                    )}
-                  </div>
-                  {untaggedAudioNeedsLanguageIdHint(track, languageIdAvailable, locked) && (
-                    <p className="help m-0 w-full basis-full">{MISSING_WHISPER_LID}</p>
-                  )}
-                  {lid && lid.trackIndex === track.index && !lid.listening && (
-                    <div className="w-full basis-full space-y-2 text-sm text-muted">
-                      {lid.ok && lid.languageName && (
-                        <p className="m-0">This clip sounds like {lid.languageName} ({Math.round((lid.probability ?? 0) * 100)}%).</p>
-                      )}
-                      {lid.ok === false && (
-                        <p className="m-0">{lid.reason ?? "No speech in this sample."} Started at {formatClipClock(lid.startSec ?? 0)}.</p>
-                      )}
-                      {lid.ok === false && (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <input
-                            className="h-10 w-24 rounded-md border border-gray-200 bg-white px-2 dark:border-gray-800 dark:bg-white/[0.03]"
-                            value={lid.timeInput}
-                            onChange={(e) => setLid({ ...lid, timeInput: e.target.value })}
-                            aria-label="Start time"
-                          />
-                          {([30, 600, Math.floor((report?.durationSec ?? 0) / 2), Math.floor((report?.durationSec ?? 0) * 2 / 3)] as const).map((sec) => (
-                            <button
-                              key={sec}
-                              className="btn-secondary"
-                              type="button"
-                              onClick={() => setLid({ ...lid, timeInput: formatClipClock(sec) })}
-                            >
-                              {formatClipClock(sec)}
-                            </button>
-                          ))}
-                          <button className="btn-secondary" type="button" onClick={() => void listenForLanguage(track.index, parseClipClock(lid.timeInput) ?? lid.suggestedNextSec)}>
-                            Listen again
-                          </button>
-                        </div>
-                      )}
-                      {lid.ok && lid.language && (
-                        <div className="flex flex-wrap gap-2">
-                          <button className="btn" type="button" onClick={() => void useDetectedLanguage(track.index)}>
-                            {`Use ${lid.languageName}`}
-                          </button>
-                          <button className="btn-secondary" type="button" onClick={() => setLid({ ...lid, ok: false, reason: "Try another time in the file.", timeInput: formatClipClock(lid.suggestedNextSec ?? (lid.startSec ?? 0) + 600) })}>
-                            Try another time
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+      {item.report?.listingState === "complete" ? (
+        <>
+          <TitleTracks kind="audio" {...tracks} />
+          <TitleTracks kind="subtitles" {...tracks} />
+        </>
+      ) : (
+        item.report && <p className="plan-alert">Polisharr cannot list the tracks in this file. Track editing is unavailable.</p>
+      )}
+      {!item.existingWork && <SuggestionSettings state={state} house={house} av1={av1} />}
+      <PlaybackTitleSummary playback={detail.playback ?? null} />
+      <OutputShortcut state={state} />
+    </div>
+  );
+}
+
+function FileDetail(data: LoadedTitle) {
+  const { detail, nodes, repair } = data;
+  const state = useFilePlan(data);
+  const { item, custom, switchMode, locked, preview, busy, error, draft, edit } = state;
+  const series = item.type === "episode";
+  const mode = custom ? "custom" : "suggested";
+  const searchOnly =
+    !item.existingWork &&
+    !item.suggestedPlan &&
+    item.suggestion?.actions.some((a) => a === "search_language" || a === "search_release");
+  return (
+    <section className="collection title-page">
+      <Link className="file-back" to={series ? `/series?focus=${encodeURIComponent(item.id)}` : "/movies"}>
+        {Icons.chevron()}
+        {series ? "Series" : "Movies"}
+      </Link>
+      <TitleFacts item={item} />
+      {locked && <p className="plan-alert">{item.error || "Polisharr needs to inspect this file before you can queue changes."}</p>}
+      {searchOnly && (
+        <p className="plan-alert">
+          {item.suggestion?.reasons.join(" ")} <a href="#manage-file">See replacement options</a>
+        </p>
+      )}
+      {repair && !item.existingWork && (
+        <p className="plan-alert">
+          {repair.explanation} <Link to=".">Open without repair</Link>
+        </p>
+      )}
+      <fieldset disabled={busy} className="file-workspace" aria-busy={busy}>
+        <Tabs value={mode} onValueChange={switchMode}>
+          {(!locked || item.existingWork) && <PlanSelector state={state} repair={repair} />}
+          <TabsContent value={mode} className="file-layout" tabIndex={-1} aria-label={custom ? "Custom plan" : "File plan"}>
+            <FileContents state={state} detail={detail} />
+            {(!locked || item.existingWork) && (
+              <TitleOutput
+                item={item}
+                preview={preview}
+                custom={custom}
+                nodes={nodes}
+                nodeError={data.nodeError}
+                nodeId={state.nodeId}
+                selectNode={state.setNodeId}
+                busy={busy}
+                queue={state.queue}
+                error={error}
+                defaultMode={detail.settings.writeMode}
+                writeMode={draft.writeMode}
+                changeWriteMode={(writeMode) => edit({ ...draft, writeMode })}
+              />
+            )}
+          </TabsContent>
+        </Tabs>
+        {locked && error && <p role="alert">{error}</p>}
+        {!item.existingWork && (
+          <TitleManagement item={item} preferredLanguage={detail.settings.preferredLanguage ?? "eng"} locked={locked} />
         )}
-        </fieldset>
-      </Section>
-      <Section title="Subtitles" help="Identify language reads a few minutes of a text subtitle track. Untagged PGS can be identified from a short OCR sample when that helper is installed.">
-        {listed && report?.subtitles.length ? (
-          <div className="space-y-2">
-            {report.subtitles.map((track) => {
-              const title = usefulTrackTitle(track.title, fileName);
-              const kept = (subs[track.index] ?? "keep") === "keep";
-              return (
-                <div key={track.index} className="flex flex-col gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2 dark:border-gray-800 dark:bg-white/[0.03]">
-                <label className="flex cursor-pointer flex-wrap items-center gap-3 text-sm">
-                  <input
-                    className="accent-accent"
-                    type="checkbox"
-                    checked={kept}
-                    onChange={(e) => setSubs({ ...subs, [track.index]: e.target.checked ? "keep" : "remove" })}
-                  />
-                  <span className="flex min-w-0 flex-wrap items-center gap-1.5">
-                    <Pill>{track.language || "und"}</Pill>
-                    <Pill>{track.codec}</Pill>
-                    {track.sdh && <Pill tone="accent">SDH</Pill>}
-                    {track.forced && <Pill>forced</Pill>}
-                    {title && <span className="max-w-64 truncate text-xs text-muted">{title}</span>}
-                  </span>
-                  {canIdentifySubtitle(track, locked, pgsOcrAvailable) && (
-                    <button
-                      className="btn-secondary ml-auto"
-                      type="button"
-                      disabled={subLid?.listening === true}
-                      onClick={() => void listenForSubtitleLanguage(track.index, subLid?.trackIndex === track.index ? parseClipClock(subLid.timeInput) ?? subLid.suggestedNextSec : undefined)}
-                    >
-                      {subLid?.listening && subLid.trackIndex === track.index ? "Reading…" : "Identify language"}
-                    </button>
-                  )}
-                </label>
-                {isImageSubtitle(track.codec) && isUntaggedTrack(track) && !canIdentifySubtitle(track, locked, pgsOcrAvailable) && (
-                  <p className="help m-0">This subtitle track is images, not text, so Polisharr cannot read a sample.</p>
-                )}
-                {subLid && subLid.trackIndex === track.index && !subLid.listening && (
-                  <div className="space-y-2 text-sm text-muted">
-                    {subLid.ok && subLid.languageName && (
-                      <p className="m-0">This sample looks like {subLid.languageName} ({Math.round((subLid.probability ?? 0) * 100)}%).</p>
-                    )}
-                    {subLid.ok === false && (
-                      <p className="m-0">{subLid.reason ?? "Not enough subtitle text in this sample."} Started at {formatClipClock(subLid.startSec ?? 0)}.</p>
-                    )}
-                    {subLid.ok === false && (
-                      <div className="flex flex-wrap items-center gap-2">
-                        <input
-                          className="h-10 w-24 rounded-md border border-gray-200 bg-white px-2 dark:border-gray-800 dark:bg-white/[0.03]"
-                          value={subLid.timeInput}
-                          onChange={(e) => setSubLid({ ...subLid, timeInput: e.target.value })}
-                          aria-label="Subtitle sample start time"
-                        />
-                        <button className="btn-secondary" type="button" onClick={() => void listenForSubtitleLanguage(track.index, parseClipClock(subLid.timeInput) ?? subLid.suggestedNextSec)}>
-                          Read again
-                        </button>
-                      </div>
-                    )}
-                    {subLid.ok && subLid.language && (
-                      <div className="flex flex-wrap gap-2">
-                        <button className="btn" type="button" onClick={() => void useDetectedSubtitleLanguage(track.index)}>
-                          {`Use ${subLid.languageName}`}
-                        </button>
-                        <button className="btn-secondary" type="button" onClick={() => setSubLid({ ...subLid, ok: false, reason: "Try another time in the file.", timeInput: formatClipClock(subLid.suggestedNextSec ?? (subLid.startSec ?? 0) + 600) })}>
-                          Try another time
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-                </div>
-              );
-            })}
-          </div>
-        ) : listed ? (
-          <p className="help m-0">No subtitle tracks.</p>
-        ) : (
-          <p className="help m-0">Track edits stay hidden until streams can be listed.</p>
-        )}
-      </Section>
-      <Section title="Plan details">
-        {plan?.estimatedOutputBytes != null && (
-          <p className="text-sm">Estimated output: <span className="font-medium tabular-nums">{formatSize(plan.estimatedOutputBytes)}</span></p>
-        )}
-        {plan?.warning && <p className="text-sm text-warn">{plan.warning}</p>}
-        {(plan?.reasons ?? []).length > 0 && (
-          <ul className="space-y-1 text-sm leading-5 text-muted">
-            {(plan?.reasons ?? []).map((reason) => <li key={reason}>{reason}</li>)}
-          </ul>
-        )}
-        {errors.map((error) => (
-          <p key={error} className="rounded-lg border border-bad/30 bg-bad/10 px-3 py-2 text-sm text-bad">{error}</p>
-        ))}
-        <div className="mb-3 max-w-xs">
-          <EncodeNodeSelect
-            nodes={nodes}
-            value={encodeNodeId}
-            defaultNodeId={defaultNodeId}
-            need={videoMode === "copy" ? "copy" : codec === "av1" ? "av1" : "hevc"}
-            disabled={locked}
-            onChange={setEncodeNodeId}
-          />
-        </div>
-        <button
-          className="btn"
-          type="button"
-          disabled={!queueReady}
-          onClick={() => void api.queueCustom(id, draft, false, encodeNodeId || undefined, repairId || undefined).then(() => setMsg("Custom plan queued.")).catch((e: Error) => setMsg(e.message))}
-        >
-          Queue this plan
-        </button>
-        <Tip label="Queue this plan">Queue stays off until the plan differs from the source. Queue this plan can remux a copy that writes a language tag. Keep then replaces the library file. A sidecar waits in Review until you Keep it.</Tip>
-        {onlyWrongLanguage && (
-          <button
-            className="btn-secondary"
-            type="button"
-            onClick={() => {
-              if (!window.confirm(`This removes the current file from the library and asks ${arrName} to search again.`)) return;
-              void requestReplacement(id, "search-preferred")
-                .then(() => setMsg(`${arrName} will search for a preferred-language copy.`))
-                .catch((e: Error) => setMsg(e.message));
-            }}
-          >
-            {`Ask ${arrName} to search for a preferred-language copy`}
-          </button>
-        )}
-        {(report?.doviProfile === 5 || (report?.hdr === "dolby_vision" && report?.doviCompatId === 0)) && (
-          <button
-            className="btn-secondary"
-            type="button"
-            onClick={() => {
-              if (!window.confirm(`This is Dolby Vision Profile 5. ${arrName} will remove the current file and search for an HDR10 or Dolby Vision Profile 8 release.`)) return;
-              void requestReplacement(id, "search-preferred")
-                .then(() => setMsg(`${arrName} will search for a different release.`))
-                .catch((e: Error) => setMsg(e.message));
-            }}
-          >
-            {`Ask ${arrName} to search for a different release`}
-          </button>
-        )}
-        <button
-          className="btn-secondary"
-          type="button"
-          onClick={() => {
-            if (!window.confirm(replaceSearchConfirm(arrName, item.sharedFileLabel))) return;
-            void requestReplacement(id, "replace-search")
-              .then(() => navigate(item.type === "movie" ? "/movies" : "/series"))
-              .catch((e: Error) => setMsg(e.message));
-          }}
-        >
-          {`Ask ${arrName} to replace this file`}
-        </button>
-        <Tip label="Replace this file">{`Asks ${arrName} to delete the current copy and search for another.`}</Tip>
-        <button
-          className="btn-secondary danger"
-          type="button"
-          onClick={() => {
-            const kind = item.type === "episode" ? "series" : "movie";
-            const title = item.type === "episode" ? (item.showTitle || item.displayTitle) : item.displayTitle;
-            if (!window.confirm(untrackConfirm(arrName, title, kind))) return;
-            void api.untrackItem(id)
-              .then(() => navigate(item.type === "movie" ? "/movies" : "/series"))
-              .catch((e: Error) => setMsg(e.message));
-          }}
-        >
-          {`Remove this ${item.type === "episode" ? "series" : "movie"} from ${arrName}`}
-        </button>
-        <Tip label={`Remove from ${arrName}`}>{`Deletes the files and drops the movie or series from ${arrName}.`}</Tip>
-      </Section>
-      {msg && <p className="ok text-sm">{msg}</p>}
+      </fieldset>
     </section>
   );
 }
@@ -676,47 +358,17 @@ export function TitlePage() {
 export function PlaybackTitleSummary({ playback }: { playback: PlaybackTitleSummary | null }) {
   if (!playback || (playback.observations.length === 0 && !playback.afterKeep.sentence)) return null;
   return (
-    <section className="glass space-y-3 p-5">
-      <h2 className="text-sm font-semibold tracking-wide text-ink">Playback</h2>
-      {playback.afterKeep.sentence && <p className="m-0 text-sm text-ink">{playback.afterKeep.sentence}</p>}
-      {playback.observations.length > 0 && (
-        <ul className="space-y-1 text-sm text-muted">
-          {playback.observations.slice(0, 5).map((row) => (
-            <li key={row.id}>{row.deviceLabel}: {row.summary}</li>
-          ))}
-        </ul>
-      )}
-      <Link className="btn-secondary inline-flex min-h-11 items-center" to="/playback?view=observations">All playback observations</Link>
-    </section>
-  );
-}
-
-function Section({ title, help, children }: { title: string; help?: string; children: ReactNode }) {
-  return (
-    <section className="glass space-y-3 p-5">
-      <h2 className="flex items-center gap-1 text-sm font-semibold tracking-wide text-ink">
-        {title}
-        {help ? <Tip label={title}>{help}</Tip> : null}
-      </h2>
-      {children}
-    </section>
-  );
-}
-
-function parseAudioAction(value: string): AudioAction {
-  if (value === "keep" || value === "remove" || value === "replace_aac" || value === "replace_downmix" || value === "add_downmix") {
-    return value;
-  }
-  return "keep";
-}
-
-function ModeChoice({ name, checked, onChange, label }: { name: string; checked: boolean; onChange: () => void; label: string }) {
-  return (
-    <label className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-sm transition-colors ${
-      checked ? "border-brand-200 bg-brand-50 text-brand-500 dark:border-brand-500/30 dark:bg-brand-500/10 dark:text-brand-400" : "border-gray-200 bg-white text-gray-700 hover:bg-gray-50 dark:border-gray-800 dark:bg-white/[0.03] dark:text-gray-300"
-    }`}>
-      <input className="accent-accent" type="radio" name={name} checked={checked} onChange={onChange} />
-      {label}
-    </label>
+    <details className="file-panel file-playback">
+      <summary>{Icons.chevron()}Playback</summary>
+      {playback.afterKeep.sentence && <p>{playback.afterKeep.sentence}</p>}
+      <ul>
+        {playback.observations.slice(0, 5).map((row) => (
+          <li key={row.id}>
+            <strong>{row.deviceLabel}</strong> · {row.summary}
+          </li>
+        ))}
+      </ul>
+      <Link to="/playback?view=observations">All playback observations</Link>
+    </details>
   );
 }

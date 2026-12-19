@@ -22,7 +22,7 @@ import {
   trimUrl,
 } from "./arr.ts";
 import { buildSuggestion } from "./suggest.ts";
-import { deleteArrFileAndSearch, deleteArrTrackedTitle, searchAfterRemoval } from "./arr-search.ts";
+import { deleteArrFileAndSearch, deleteArrTrackedTitle, isArrSearchOnly, searchAfterRemoval } from "./arr-search.ts";
 import { displayTitle } from "./titles.ts";
 import { AlertService, readAlertUpdate, type AlertUpdate } from "./alerts.ts";
 import { JobService } from "./jobs.ts";
@@ -1653,7 +1653,7 @@ export function createApp(opts: AppOptions) {
     if (raw !== null && raw !== "" && !target) return c.json({ error: "Encode target must be HEVC, AV1, or house default." }, 400);
     store.setItemVideoTarget(item.id, target);
     recomputeSuggestion(item.id);
-    return c.json({ ok: true, item: library.item(item.id, true)!, ...store.movieHealth() });
+    return c.json({ ok: true, item: titleDetails(item.id), ...store.movieHealth() });
   });
 
   app.post("/api/library/series/:instanceId/:seriesId/video-target", async (c) => {
@@ -1688,13 +1688,30 @@ export function createApp(opts: AppOptions) {
     return c.json({ ok: true, audioMix: mix, ...store.seriesHealth(instanceId, seriesId) });
   });
 
+  // Use the same plan as enqueue. A stereo replacement, for example, is not a separate removal and addition.
+  function titleDetails(id: string) {
+    const detail = library.item(id, true);
+    if (!detail) return undefined;
+    const mode = store.getSettings().writeMode;
+    const suggestion = detail.suggestion && store.getSuggestion(detail.suggestion.id);
+    const review = store.pendingReviewForItem(id) ?? store.pendingReviewForPath(detail.path, detail.instanceId);
+    const job = review ? store.getJob(review.jobId) : store.activeJobForItem(id) ?? store.activeJobForPath(detail.path, detail.instanceId);
+    const destination = review ? "review" : job ? "queue" : null;
+    const queuedPlan = job && isExecutablePlan(job.plan)
+      ? { ...job.plan, approvedInput: undefined, writeMode: job.status === "running" || review ? job.writeMode : effectiveWriteMode(job.plan, mode) }
+      : null;
+    return {
+      ...detail,
+      videoTarget: store.videoTargetForItem(detail),
+      existingWork: destination ? { destination, status: review?.status ?? job?.status, plan: queuedPlan } : null,
+      suggestedPlan: !destination && suggestion && !isArrSearchOnly(suggestion.actions) ? planFromSuggestion(suggestion, mode) : null,
+    };
+  }
+
   app.get("/api/library/items/:id", async (c) => {
     const item = store.getItem(c.req.param("id"));
     if (!item) return c.json({ error: "That title is not in the library." }, 404);
-    const presented = library.item(item.id, true);
-    const detail = presented && item.type === "episode"
-      ? { ...presented, videoTarget: store.videoTargetForItem(item) }
-      : presented;
+    const detail = titleDetails(item.id);
     const links = await collectTitleLinks({
       item,
       instance: store.getInstance(item.instanceId),
@@ -1954,7 +1971,7 @@ export function createApp(opts: AppOptions) {
       ok: true,
       language,
       languageName: languageDisplayName(language),
-      item: library.item(item.id, true),
+      item: titleDetails(item.id),
     });
   });
 
@@ -2033,7 +2050,7 @@ export function createApp(opts: AppOptions) {
       ok: true,
       language,
       languageName: languageDisplayName(language),
-      item: library.item(item.id, true),
+      item: titleDetails(item.id),
     });
   });
 

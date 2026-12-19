@@ -1,4 +1,5 @@
 import { StageTimer, type StageTimes } from "./stage-timing.ts";
+import { convertsToSubRip } from "../subtitle-output.ts";
 import { isExecutablePlan } from "./execution-input.ts";
 export { isExecutablePlan } from "./execution-input.ts";
 import { randomUUID } from "node:crypto";
@@ -589,7 +590,7 @@ export function extraTrackArgs(req: OptimizeRequest, plan: ExecutablePlan, workD
   for (const op of plan.subtitles) {
     if (!mux || op.op !== "keep") continue;
     const track = req.report.subtitles.find((item) => item.index === op.index);
-    if (!track || !/mov_text|eia_608|eia_708|webvtt/i.test(track.codec)) continue;
+    if (!track || !convertsToSubRip(track.codec)) continue;
     const path = join(workDir, `subtitle-${subtitleExtras.length}.srt`);
     args.push("-map", `0:${op.index}`, "-c:s", "srt", path);
     subtitleExtras.push({ path, language: op.language || track.language || "und", index: op.index });
@@ -1156,7 +1157,7 @@ export function isTextSubtitleCodec(codec: string): boolean {
 }
 
 export function subtitleEncodeArgs(report: InspectionReport): string[] {
-  const converts = report.subtitles.map((track) => /mov_text|eia_608|eia_708|webvtt/i.test(track.codec));
+  const converts = report.subtitles.map((track) => convertsToSubRip(track.codec));
   if (converts.length === 0 || converts.every((convert) => !convert)) return ["-c:s", "copy"];
   if (converts.every(Boolean)) return ["-c:s", "srt"];
   return converts.flatMap((convert, index) => ["-c:s:" + String(index), convert ? "srt" : "copy"]);

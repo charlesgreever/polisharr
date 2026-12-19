@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import { App } from "./App";
 import { applyTheme, resolveTheme } from "./theme";
+import "@fontsource-variable/geist";
 import "./index.css";
 import "./lists.css";
 import "./decisions.css";

@@ -39,7 +39,7 @@ export function historyUrl({ from, until }: HistoryRange, outcome?: keyof Activi
 const units = ["B", "KB", "MB", "GB", "TB", "PB"];
 
 function storageUnit(bytes: number) {
-  return Math.min(units.length - 1, Math.max(0, Math.floor(Math.log2(Math.max(bytes, 1)) / 10)));
+  return Math.min(units.length - 1, Math.max(0, Math.floor(Math.log2(Math.max(Math.abs(bytes), 1)) / 10)));
 }
 
 export function storage(bytes: number): string {
@@ -49,7 +49,13 @@ export function storage(bytes: number): string {
   return amount.toLocaleString(undefined, { maximumFractionDigits: power < 3 ? 0 : 2 }) + " " + units[power];
 }
 
-export function chartScale(max: number, metric: Metric) {
+export function storageChange(bytes: number): string {
+  return storage(Math.abs(bytes)) + (bytes < 0 ? " added" : " saved");
+}
+
+export function chartScale(peak: number, metric: Metric, minimum = 0) {
+  const signed = minimum < 0;
+  const max = signed ? Math.max(peak, -minimum) * 2 : peak;
   const power = metric === "files" ? 0 : storageUnit(max);
   const divisor = 1024 ** power;
   const step = Math.max(max / divisor / 4, metric === "files" || !power ? 1 : 0.01);
@@ -57,8 +63,9 @@ export function chartScale(max: number, metric: Metric) {
   const nice = [1, 2, 2.5, 5, 10].find((n) => n * magnitude >= step && (power > 0 || Number.isInteger(n * magnitude))) ?? 10;
   const tick = magnitude * nice;
   return {
-    ceiling: divisor * tick * 4,
-    labels: [4, 3, 2, 1, 0].map((i) =>
+    ceiling: divisor * tick * (signed ? 2 : 4),
+    floor: signed ? -divisor * tick * 2 : 0,
+    labels: (signed ? [2, 1, 0, -1, -2] : [4, 3, 2, 1, 0]).map((i) =>
       (i * tick).toLocaleString() + (metric === "bytesSaved" && i ? " " + units[power] : "")),
   };
 }

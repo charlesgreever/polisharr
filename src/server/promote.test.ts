@@ -23,7 +23,7 @@ describe("promotion", () => {
     const output = join(review, "movie-job.mkv");
     writeFileSync(original, "ORIGINAL-BYTES");
     writeFileSync(output, "NEW-SIDECAR-BYTES");
-    const method = await replaceLibraryFile(output, original);
+    const { method } = await replaceLibraryFile(output, original);
     expect(method).toBe("rename");
     expect(readFileSync(original, "utf8")).toBe("NEW-SIDECAR-BYTES");
     expect(existsSync(output)).toBe(false);
@@ -216,4 +216,35 @@ describe("promotion", () => {
     const plex = requests.find((request) => request.url.includes("plex"));
     expect(plex).toEqual({ url: "http://plex:32400/library/sections/all/refresh", token: "plex-secret" });
   });
+});
+
+it("preserves both library editions when an MP4 conversion would overwrite an existing MKV", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "polisharr-editions-"));
+  const mp4 = join(dir, "Film.mp4");
+  const mkv = join(dir, "Film.mkv");
+  const finished = join(dir, "finished.mkv");
+  writeFileSync(mp4, "ORIGINAL");
+  writeFileSync(mkv, "OTHER EDITION");
+  writeFileSync(finished, "CONVERTED");
+
+  const result = await replaceLibraryFile(finished, mkv, mp4).then(() => "replaced", () => "refused");
+  expect(readFileSync(mkv, "utf8")).toBe("OTHER EDITION");
+  expect(readFileSync(mp4, "utf8")).toBe("ORIGINAL");
+  expect(readFileSync(finished, "utf8")).toBe("CONVERTED");
+  expect(result).toBe("refused");
+});
+
+it("leaves an upgraded MP4 alone if it changes while Keep checks the destination", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "polisharr-upgrade-"));
+  const mp4 = join(dir, "Film.mp4");
+  const mkv = join(dir, "Film.mkv");
+  const finished = join(dir, "finished.mkv");
+  writeFileSync(mp4, "ORIGINAL");
+  writeFileSync(finished, "CONVERTED");
+  const pending = replaceLibraryFile(finished, mkv, mp4);
+  writeFileSync(mp4, "NEW EDITION");
+  await expect(pending).rejects.toThrow(/changed/i);
+  expect(readFileSync(mp4, "utf8")).toBe("NEW EDITION");
+  expect(readFileSync(finished, "utf8")).toBe("CONVERTED");
+  expect(existsSync(mkv)).toBe(false);
 });

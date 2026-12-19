@@ -8,13 +8,15 @@ import {
   PREVIEW_TIMEOUT_MS,
   nodeCanPreview,
   parseRemotePreviewDocument,
+  parseRemoteJobDocument,
   type ClusterHello,
   type PreviewCapability,
   type RemoteJobDocument,
   type RemotePreviewDocument,
 } from "./cluster.ts";
-import type { HardwareInfo, InspectionReport } from "./types.ts";
-import { CancelledError, isExecutablePlan, removePreviewPairDir, removeReviewArtifact, resolvePlan, type Optimizer } from "./optimize.ts";
+import type { HardwareInfo } from "./types.ts";
+import { CancelledError, removePreviewPairDir, removeReviewArtifact, type Optimizer } from "./optimize.ts";
+import { UNSAFE_COPY } from "./review-files.ts";
 import type { PreviewRenderer } from "./review-previews.ts";
 
 export type WorkerJoinStatus = "misconfigured" | "connecting" | "connected" | "unreachable" | "rejected";
@@ -210,9 +212,18 @@ export class WorkerLoop {
     });
     if (!claimed.ok || !Array.isArray(claimed.data.jobs)) return;
     for (const raw of claimed.data.jobs) {
-      const job = raw as RemoteJobDocument;
-      if (!job || typeof job.id !== "string" || typeof job.leaseToken !== "string") continue;
-      if ((job as { kind?: unknown }).kind === "preview") continue;
+      if (raw?.kind === "preview") continue;
+      const job = parseRemoteJobDocument(raw, this.opts.nodeId);
+      if (!job) {
+        const identity = claimIdentity(raw);
+        if (identity) {
+          await this.postJson(`/api/cluster/jobs/${identity.id}/fail`, {
+            leaseToken: identity.leaseToken,
+            error: "The worker received an invalid encode job. Check that both nodes run the same version.",
+          });
+        }
+        continue;
+      }
       if (this.inflight.has(job.id) || this.previewInflight.has(job.id)) continue;
       this.inflight.set(job.id, { cancelled: false, sidecarPath: null, leaseToken: job.leaseToken });
       void this.runJob(job);
@@ -233,7 +244,7 @@ export class WorkerLoop {
     for (const raw of claimed.data.previews) {
       const parsed = parseRemotePreviewDocument(raw);
       if (!parsed.ok) {
-        const identity = previewClaimIdentity(raw);
+        const identity = claimIdentity(raw);
         if (identity) {
           await this.postJson(`/api/cluster/previews/${identity.id}/fail`, {
             leaseToken: identity.leaseToken,
@@ -266,7 +277,6 @@ export class WorkerLoop {
     if (!slot) return;
     try {
       const hardware = await this.opts.hardware();
-      const plan = isExecutablePlan(job.plan) ? resolvePlan(job.plan, job.writeMode) : undefined;
       const progress = async (payload: Record<string, unknown>) => {
         const response = await this.postJson(`/api/cluster/jobs/${job.id}/progress`, {
           leaseToken: slot.leaseToken, ...payload,
@@ -277,8 +287,8 @@ export class WorkerLoop {
         sourcePath: job.sourcePath,
         otherNodeBytes: job.otherNodeBytes,
         reviewDir: job.reviewDir,
-        plan,
-        report: job.report as InspectionReport,
+        plan: job.plan,
+        report: job.report,
         target: job.target,
         backend: hardware.backend,
         vaapiDevice: hardware.vaapiDevice,
@@ -288,24 +298,26 @@ export class WorkerLoop {
         mkvmerge: tools.mkvmerge,
         conservative: job.conservative,
         jobId: job.id,
+        outputPath: job.outputPath,
         nodeId: this.opts.nodeId,
         onPhase: (phase, fraction) => void progress({ phase, progress: fraction }),
         onLog: (text) => void progress({ log: text }),
         isCancelled: () => Boolean(this.inflight.get(job.id)?.cancelled),
       });
-      slot.sidecarPath = result.sidecarPath;
+      if (result.sidecarPath !== job.outputPath) throw new Error(UNSAFE_COPY);
+      slot.sidecarPath = job.outputPath;
       if (slot.cancelled || this.inflight.get(job.id)?.cancelled) {
-        await removeReviewArtifact(result.sidecarPath);
+        await removeReviewArtifact(job.outputPath);
         return;
       }
       for (let retry = 0; retry < 3; retry++) {
         const done = await this.postJson(`/api/cluster/jobs/${job.id}/complete`, {
           leaseToken: slot.leaseToken,
-          sidecarPath: result.sidecarPath,
+          sidecarPath: job.outputPath,
           output: { ...result.output, videoEncoded: result.videoEncoded, stageMs: result.stageMs },
         });
         if (done.ok) break;
-        if (done.status === 409) await removeReviewArtifact(result.sidecarPath);
+        if (done.status === 409) await removeReviewArtifact(job.outputPath);
         if (done.status > 0 && done.status < 500) break;
         if (retry < 2) await new Promise((resolve) => setTimeout(resolve, 250 * (retry + 1)));
       }
@@ -488,13 +500,13 @@ export class WorkerLoop {
   }
 }
 
-function previewClaimIdentity(value: unknown): { id: string; leaseToken: string } | null {
+function claimIdentity(value: unknown): { id: string; leaseToken: string } | null {
   const raw = value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
   const id = typeof raw.id === "string" ? raw.id.trim() : "";
   const leaseToken = typeof raw.leaseToken === "string" ? raw.leaseToken.trim() : "";
-  if (!id || !leaseToken) return null;
+  if (!/^[a-zA-Z0-9_-]+$/.test(id) || !leaseToken) return null;
   return { id, leaseToken };
 }
 

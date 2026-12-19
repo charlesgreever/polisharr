@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { resolve, sep } from "node:path";
 import {
   fetchJson,
   parseRadarrMovies,
@@ -52,10 +52,11 @@ export class LibrarySync {
     const event = parseArrWebhook(payload);
     if (!event.syncsLibrary) return Promise.resolve({ ok: true, errors: [] });
     if (this.inFlight) return this.refresh();
-    return this.performTargetedRefresh(event).then((hit) => {
-      if (hit) {
-        this.inspectAfterSync();
-        return { ok: true as const, errors: [] };
+    const errors: string[] = [];
+    return this.performTargetedRefresh(event, errors).then((hit) => {
+      if (hit || errors.length) {
+        if (hit) this.inspectAfterSync();
+        return { ok: true as const, errors };
       }
       return this.refresh();
     });
@@ -89,19 +90,21 @@ export class LibrarySync {
     });
   }
 
-  private async performTargetedRefresh(event: { movieId: number | null; seriesId: number | null }): Promise<boolean> {
-    if (event.movieId != null && (await this.refreshRadarrMovie(event.movieId))) return true;
-    if (event.seriesId != null && (await this.refreshSonarrSeries(event.seriesId))) return true;
+  private async performTargetedRefresh(event: { movieId: number | null; seriesId: number | null }, errors: string[]): Promise<boolean> {
+    if (event.movieId != null && (await this.refreshRadarrMovie(event.movieId, errors))) return true;
+    if (event.seriesId != null && (await this.refreshSonarrSeries(event.seriesId, errors))) return true;
     return false;
   }
 
-  private async refreshRadarrMovie(movieId: number): Promise<boolean> {
+  private async refreshRadarrMovie(movieId: number, errors: string[]): Promise<boolean> {
     let found = false;
     for (const instance of this.options.store.listInstances()) {
       if (!instance.enabled || instance.kind !== "radarr" || !instance.secret) continue;
       try {
+        const key = this.options.decrypt(instance.secret);
+        if (!await this.reviewFolderAllowed(instance, key, errors)) continue;
         const raw = await fetchJson(
-          { url: instance.url, apiKey: this.options.decrypt(instance.secret) },
+          { url: instance.url, apiKey: key },
           `/api/v3/movie/${movieId}`,
           this.options.fetch,
         );
@@ -116,12 +119,13 @@ export class LibrarySync {
     return found;
   }
 
-  private async refreshSonarrSeries(seriesId: number): Promise<boolean> {
+  private async refreshSonarrSeries(seriesId: number, errors: string[]): Promise<boolean> {
     let found = false;
     for (const instance of this.options.store.listInstances()) {
       if (!instance.enabled || instance.kind !== "sonarr" || !instance.secret) continue;
       try {
         const auth = { url: instance.url, apiKey: this.options.decrypt(instance.secret) };
+        if (!await this.reviewFolderAllowed(instance, auth.apiKey, errors)) continue;
         const rawShow = await fetchJson(auth, `/api/v3/series/${seriesId}`, this.options.fetch);
         const show = parseSonarrSeries(Array.isArray(rawShow) ? rawShow : [rawShow])[0];
         if (!show) continue;
@@ -143,13 +147,22 @@ export class LibrarySync {
     return found;
   }
 
-  private async refreshInstance(instance: StoredInstance, key: string, errors: string[]): Promise<void> {
+  private async reviewFolderAllowed(instance: StoredInstance, key: string, errors: string[]): Promise<boolean> {
     const roots = await this.refreshRoots(instance, key);
     const reviewPath = this.options.store.getSettings().reviewPath;
-    if (reviewPath && roots.some((root) => pathsOverlap(reviewPath, root))) {
-      errors.push(`${instance.name}: The review folder overlaps this Arr library.`);
-      return;
+    if (reviewPath && roots === null) {
+      errors.push(instance.name + " could not list its library folders. Check the connection before importing files.");
+      return false;
     }
+    if (unsafeReviewPath(reviewPath, roots ?? [])) {
+      errors.push(`${instance.name}: The review folder overlaps this Arr library.`);
+      return false;
+    }
+    return true;
+  }
+
+  private async refreshInstance(instance: StoredInstance, key: string, errors: string[]): Promise<void> {
+    if (!await this.reviewFolderAllowed(instance, key, errors)) return;
     if (instance.kind === "radarr") {
       const movies = parseRadarrMovies(await fetchJson({ url: instance.url, apiKey: key }, "/api/v3/movie", this.options.fetch));
       const ids: string[] = [];
@@ -212,7 +225,7 @@ export class LibrarySync {
     return id;
   }
 
-  private async refreshRoots(instance: StoredInstance, key: string): Promise<string[]> {
+  private async refreshRoots(instance: StoredInstance, key: string): Promise<string[] | null> {
     try {
       const roots = parseRootFolders(
         await fetchJson({ url: instance.url, apiKey: key }, "/api/v3/rootfolder", this.options.fetch),
@@ -220,13 +233,18 @@ export class LibrarySync {
       this.options.store.replaceLibraryRoots(instance.id, roots);
       return roots;
     } catch {
-      return this.options.store.listLibraryRoots(instance.id);
+      return null;
     }
   }
+}
+
+export function unsafeReviewPath(reviewPath: string, libraryRoots: string[]): boolean {
+  return Boolean(reviewPath) && libraryRoots.some((path) => path.length > 0 && pathsOverlap(reviewPath, path));
 }
 
 export function pathsOverlap(left: string, right: string): boolean {
   const a = resolve(left);
   const b = resolve(right);
-  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+  const parent = (path: string) => path.endsWith(sep) ? path : path + sep;
+  return parent(a).startsWith(parent(b)) || parent(b).startsWith(parent(a));
 }

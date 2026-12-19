@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { readFileRevision } from "./file-revision.ts";
 import { JobService, SHARED_FILE_BUSY } from "./jobs.ts";
 import { createLibraryReadModel } from "./library-read-model.ts";
 import { PLAYBACK_ALLOWED } from "./playback-policy.ts";
@@ -340,6 +341,7 @@ function reviewRow(
     flagReason: null,
     sourcePath,
     sidecarPath,
+    sidecarRevision: readFileRevision(sidecarPath),
     source: { codec: "h264", quality: "HD", sizeBytes: sourceBytes, sizePerHourGb: 1, durationSec: 60, tracks: "" },
     sidecar: { codec: "hevc", quality: "HD", sizeBytes: sidecarBytes, sizePerHourGb: 0.5, durationSec: 60, tracks: "" },
     error: null,

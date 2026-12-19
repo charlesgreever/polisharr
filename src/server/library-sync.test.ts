@@ -170,3 +170,31 @@ describe("LibrarySync", () => {
     }
   });
 });
+
+it.each([
+  { cached: false, root: "/media" },
+  { cached: true, root: "/media" },
+  { cached: false, root: "/" },
+  { cached: false, root: null },
+])("blocks unsafe or unverified Review folders on Download ($root, cached $cached)", async ({ cached, root }) => {
+  const store = new Store(":memory:");
+  store.upsertInstance({ kind: "radarr", name: "Radarr", url: "http://radarr", secret: "packed", enabled: true });
+  store.saveSettings({ ...store.getSettings(), reviewPath: "/media/review" });
+  const sync = new LibrarySync({
+    store,
+    decrypt: () => "test",
+    inspectPending: async () => undefined,
+    fetch: async (url) => {
+      if (String(url).endsWith("/rootfolder")) return root ? Response.json([{ path: root }]) : new Response(null, { status: 503 });
+      return Response.json({ id: 10, title: "Film", movieFile: { path: "/media/Film.mkv", size: 100 } });
+    },
+  });
+  try {
+    if (cached) expect((await sync.refresh()).errors).toHaveLength(1);
+    const result = await sync.notifyFromWebhook({ eventType: "Download", movie: { id: 10 } });
+    expect(store.listItems().map((item) => item.path)).toEqual([]);
+    expect(result.errors).toHaveLength(1);
+  } finally {
+    store.close();
+  }
+});

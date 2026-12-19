@@ -42,7 +42,7 @@ import type {
 } from "./types.ts";
 import { activityOutcomes, PLAYBACK_HISTORY_DAYS, PLAYBACK_HISTORY_MAX } from "./types.ts";
 import { suggestionWorkKey } from "./suggest.ts";
-import { isTrustedRevision, parseFileRevision } from "./file-revision.ts";
+import { isTrustedRevision, parseFileRevision, readFileRevision } from "./file-revision.ts";
 import { parseAudioMix, parseVideoTarget, type AudioMix } from "./types.ts";
 import { normalizeInspection } from "./inspect.ts";
 import { displayTitle, displayTitleForFile, titleSearchText, tokenize } from "./titles.ts";
@@ -324,6 +324,7 @@ export class Store {
     this.ensureColumn("jobs", "started_at", "INTEGER");
     this.ensureColumn("jobs", "dispatched_write_mode", "TEXT");
     this.ensureColumn("jobs", "source_revision", "TEXT");
+    this.ensureColumn("jobs", "review_path", "TEXT");
     this.ensureColumn("jobs", "finished_at", "INTEGER");
     this.db.exec(`
       UPDATE jobs SET finished_at = created_at WHERE finished_at IS NULL AND status IN ('succeeded','failed','cancelled');
@@ -339,6 +340,7 @@ export class Store {
     this.ensureColumn("reviews", "intent_requested_at", "INTEGER");
     this.ensureColumn("reviews", "source_revision", "TEXT");
     this.ensureColumn("reviews", "sidecar_revision", "TEXT");
+    this.ensureColumn("reviews", "copy_revision", "TEXT");
     this.ensureColumn("reviews", "wait_reason", "TEXT");
     this.ensureColumn("reviews", "mutation_started", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("nodes", "preview", "TEXT");
@@ -382,6 +384,12 @@ export class Store {
       );
     `);
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS search_retries (
+        item_id TEXT PRIMARY KEY,
+        instance_id TEXT NOT NULL,
+        arr_id INTEGER NOT NULL,
+        title TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS import_queue_waits (
         item_id TEXT PRIMARY KEY,
         ready_at INTEGER NOT NULL
@@ -431,7 +439,21 @@ export class Store {
       CREATE INDEX IF NOT EXISTS file_errors_item ON file_errors(item_id);
     `);
     this.migrateSeriesVideoTargets();
+    this.correctMeasuredGrowth();
     this.db.prepare("DELETE FROM settings WHERE key = 'github_token'").run();
+  }
+
+  private correctMeasuredGrowth(): void {
+    // Older releases clamped growth to zero. Missing measurements cannot establish the size change.
+    this.db.exec(`
+      UPDATE history
+      SET bytes_saved = json_extract(comparison, '$.before.sizeBytes') - json_extract(comparison, '$.after.sizeBytes')
+      WHERE outcome = 'kept' AND bytes_saved = 0 AND json_valid(comparison)
+        AND json_type(comparison, '$.before.sizeBytes') = 'integer'
+        AND json_type(comparison, '$.after.sizeBytes') = 'integer'
+        AND json_extract(comparison, '$.before.sizeBytes') > 0
+        AND json_extract(comparison, '$.after.sizeBytes') > json_extract(comparison, '$.before.sizeBytes')
+    `);
   }
 
   private backfillSearchText(): void {
@@ -489,7 +511,18 @@ export class Store {
   }
 
   saveSettings(next: Settings): void {
-    this.db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('app', ?)").run(JSON.stringify(next));
+    this.db.transaction(() => {
+      const previous = this.getSettings().reviewPath;
+      if (previous && previous !== next.reviewPath) {
+        // Older jobs predate folder capture. Remember the configured location before it changes.
+        this.db.prepare(
+          `UPDATE jobs SET review_path = ? WHERE review_path IS NULL
+           AND (status = 'running' OR id IN (SELECT job_id FROM reviews))`,
+        ).run(previous);
+      }
+      this.db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('app', ?)").run(JSON.stringify(next));
+      this.db.prepare("UPDATE nodes SET concurrency = ? WHERE id = ?").run(next.concurrency, this.localNodeId());
+    })();
   }
 
   userCount(): number {
@@ -624,6 +657,7 @@ export class Store {
         titleSlug: item.titleSlug ?? null,
         now,
       });
+    if (!previous) this.forgetSearchRetry(item.id);
     if (previous && (previous.path !== item.path || previous.sizeBytes !== item.sizeBytes)) {
       this.deleteInspection(item.id);
       this.saveSuggestion(item.id, null);
@@ -734,6 +768,20 @@ export class Store {
     this.clearFileErrorsForItem(id);
     if (item?.path) this.clearFileError(item.path);
     this.db.prepare("DELETE FROM library_items WHERE id = ?").run(id);
+  }
+
+  rememberSearchRetry(item: LibraryItem): void {
+    this.db.prepare("INSERT OR REPLACE INTO search_retries VALUES (?, ?, ?, ?)")
+      .run(item.id, item.instanceId, item.arrId, displayTitle(item));
+  }
+
+  searchRetry(id: string): { instanceId: string; arrId: number; title: string } | undefined {
+    return this.db.prepare("SELECT instance_id AS instanceId, arr_id AS arrId, title FROM search_retries WHERE item_id = ?")
+      .get(id) as { instanceId: string; arrId: number; title: string } | undefined;
+  }
+
+  forgetSearchRetry(id: string): void {
+    this.db.prepare("DELETE FROM search_retries WHERE item_id = ?").run(id);
   }
 
   deleteItemsForPath(path: string, instanceId: string): LibraryItem[] {
@@ -1029,14 +1077,19 @@ export class Store {
   }
 
   saveInspection(itemId: string, report: InspectionReport): void {
+    const inspectedRevision = report.inspectedRevision === undefined
+      ? readFileRevision(this.getItem(itemId)?.path ?? "")
+      : report.inspectedRevision;
     this.db
       .prepare("INSERT OR REPLACE INTO inspections (item_id, source_sig, report) VALUES (?, ?, ?)")
-      .run(itemId, report.sourceSig, JSON.stringify(report));
+      .run(itemId, report.sourceSig, JSON.stringify({ ...report, inspectedRevision }));
   }
 
   getInspection(itemId: string): InspectionReport | undefined {
     const row = this.db.prepare("SELECT report FROM inspections WHERE item_id = ?").get(itemId) as { report: string } | undefined;
-    return row ? normalizeInspection(JSON.parse(row.report) as Record<string, unknown>) : undefined;
+    if (!row) return undefined;
+    const raw = JSON.parse(row.report) as Record<string, unknown>;
+    return { ...normalizeInspection(raw), inspectedRevision: parseFileRevision(raw.inspectedRevision) };
   }
 
   getInspectionSig(itemId: string): string | undefined {
@@ -1318,6 +1371,13 @@ export class Store {
     return job.id;
   }
 
+  jobReviewPath(id: string): string {
+    const row = this.db.prepare("SELECT review_path FROM jobs WHERE id = ?").get(id);
+    return row && typeof row === "object" && "review_path" in row && typeof row.review_path === "string"
+      ? row.review_path
+      : this.getSettings().reviewPath;
+  }
+
   updateJob(id: string, patch: Partial<{
     status: JobStatus;
     phase: JobPhase;
@@ -1330,6 +1390,7 @@ export class Store {
     writeMode: "sidecar" | "direct";
     nodeId: string | null;
     startedAt: number | null;
+    reviewPath: string;
     dispatchedWriteMode: "sidecar" | "direct" | null;
     sourceRevision: PlaybackFileRevision | null;
     finishedAt: number | null;
@@ -1344,7 +1405,7 @@ export class Store {
       : patch.sourceRevision == null ? null : JSON.stringify(patch.sourceRevision);
     this.db
       .prepare(
-        "UPDATE jobs SET status=?, phase=?, progress=?, error=?, warning=?, run_now=?, position=?, write_mode=?, promote_error=?, node_id=?, started_at=?, dispatched_write_mode=?, source_revision=?, finished_at=? WHERE id=?",
+        "UPDATE jobs SET status=?, phase=?, progress=?, error=?, warning=?, run_now=?, position=?, write_mode=?, promote_error=?, node_id=?, started_at=?, dispatched_write_mode=?, source_revision=?, review_path=?, finished_at=? WHERE id=?",
       )
       .run(
         patch.status ?? current.status,
@@ -1360,6 +1421,7 @@ export class Store {
         patch.startedAt === undefined ? current.started_at : patch.startedAt,
         dispatched ?? null,
         sourceRevision ?? null,
+        patch.reviewPath ?? current.review_path ?? null,
         nextJobFinishedAt(patch.status ?? String(current.status), current, patch.finishedAt),
         id,
       );
@@ -1567,6 +1629,7 @@ export class Store {
       `UPDATE jobs SET status = 'running', phase = 'muxing', progress = 0.05, node_id = ?,
          started_at = COALESCE(started_at, ?)
        WHERE id = ? AND status = 'queued'
+         AND NOT EXISTS (SELECT 1 FROM reviews WHERE item_id = jobs.item_id)
          AND (assigned_node_id IS NULL OR assigned_node_id = '' OR assigned_node_id = ?)`,
     ).run(nodeId, now, id, nodeId);
     return result.changes === 1;
@@ -1583,12 +1646,14 @@ export class Store {
       const takePinned = this.db.prepare(
         `UPDATE jobs SET status = 'running', phase = 'muxing', progress = 0.05, error = NULL,
            node_id = ?, lease_until = ?, lease_token = ?, started_at = COALESCE(started_at, ?)
-         WHERE id = ? AND status = 'queued' AND assigned_node_id = ?`,
+         WHERE id = ? AND status = 'queued' AND assigned_node_id = ?
+           AND NOT EXISTS (SELECT 1 FROM reviews WHERE item_id = jobs.item_id)`,
       );
       const takePool = this.db.prepare(
         `UPDATE jobs SET status = 'running', phase = 'muxing', progress = 0.05, error = NULL,
            node_id = ?, lease_until = ?, lease_token = ?, started_at = COALESCE(started_at, ?)
-         WHERE id = ? AND status = 'queued' AND (assigned_node_id IS NULL OR assigned_node_id = '')`,
+         WHERE id = ? AND status = 'queued' AND (assigned_node_id IS NULL OR assigned_node_id = '')
+           AND NOT EXISTS (SELECT 1 FROM reviews WHERE item_id = jobs.item_id)`,
       );
       const takeOne = (id: string, stmt: typeof takePinned, assignedMatch?: string) => {
         const token = randomUUID();
@@ -1641,9 +1706,9 @@ export class Store {
     return { token: row.lease_token, until: row.lease_until, nodeId: row.node_id };
   }
 
-  leaseMatches(id: string, token: string): boolean {
+  leaseMatches(id: string, token: string, now: number): boolean {
     const lease = this.jobLease(id);
-    return Boolean(lease?.token && token && lease.token === token);
+    return Boolean(lease?.token && lease.token === token && lease.until != null && lease.until >= now);
   }
 
   renewNodeLeases(nodeId: string, jobIds: string[], until: number): void {
@@ -1950,9 +2015,18 @@ export class Store {
     return result.changes === 1;
   }
 
+  recordKeepCopy(id: string, revision: PlaybackFileRevision): void {
+    this.db.prepare("UPDATE reviews SET copy_revision = ? WHERE id = ?").run(JSON.stringify(revision), id);
+  }
+
+  keepCopyRevision(id: string): PlaybackFileRevision | null {
+    const row = this.db.prepare("SELECT copy_revision FROM reviews WHERE id = ?").get(id);
+    return row && typeof row === "object" && "copy_revision" in row ? parseFileRevision(row.copy_revision) : null;
+  }
+
   claimReplacementMutation(id: string): boolean {
     const result = this.db.prepare(
-      `UPDATE reviews SET status = 'keeping', mutation_started = 1, error = NULL
+      `UPDATE reviews SET status = 'keeping', mutation_started = 1, copy_revision = NULL, error = NULL
        WHERE id = ? AND mutation_started = 0 AND status IN ('waiting', 'keeping')`,
     ).run(id);
     return result.changes === 1;
@@ -3314,9 +3388,8 @@ const PENDING_INSPECTIONS = `
     OR (
       IFNULL(n.source_sig, '') != (i.path || '|' || i.size_bytes)
       AND (${MEDIA_PATTERNS.map(() => "lower(i.path) LIKE ?").join(" OR ")})
-      AND NOT EXISTS (SELECT 1 FROM file_errors e WHERE e.path = i.path AND ${currentFileErrorSql("e")})
     )
-  )`;
+  ) AND NOT EXISTS (SELECT 1 FROM file_errors e WHERE e.path = i.path AND ${currentFileErrorSql("e")})`;
 
 const JOB_ROW_COLUMNS = `
   id, item_id, suggestion_id, status, phase, progress, error, warning, run_now, position, plan, created_at,

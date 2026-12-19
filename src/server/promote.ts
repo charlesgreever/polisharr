@@ -1,16 +1,19 @@
-import { constants } from "node:fs";
-import { copyFile, link, access, rename, unlink } from "node:fs/promises";
+import { access, rename, unlink } from "node:fs/promises";
 import { extname } from "node:path";
 import { notifyPlayers } from "./notify.ts";
-import { placeFile, type PlaceMethod } from "./fs-copy.ts";
-import { removeReviewArtifact } from "./optimize.ts";
-import type { ArrKind, ExecutablePlan, LibraryItem, PlayerKind } from "./types.ts";
+import { placeFile, placeNewFile, type PlaceMethod } from "./fs-copy.ts";
+import { deleteMediaFile, removeAppleDouble } from "./optimize.ts";
+import { readFileRevision, revisionsMatch } from "./file-revision.ts";
+import { SOURCE_CHANGED } from "./review-recovery.ts";
+import { CHANGED_COPY } from "./review-files.ts";
+import type { ArrKind, ExecutablePlan, LibraryItem, PlaybackFileRevision, PlayerKind } from "./types.ts";
 
 export type PromoteInput = {
   item: LibraryItem;
   outputPath: string;
   sourceSize: number;
   outputSize: number;
+  recordCopy?: (revision: PlaybackFileRevision) => void;
   plan?: ExecutablePlan;
   decrypt: (packed: string) => string;
   fetch: typeof fetch;
@@ -61,54 +64,53 @@ export async function clearStagedBackup(destPath: string): Promise<void> {
   await unlink(stagedBackupPath(destPath)).catch(() => undefined);
 }
 
-function isMissing(error: unknown): boolean {
-  return Boolean(error && typeof error === "object" && "code" in error && error.code === "ENOENT");
+async function cleanupPlacedFile(path: string, expected: PlaybackFileRevision): Promise<string | null> {
+  const current = readFileRevision(path);
+  if (!revisionsMatch(expected, current)) {
+    return "Keep left a changed file in place at " + path + ".";
+  }
+  try {
+    await deleteMediaFile(path);
+    return null;
+  } catch {
+    return "Keep saved the new file but could not remove " + path + ".";
+  }
 }
 
-export async function replaceLibraryFile(outputPath: string, destPath: string, originalPath = destPath): Promise<PlaceMethod> {
-  // Move the original aside, then place the sidecar onto dest. Do not write dest.opt-new
-  // in the Arr library folder: a series refresh can pick that sibling up and the rename fails with ENOENT.
+export async function replaceLibraryFile(
+  outputPath: string,
+  destPath: string,
+  originalPath = destPath,
+  recordCopy?: PromoteInput["recordCopy"],
+): Promise<{ method: PlaceMethod; warning: string | null }> {
+  const source = readFileRevision(originalPath);
+  const output = readFileRevision(outputPath);
   const backup = stagedBackupPath(destPath);
   if (await pathExists(backup)) {
     throw new Error("A previous Keep is still being recovered for this library file.");
   }
+  if (!revisionsMatch(source, readFileRevision(originalPath))) throw new Error(SOURCE_CHANGED);
+  if (!revisionsMatch(output, readFileRevision(outputPath))) throw new Error(CHANGED_COPY);
   if (originalPath !== destPath) {
-    // An external library scan can create the destination between a check and a rename.
-    let method: PlaceMethod;
-    try {
-      await link(outputPath, destPath);
-      method = "link";
-    } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "EEXIST") {
-        throw new Error("A file already exists at the new library path. Both files are unchanged.");
-      }
-      await copyFile(outputPath, destPath, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
-      method = "copy";
-    }
-    await removeReviewArtifact(outputPath);
-    await removeReviewArtifact(originalPath);
-    return method;
+    const method = await placeNewFile(outputPath, destPath, recordCopy);
+    const originalWarning = await cleanupPlacedFile(originalPath, source);
+    const reviewWarning = await cleanupPlacedFile(outputPath, output);
+    return { method, warning: [originalWarning, reviewWarning].filter(Boolean).join(" ") || null };
   }
-  let destMoved = false;
-  try {
-    await rename(destPath, backup);
-    destMoved = true;
-  } catch (error) {
-    if (!isMissing(error)) throw error;
-  }
+  // A series refresh may import a staged sibling, so place the finished copy directly at its final path.
+  await rename(destPath, backup);
   let method: PlaceMethod = "copy";
   try {
     method = (await placeFile(outputPath, destPath)).method;
   } catch (error) {
-    if (destMoved) {
-      await rename(backup, destPath).catch(() => undefined);
-    }
+    await rename(backup, destPath);
     throw error;
   }
-  await unlink(backup).catch(() => undefined);
+  const backupWarning = await cleanupPlacedFile(backup, { ...source, canonicalPath: backup });
   await unlink(stagedNewPath(destPath)).catch(() => undefined);
-  if (outputPath !== destPath) await removeReviewArtifact(outputPath);
-  return method;
+  if (method === "rename") await removeAppleDouble(outputPath);
+  const reviewWarning = method === "rename" ? null : await cleanupPlacedFile(outputPath, output);
+  return { method, warning: [backupWarning, reviewWarning].filter(Boolean).join(" ") || null };
 }
 
 export function promotedPath(sourcePath: string, plan?: ExecutablePlan): string {
@@ -119,9 +121,9 @@ export function promotedPath(sourcePath: string, plan?: ExecutablePlan): string 
 
 export async function promote(input: PromoteInput): Promise<PromoteResult> {
   const destPath = promotedPath(input.item.path, input.plan);
-  let placeMethod: PlaceMethod | null = null;
+  let placement;
   try {
-    placeMethod = await replaceLibraryFile(input.outputPath, destPath, input.item.path);
+    placement = await replaceLibraryFile(input.outputPath, destPath, input.item.path, input.recordCopy);
   } catch (error) {
     return {
       replaced: false,
@@ -133,13 +135,13 @@ export async function promote(input: PromoteInput): Promise<PromoteResult> {
     };
   }
   const playerErrors = await notifyPlayers(input.players, input.fetch);
-  const warning = playerErrors.length ? playerErrors.join(" ") : null;
+  const warning = [placement.warning, ...playerErrors].filter(Boolean).join(" ") || null;
   return {
     replaced: true,
     destPath,
-    savedBytes: Math.max(0, input.sourceSize - input.outputSize),
+    savedBytes: input.sourceSize - input.outputSize,
     warning,
     error: null,
-    placeMethod,
+    placeMethod: placement.method,
   };
 }

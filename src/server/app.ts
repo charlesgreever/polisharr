@@ -22,7 +22,7 @@ import {
   trimUrl,
 } from "./arr.ts";
 import { buildSuggestion } from "./suggest.ts";
-import { deleteArrFileAndSearch, deleteArrTrackedTitle } from "./arr-search.ts";
+import { deleteArrFileAndSearch, deleteArrTrackedTitle, searchAfterRemoval } from "./arr-search.ts";
 import { displayTitle } from "./titles.ts";
 import { AlertService, readAlertUpdate, type AlertUpdate } from "./alerts.ts";
 import { JobService } from "./jobs.ts";
@@ -84,10 +84,11 @@ import { createInspectionRunner } from "./inspection-runner.ts";
 import { createLibraryReadModel } from "./library-read-model.ts";
 import { collectTitleLinks } from "./external-links.ts";
 import { autoLanguageIdEligible, identifyUnknownLanguages, languageIdAttemptKey, suggestionRewritesFile } from "./auto-language-id.ts";
-import { msUntilNewImportQueue, NEW_IMPORT_QUEUE_DELAY_MS } from "./auto-queue.ts";
+import { createImportScheduler } from "./auto-queue.ts";
 import { updateSettings } from "./settings.ts";
 import { describePlacement } from "./fs-copy.ts";
-import { LibrarySync, pathsOverlap } from "./library-sync.ts";
+import { bindPlanInput } from "./plan-input.ts";
+import { LibrarySync, unsafeReviewPath } from "./library-sync.ts";
 import { parseArrWebhook, presentedWebhookToken, webhookTokenMatches } from "./arr-webhook.ts";
 import { parseSuggestionFilters } from "./suggestion-filters.ts";
 import {
@@ -184,8 +185,6 @@ export type AppOptions = {
 export function createApp(opts: AppOptions) {
   const version = opts.version ?? readAppVersion();
   const store = opts.store ?? new Store(opts.env.dbPath);
-  const importQueueDelayMs = opts.importQueueDelayMs ?? NEW_IMPORT_QUEUE_DELAY_MS;
-  const importQueueTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const languageIdQueue: string[] = [];
   const languageIdGeneration = new Map<string, number>();
   const languageIdDone = new Map<string, Promise<void>>();
@@ -316,6 +315,9 @@ export function createApp(opts: AppOptions) {
   });
   jobs.attachPreviews(previews);
   const isWorker = opts.env.role === "worker";
+  const { scheduleAutomaticImport, stopImportQueues, resumeImportQueueWaits } = createImportScheduler({
+    store, jobs, isWorker, gateOptimize, delayMs: opts.importQueueDelayMs,
+  });
   if (!isWorker) {
     jobs.start();
     previews.start();
@@ -626,7 +628,7 @@ export function createApp(opts: AppOptions) {
       if (blocked) return { ok: false, error: blocked };
       const suggestion = store.openSuggestionForItem(itemId);
       if (!suggestion || suggestion.dismissed) return { ok: false, error: "There is no open suggestion to queue." };
-      const result = jobs.enqueue(suggestion.itemId, suggestion);
+      const result = jobs.enqueue(suggestion.itemId, suggestion, { writeMode: "sidecar" });
       if ("error" in result) return { ok: false, error: result.error };
       return { ok: true, jobId: result.id };
     },
@@ -1417,12 +1419,16 @@ export function createApp(opts: AppOptions) {
       }
       return;
     }
-    const locked = isExecutablePlan(job.plan) && job.plan.writeModeLocked === true;
-    store.replaceWaitingJobPlan(
-      job.id,
-      { ...planFromSuggestion(suggestion, job.writeMode), writeModeLocked: locked },
-      suggestion.warning,
-    );
+    const item = store.getItem(itemId);
+    if (!item) return;
+    const prior = isExecutablePlan(job.plan) ? job.plan : null;
+    const locked = prior?.writeModeLocked === true;
+    const updated = bindPlanInput({ ...planFromSuggestion(suggestion, job.writeMode), writeModeLocked: locked }, item, store.getInspection(itemId));
+    if (updated.approvedInput && prior?.approvedInput) {
+      updated.approvedInput.revision = prior.approvedInput.revision;
+      updated.approvedInput.listedBytes = prior.approvedInput.listedBytes;
+    }
+    store.replaceWaitingJobPlan(job.id, updated, suggestion.warning);
   }
 
   function identifiedLanguageSentence(before: InspectionReport, after: InspectionReport): string {
@@ -1440,55 +1446,6 @@ export function createApp(opts: AppOptions) {
       }
     }
     return parts.join(", ");
-  }
-
-  function clearImportQueueTimer(itemId: string): void {
-    const timer = importQueueTimers.get(itemId);
-    if (!timer) return;
-    clearTimeout(timer);
-    importQueueTimers.delete(itemId);
-  }
-
-  function stopImportQueues(): void {
-    for (const itemId of importQueueTimers.keys()) clearImportQueueTimer(itemId);
-  }
-
-  function scheduleAutomaticImport(itemId: string): void {
-    if (isWorker) return;
-    clearImportQueueTimer(itemId);
-    const item = store.getItem(itemId);
-    const suggestion = store.openSuggestionForItem(itemId) ?? null;
-    const settings = store.getSettings();
-    const wait = item
-      ? msUntilNewImportQueue({ settings, item, suggestion, now: Date.now(), delayMs: importQueueDelayMs })
-      : null;
-    if (wait === null || !item || !suggestion) {
-      store.deleteImportQueueWait(itemId);
-      return;
-    }
-    if (wait === 0) {
-      const mode = settings.queueNewImportWriteMode;
-      jobs.enqueue(itemId, suggestion, mode === "follow" ? { runNow: false } : { writeMode: mode, runNow: false });
-      store.deleteImportQueueWait(itemId);
-      return;
-    }
-    store.saveImportQueueWait(itemId, Date.now() + wait);
-    const timer = setTimeout(() => {
-      importQueueTimers.delete(itemId);
-      try {
-        scheduleAutomaticImport(itemId);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "";
-        // The wait can fire after a test closes the database.
-        if (!/not open/i.test(message)) throw error;
-      }
-    }, wait);
-    timer.unref?.();
-    importQueueTimers.set(itemId, timer);
-  }
-
-  function resumeImportQueueWaits(): void {
-    for (const row of store.listImportQueueWaits()) scheduleAutomaticImport(row.itemId);
   }
 
   function suggestionContext() {
@@ -1846,10 +1803,14 @@ export function createApp(opts: AppOptions) {
       arrId: item.arrId,
       episodeFileId: item.arrEpisodeFileId,
     }, httpFetch);
-    if (!result.ok) return c.json({ error: result.error }, 502);
-    const siblings = store.itemsForPath(item.path, item.instanceId);
+    if (!result.ok && !result.removed) return c.json({ error: result.error }, 502);
+    const siblings = store.deleteItemsForPath(item.path, item.instanceId);
+    if (!result.ok) {
+      store.rememberSearchRetry(item);
+      store.addHistory(item.id, "failed", 0, Date.now(), { title: displayTitle(item), error: result.error });
+      return c.json({ error: result.error, removed: true }, 502);
+    }
     for (const row of siblings) store.addHistory(row.id, "searched", 0, Date.now(), { title: displayTitle(row) });
-    store.deleteItemsForPath(item.path, item.instanceId);
     return c.json({ ok: true, ...store.movieHealth(), ...item.type === "episode" && item.arrSeriesId != null
       ? store.seriesHealth(item.instanceId, item.arrSeriesId)
       : {} });
@@ -1857,6 +1818,22 @@ export function createApp(opts: AppOptions) {
 
   app.post("/api/library/items/:id/search-preferred", replaceAndSearch);
   app.post("/api/library/items/:id/replace-search", replaceAndSearch);
+
+  app.post("/api/library/items/:id/retry-search", async (c) => {
+    const blocked = gateOptimize();
+    if (blocked) return c.json({ error: blocked }, 403);
+    if (!await confirmBody(c)) return c.json({ error: "Confirm the search retry." }, 400);
+    const id = c.req.param("id");
+    const retry = store.searchRetry(id);
+    if (!retry || store.getItem(id)) return c.json({ error: "This title no longer needs a search retry." }, 409);
+    const connection = arrConnection(retry);
+    if (!connection) return c.json({ error: "Reconnect Radarr or Sonarr to retry the search." }, 400);
+    const result = await searchAfterRemoval({ ...connection, arrId: retry.arrId }, httpFetch);
+    if (!result.ok) return c.json({ error: result.error }, 502);
+    store.forgetSearchRetry(id);
+    store.addHistory(id, "searched", 0, Date.now(), { title: retry.title });
+    return c.json({ ok: true });
+  });
 
   const untrackTitle = async (c: Context, itemId: string) => {
     const blocked = gateOptimize();
@@ -2617,19 +2594,21 @@ export function createApp(opts: AppOptions) {
   async function refreshLocalNode(): Promise<ClusterNode> {
     const id = store.localNodeId();
     const running = store.listJobs(["running"]).find((job) => job.nodeId === id);
+    const nodeHardware = await hardware();
+    const preview = await resolvePreviewCapability();
     const existing = store.getNode(id);
     const node: ClusterNode = {
       id,
       name: opts.env.nodeName || localHostname(),
       role: opts.env.role,
       lastSeen: clusterNow(),
-      hardware: await hardware(),
-      concurrency: existing?.concurrency ?? Math.max(1, store.getSettings().concurrency),
+      hardware: nodeHardware,
+      concurrency: Math.max(1, store.getSettings().concurrency),
       enabled: existing?.enabled ?? true,
       version,
       ffmpegVersion: opts.ffmpegVersion ?? "",
       currentJobId: running?.id ?? null,
-      preview: await resolvePreviewCapability(),
+      preview,
     };
     store.upsertNode(node);
     return node;
@@ -2806,10 +2785,6 @@ function localHostname(): string {
   } catch {
     return "polisharr";
   }
-}
-
-function unsafeReviewPath(reviewPath: string, libraryRoots: string[]): boolean {
-  return libraryRoots.some((path) => path.length > 0 && pathsOverlap(reviewPath, path));
 }
 
 function dirnameOf(path: string): string {

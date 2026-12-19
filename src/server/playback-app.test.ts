@@ -1,3 +1,4 @@
+import { cookie } from "./fixtures/http.ts";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,11 +7,6 @@ import { createApp } from "./app.ts";
 import { loadEnv } from "./env.ts";
 import { PLAYBACK_WAIT_FINISH, PLAYBACK_WAIT_STATUS } from "./playback-policy.ts";
 import type { HardwareInfo } from "./types.ts";
-
-function cookie(res: Response): string {
-  const raw = res.headers.get("set-cookie") ?? "";
-  return raw.split(";")[0] ?? "";
-}
 
 const hw: HardwareInfo = { backend: "cuda", cuda: true, vaapi: false, av1: false, reason: null };
 const apps: Array<{ store: { close: () => void }; app: { jobs: { stop: () => void }; stopNodePresence?: () => void; previews?: { stop: () => void }; workerLoop?: { stop: () => void }; playbackMonitor?: { stop: () => Promise<void> } } }> = [];

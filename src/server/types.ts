@@ -245,6 +245,7 @@ export type SubtitleTrack = {
 
 export type InspectionReport = {
   sourceSig: string;
+  inspectedRevision?: PlaybackFileRevision | null;
   sourceMethod: "ffprobe" | "iso_ffmpeg";
   listingState: "complete" | "iso_unlisted";
   durationSec: number;
@@ -563,6 +564,7 @@ export function keepWritesLanguage(op: AudioOp | SubtitleOp): boolean {
 }
 
 export type ExecutablePlan = {
+  approvedInput?: { revision: PlaybackFileRevision; listedBytes: number; tracks: string | null };
   origin: PlanOrigin;
   video: VideoIntent;
   audio: AudioOp[];
@@ -673,6 +675,7 @@ export type PlaybackConnectionSettings = {
 };
 
 export type PlaybackFileRevision = {
+  birthtimeMs?: number;
   canonicalPath: string;
   sizeBytes: number | null;
   mtimeMs: number | null;

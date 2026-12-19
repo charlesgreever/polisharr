@@ -1,3 +1,4 @@
+import { cookie } from "./fixtures/http.ts";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,11 +8,6 @@ import { PREVIEW_PROTOCOL_VERSION, PREVIEW_SDR_1080P_PROFILE } from "./cluster.t
 import { loadEnv } from "./env.ts";
 import { PLAYBACK_WAIT_FINISH } from "./playback-policy.ts";
 import type { HardwareInfo, InspectionReport } from "./types.ts";
-
-function cookie(res: Response): string {
-  const raw = res.headers.get("set-cookie") ?? "";
-  return raw.split(";")[0] ?? "";
-}
 
 const hw: HardwareInfo = { backend: "cuda", cuda: true, vaapi: false, av1: false, reason: null };
 const apps: Array<{
@@ -94,7 +90,9 @@ describe("merged diagnostics and Review clips", () => {
     const libraryDir = join(dir, "library");
     mkdirSync(libraryDir, { recursive: true });
     const sourcePath = join(libraryDir, "movie.mkv");
-    const sidecarPath = join(libraryDir, "sidecar.mkv");
+    const reviewPath = join(dir, "review");
+    mkdirSync(reviewPath, { recursive: true });
+    const sidecarPath = join(reviewPath, "sidecar.mkv");
     const otherPath = join(libraryDir, "other.mkv");
     writeFileSync(sourcePath, "ORIGINAL!");
     writeFileSync(sidecarPath, "SIDECAR!!!");
@@ -175,7 +173,6 @@ describe("merged diagnostics and Review clips", () => {
       sidecar: { codec: "hevc", quality: "HD", sizeBytes: 10, sizePerHourGb: 0.5, durationSec: 60, tracks: "1 audio / 0 subtitles" },
       error: null,
     });
-    const reviewPath = join(dir, "review");
     const settings = await created.app.request("/api/settings", {
       method: "PUT",
       headers,

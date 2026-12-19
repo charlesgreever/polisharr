@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cookie } from "./fixtures/http.ts";
+import { mkdirSync, mkdtempSync, readFileSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,11 +9,6 @@ import { parseFfprobe } from "./inspect.ts";
 import { isoListedFfmpeg } from "./fixtures/index.ts";
 import { NODE_STALE_MS, PREVIEW_PROTOCOL_VERSION, PREVIEW_SDR_1080P_PROFILE } from "./cluster.ts";
 import type { HardwareInfo } from "./types.ts";
-
-function cookie(res: Response): string {
-  const raw = res.headers.get("set-cookie") ?? "";
-  return raw.split(";")[0] ?? "";
-}
 
 async function readyToQueue(ctx: Awaited<ReturnType<typeof setup>>): Promise<{ cookie: string; "content-type": string }> {
   ctx.app.jobs.stop();
@@ -86,6 +82,20 @@ async function queuedItemIds(ctx: Awaited<ReturnType<typeof setup>>, headers: { 
   return body.items.map((item) => item.itemId);
 }
 
+function sparseMovie(path: string, bytes: number): string {
+  writeFileSync(path, "");
+  truncateSync(path, bytes);
+  return path;
+}
+
+function mountTestMovie(ctx: Awaited<ReturnType<typeof setup>>): void {
+  const movies = join(ctx.dir, "movies");
+  mkdirSync(movies);
+  const path = sparseMovie(join(movies, "movie.mkv"), ctx.movie.movieFile.size);
+  ctx.movie.path = path;
+  ctx.movie.movieFile.path = path;
+}
+
 async function setup(options: { importQueueDelayMs?: number; readable?: (path: string) => Promise<boolean> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "opt-"));
   const env = loadEnv({ CONFIG_DIR: dir, PORT: "7373" });
@@ -116,6 +126,7 @@ async function setup(options: { importQueueDelayMs?: number; readable?: (path: s
       };
     },
     fetch: (async (url: string) => {
+      if (String(url).endsWith("/rootfolder")) return Response.json([{ path: "/mnt/nas/movies" }]);
       if (String(url).includes("/movie")) return new Response(JSON.stringify([movie]));
       if (String(url).includes("system/status")) return new Response(JSON.stringify({ appName: "Radarr", version: "5" }));
       return new Response("{}", { status: 404 });
@@ -247,6 +258,19 @@ describe("public HTTP behavior", () => {
     expect(await (await request("finished")).json()).toMatchObject({
       queue: { counts: { ...counts, finished: 0, failed: 0 } }, total: 0, items: [],
     });
+  });
+
+  it("applies the saved Encode concurrency to the local node", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    const nodes = async () => (await ctx.app.app.request("/api/nodes", { headers })).json();
+    expect(await nodes()).toMatchObject({ nodes: [{ thisNode: true, concurrency: 1 }] });
+    const saved = await ctx.app.app.request("/api/settings", {
+      method: "PUT", headers, body: JSON.stringify({ concurrency: 3 }),
+    });
+    expect(await saved.json()).toMatchObject({ ok: true, settings: { concurrency: 3 } });
+    expect(await nodes()).toMatchObject({ nodes: [{ thisNode: true, concurrency: 3 }] });
   });
 
   it("rejects retired preset requests before they can queue a standard encode", async () => {
@@ -1142,6 +1166,7 @@ describe("public HTTP behavior", () => {
 
   it("follows a later Write finished files change for an unlocked automatic import", async () => {
     const ctx = await setup({ importQueueDelayMs: 0 });
+    mountTestMovie(ctx);
     apps.push(ctx);
     const setupRes = await ctx.app.app.request("/api/auth/setup", { method: "POST", body: JSON.stringify({ username: "ada", password: "secret12" }) });
     const headers = { cookie: cookie(setupRes), "content-type": "application/json" };
@@ -1195,6 +1220,7 @@ describe("public HTTP behavior", () => {
 
   it("keeps a queued sidecar import on sidecar after the import choice and Write finished files change", async () => {
     const ctx = await setup({ importQueueDelayMs: 0 });
+    mountTestMovie(ctx);
     apps.push(ctx);
     const setupRes = await ctx.app.app.request("/api/auth/setup", { method: "POST", body: JSON.stringify({ username: "ada", password: "secret12" }) });
     const headers = { cookie: cookie(setupRes), "content-type": "application/json" };
@@ -1237,6 +1263,25 @@ describe("public HTTP behavior", () => {
       body: JSON.stringify({ enabled: true }),
     });
     await vi.waitFor(() => expect(ctx.store.getJob(queued!.id)?.dispatchedWriteMode).toBe("sidecar"));
+  });
+
+  it("keeps a delayed import out of Queue after the last library connection is disabled", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await importQueueReady(ctx);
+    importQueueClock();
+    await ctx.app.app.request("/api/library/refresh", { method: "POST", headers });
+    await ctx.app.inspectPending();
+    expect(await queuedItemIds(ctx, headers)).toEqual([]);
+    const { id, kind, name, url } = ctx.store.listInstances()[0]!;
+    const disabled = await ctx.app.app.request("/api/integrations", {
+      method: "POST", headers, body: JSON.stringify({ id, kind, name, url, enabled: false }),
+    });
+    expect(disabled.status).toBe(200);
+    const status = await ctx.app.app.request("/api/ready");
+    expect(await status.json()).toMatchObject({ firstRun: { hasArr: false, complete: false } });
+    await vi.advanceTimersByTimeAsync(FIVE_MINUTES_MS);
+    expect(await queuedItemIds(ctx, headers)).toEqual([]);
   });
 
   it("waits five minutes after a new import before queueing it", async () => {
@@ -1525,6 +1570,7 @@ describe("public HTTP behavior", () => {
       fetch: (async (url, init) => {
         const text = String(url);
         calls.push(`${init?.method ?? "GET"} ${text}`);
+        if (text.endsWith("/rootfolder")) return Response.json([{ path: dir }]);
         if (text.endsWith("/api/v3/movie")) {
           return new Response(JSON.stringify([
             {
@@ -1615,7 +1661,7 @@ describe("public HTTP behavior", () => {
     const originalSize = 8_000_000_000;
     const keptSize = 4_000_000_000;
     const upgradeSize = 10_000_000_000;
-    writeFileSync(sourcePath, "ORIGINAL");
+    sparseMovie(sourcePath, originalSize);
     const movie = {
       id: 10,
       title: "Avatar",
@@ -1638,7 +1684,7 @@ describe("public HTTP behavior", () => {
         ],
       }),
       optimizer: async (req) => {
-        writeFileSync(sidecarPath, "PROMOTED");
+        sparseMovie(sidecarPath, keptSize);
         return {
           sidecarPath,
           output: { ...req.report, videoCodec: "hevc", sizeBytes: keptSize, sizePerHourGb: keptSize / 1024 ** 3 },
@@ -1727,6 +1773,7 @@ describe("public HTTP behavior", () => {
     const jobsAfterRename = (await (await created.app.request("/api/jobs", { headers })).json()) as { items: Array<{ status: string }> };
     expect(jobsAfterRename.items.filter((job) => job.status === "queued" || job.status === "held" || job.status === "running")).toEqual([]);
 
+    sparseMovie(movie.path, upgradeSize);
     movie.movieFile = { ...movie.movieFile, size: upgradeSize };
     movie.sizeOnDisk = upgradeSize;
     const upgraded = await created.app.request("/api/hooks/arr", {
@@ -2333,6 +2380,7 @@ describe("public HTTP behavior", () => {
         ],
       }),
       fetch: (async (url: string) => {
+        if (String(url).endsWith("/rootfolder")) return Response.json([{ path: "/mnt/nas/movies" }]);
         if (String(url).includes("/movie")) {
           return new Response(JSON.stringify([{
             id: 10,
@@ -2412,6 +2460,7 @@ describe("public HTTP behavior", () => {
         ],
       }),
       fetch: (async (url: string) => {
+        if (String(url).endsWith("/rootfolder")) return Response.json([{ path: "/mnt/nas/movies" }]);
         if (String(url).includes("/movie")) {
           return new Response(JSON.stringify([{
             id: 10,
@@ -2483,6 +2532,7 @@ describe("public HTTP behavior", () => {
         ],
       }),
       fetch: (async (url: string) => {
+        if (String(url).endsWith("/rootfolder")) return Response.json([{ path: "/mnt/nas/movies" }]);
         if (String(url).includes("/movie")) {
           return new Response(JSON.stringify([{
             id: 10,
@@ -3795,6 +3845,8 @@ describe("public HTTP behavior", () => {
 
   it("leases a job to the assigned worker and writes Review from a remote sidecar", async () => {
     const dir = mkdtempSync(join(tmpdir(), "opt-"));
+    mkdirSync(join(dir, "movies"));
+    const source = sparseMovie(join(dir, "movies", "movie.mkv"), 8_000_000_000);
     const env = loadEnv({
       CONFIG_DIR: dir,
       PORT: "7373",
@@ -3816,13 +3868,14 @@ describe("public HTTP behavior", () => {
         ],
       }),
       fetch: (async (url: string) => {
+        if (String(url).endsWith("/rootfolder")) return Response.json([{ path: "/mnt/nas/movies" }]);
         if (String(url).includes("/movie")) {
           return new Response(JSON.stringify([{
             id: 10,
             title: "American Underdog",
-            path: "/mnt/nas/movies/underdog.mkv",
+            path: source,
             sizeOnDisk: 8_000_000_000,
-            movieFile: { path: "/mnt/nas/movies/underdog.mkv", size: 8_000_000_000, quality: { quality: { name: "Bluray-1080p" } } },
+            movieFile: { path: source, size: 8_000_000_000, quality: { quality: { name: "Bluray-1080p" } } },
           }]));
         }
         if (String(url).includes("system/status")) return new Response(JSON.stringify({ appName: "Radarr", version: "5" }));
@@ -3879,7 +3932,7 @@ describe("public HTTP behavior", () => {
       headers: { Authorization: "Bearer cluster-secret" },
       body: JSON.stringify({ nodeId: "worker-1", freeSlots: 1 }),
     });
-    const claimedBody = (await claimed.json()) as { jobs: Array<{ id: string; leaseToken: string; sourcePath: string }> };
+    const claimedBody = (await claimed.json()) as { jobs: Array<{ id: string; leaseToken: string; sourcePath: string; outputPath: string }> };
     expect(claimedBody.jobs).toHaveLength(1);
     expect(claimedBody.jobs[0]?.id).toBe(queuedBody.id);
     const again = await created.app.request("/api/cluster/claim", {
@@ -3909,7 +3962,8 @@ describe("public HTTP behavior", () => {
     });
     expect(oldWorkerLog.status).toBe(200);
     expect(created.store.getJob(queuedBody.id)).toMatchObject({ phase: "transcoding", progress: 0.4 });
-    const sidecarPath = join(dir, "out.mkv");
+    const sidecarPath = claimedBody.jobs[0]!.outputPath;
+    mkdirSync(join(dir, "review"), { recursive: true });
     writeFileSync(sidecarPath, "SIDECAR");
     const done = await created.app.request(`/api/cluster/jobs/${queuedBody.id}/complete`, {
       method: "POST",
@@ -3918,25 +3972,28 @@ describe("public HTTP behavior", () => {
         leaseToken: claimedBody.jobs[0]?.leaseToken,
         sidecarPath,
         output: {
-          sourceSig: "out|1",
+          sourceSig: "out|7",
           sourceMethod: "ffprobe",
           listingState: "complete",
           durationSec: 3600,
-          sizeBytes: 3_000_000_000,
+          sizeBytes: 7,
           sizePerHourGb: 3,
           videoCodec: "hevc",
           width: 1920,
           height: 1080,
           bitDepth: 8,
           hdr: "none",
-          audio: [{ index: 1, language: "eng", channels: 2, codec: "aac", title: "", untagged: false, commentary: false }],
+          audio: [
+            { index: 1, language: "eng", channels: 6, codec: "aac", title: "", untagged: false, commentary: false },
+            { index: 2, language: "eng", channels: 2, codec: "aac", title: "", untagged: false, commentary: false },
+          ],
           subtitles: [],
           hasChapters: false,
           hasAttachments: false,
         },
       }),
     });
-    expect(done.status).toBe(200);
+    expect(done.status, await done.text()).toBe(200);
     expect(created.store.getJob(queuedBody.id)?.status).toBe("succeeded");
     expect(created.store.listReviews()).toHaveLength(1);
     expect(created.store.listReviews()[0]?.sidecarPath).toBe(sidecarPath);
@@ -4376,7 +4433,8 @@ describe("public HTTP behavior", () => {
     expect(calls.some((call) => call.startsWith("POST ") && call.includes("/command"))).toBe(true);
   });
 
-  it("replaces any title through Radarr or Sonarr after confirm and drops shared-file siblings", async () => {
+  it.each([false, true])("removes shared rows and retries only the search after deletion (connection lost %s)", async (dropSearch) => {
+    let failSearch = dropSearch;
     const calls: string[] = [];
     const dir = mkdtempSync(join(tmpdir(), "opt-replace-"));
     const env = loadEnv({ CONFIG_DIR: dir, PORT: "7373" });
@@ -4386,6 +4444,10 @@ describe("public HTTP behavior", () => {
       readable: async () => true,
       fetch: (async (url, init) => {
         calls.push(`${init?.method ?? "GET"} ${url}`);
+        if (String(url).endsWith("/command") && failSearch) {
+          failSearch = false;
+          throw new Error("Connection lost.");
+        }
         if (String(url).includes("/system/status")) return new Response(JSON.stringify({ appName: "Sonarr", version: "4" }));
         return new Response("{}", { status: 201 });
       }) as typeof fetch,
@@ -4440,7 +4502,16 @@ describe("public HTTP behavior", () => {
       headers,
       body: JSON.stringify({ confirm: true }),
     });
-    expect(ok.status).toBe(200);
+    expect(ok.status).toBe(dropSearch ? 502 : 200);
+    if (dropSearch) {
+      expect(await ok.json()).toMatchObject({ removed: true, error: expect.stringMatching(/removed/) });
+      const retry = await created.app.request("/api/library/items/ep-35/retry-search", {
+        method: "POST", headers, body: JSON.stringify({ confirm: true }),
+      });
+      expect(retry.status).toBe(200);
+      expect(calls.filter((call) => call.startsWith("DELETE "))).toHaveLength(1);
+      expect(calls.filter((call) => call.endsWith("/command"))).toHaveLength(2);
+    }
     expect(created.store.getItem("ep-35")).toBeUndefined();
     expect(created.store.getItem("ep-36")).toBeUndefined();
     expect(calls.some((call) => call.startsWith("DELETE ") && call.includes("/episodefile/77"))).toBe(true);

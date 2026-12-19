@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, type LibraryRow } from "../api";
-import { arrAppName, replaceSearchConfirm, untrackConfirm } from "../library-replace";
+import { arrAppName, replaceSearchConfirm, requestReplacement, untrackConfirm } from "../library-replace";
 import { Icons } from "./icons";
 import { ActionMenu } from "./ListControls";
 import { ActionNote } from "./ui";
@@ -100,7 +100,7 @@ export function RowActions({
               onClick={() => {
                 if (!window.confirm(replaceSearchConfirm(arrName, item.sharedFileLabel))) return;
                 void run(`${arrName} will search for a replacement.`, async () => {
-                  const health = await api.replaceSearch(item.id);
+                  const health = await requestReplacement(item.id, "replace-search");
                   if (health.healthyCount != null && health.suggestionCount != null) {
                     onHealth?.({ healthyCount: health.healthyCount, suggestionCount: health.suggestionCount });
                   }

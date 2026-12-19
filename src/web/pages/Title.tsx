@@ -23,7 +23,7 @@ import {
   titleOptimizeLocked,
 } from "../title-plan";
 import { channelLabel, fileNameFromPath, usefulTrackTitle } from "../title-display";
-import { arrAppName, replaceSearchConfirm, untrackConfirm } from "../library-replace";
+import { arrAppName, replaceSearchConfirm, requestReplacement, untrackConfirm } from "../library-replace";
 
 type AudioAction = "keep" | "remove" | "replace_aac" | "replace_downmix" | "add_downmix";
 
@@ -617,7 +617,7 @@ export function TitlePage() {
             type="button"
             onClick={() => {
               if (!window.confirm(`This removes the current file from the library and asks ${arrName} to search again.`)) return;
-              void api.searchPreferred(id)
+              void requestReplacement(id, "search-preferred")
                 .then(() => setMsg(`${arrName} will search for a preferred-language copy.`))
                 .catch((e: Error) => setMsg(e.message));
             }}
@@ -631,7 +631,7 @@ export function TitlePage() {
             type="button"
             onClick={() => {
               if (!window.confirm(`This is Dolby Vision Profile 5. ${arrName} will remove the current file and search for an HDR10 or Dolby Vision Profile 8 release.`)) return;
-              void api.searchPreferred(id)
+              void requestReplacement(id, "search-preferred")
                 .then(() => setMsg(`${arrName} will search for a different release.`))
                 .catch((e: Error) => setMsg(e.message));
             }}
@@ -644,7 +644,7 @@ export function TitlePage() {
           type="button"
           onClick={() => {
             if (!window.confirm(replaceSearchConfirm(arrName, item.sharedFileLabel))) return;
-            void api.replaceSearch(id)
+            void requestReplacement(id, "replace-search")
               .then(() => navigate(item.type === "movie" ? "/movies" : "/series"))
               .catch((e: Error) => setMsg(e.message));
           }}

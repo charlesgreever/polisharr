@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseRemotePreviewDocument, PREVIEW_LEASE_MS, PREVIEW_LEASE_SAFETY_MARGIN_MS, PREVIEW_PROTOCOL_VERSION, PREVIEW_SDR_1080P_PROFILE } from "./cluster.ts";
+import { readFileRevision } from "./file-revision.ts";
 import { JobService, type JobPlaybackGate } from "./jobs.ts";
 import { PLAYBACK_ALLOWED, type PlaybackDecision } from "./playback-policy.ts";
 import {
@@ -187,7 +188,7 @@ function harness(opts: {
   });
   store.insertReview({
     id: "rev-1", jobId: "job-1", itemId, displayTitle: "Film", status: "pending", flagged: false, flagReason: null,
-    sourcePath, sidecarPath, ...compare(9, 10), error: null,
+    sourcePath, sidecarPath, sidecarRevision: readFileRevision(sidecarPath), ...compare(9, 10), error: null,
   });
   const previews = new PreviewService({
     store,
@@ -218,6 +219,19 @@ function harness(opts: {
   jobs.attachPreviews(previews);
   services.push(jobs);
   return { dir, store, jobs, previews, itemId, sourcePath, sidecarPath };
+}
+
+function queueAnotherMovie(ctx: ReturnType<typeof harness>) {
+  const movie = ctx.store.getItem(ctx.itemId)!;
+  const itemId = movie.instanceId + ":movie:11";
+  const path = join(ctx.dir, "another.mkv");
+  writeFileSync(path, "OTHER");
+  ctx.store.upsertItem({ ...movie, id: itemId, arrId: 11, path, sizeBytes: 5 });
+  ctx.store.saveInspection(itemId, reportFor(path, 5));
+  ctx.store.insertJob({
+    id: "job-queued", itemId, suggestionId: null, status: "queued", phase: "queued", progress: 0,
+    error: null, warning: null, runNow: true, createdAt: 2, plan: copyPlan(), assignedNodeId: "worker-1",
+  });
 }
 
 describe("preview admission preference", () => {
@@ -280,10 +294,7 @@ describe("preview task lifecycle", () => {
       lastSeen: 1_000,
       preview: previewCap,
     });
-    ctx.store.insertJob({
-      id: "job-queued", itemId: ctx.itemId, suggestionId: null, status: "queued", phase: "queued", progress: 0,
-      error: null, warning: null, runNow: true, createdAt: 2, plan: copyPlan(), assignedNodeId: "worker-1",
-    });
+    queueAnotherMovie(ctx);
     const first = await ctx.previews.request("rev-1", { startMs: 0 });
     if (!("accepted" in first)) return;
     expect(ctx.jobs.claimForNode("worker-1", 1)).toHaveLength(0);
@@ -341,10 +352,7 @@ describe("preview task lifecycle", () => {
 
   it("admits ordinary work after one preview when both wait", async () => {
     const ctx = harness();
-    ctx.store.insertJob({
-      id: "job-queued", itemId: ctx.itemId, suggestionId: null, status: "queued", phase: "queued", progress: 0,
-      error: null, warning: null, runNow: true, createdAt: 2, plan: copyPlan(), assignedNodeId: "worker-1",
-    });
+    queueAnotherMovie(ctx);
     const first = await ctx.previews.request("rev-1");
     if (!("accepted" in first)) return;
     const previewDoc = ctx.previews.claimForNode("worker-1", 1);

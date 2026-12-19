@@ -1,7 +1,8 @@
+import { isTrustedRevision, readFileRevision, revisionsMatch } from "./file-revision.ts";
 import { access, stat } from "node:fs/promises";
 import type { Store } from "./store.ts";
 import type { InspectionReport, LibraryItem } from "./types.ts";
-import { isIsoPath, isoInspectionLooksStale, isoListingLooksUsable, parseFfmpegListing, parseFfprobe, referenceDurationSec, shouldConfirmMediaEnd, truncatedSourceReason, unlistedIsoReport } from "./inspect.ts";
+import { isMediaFilePath, isIsoPath, isoInspectionLooksStale, isoListingLooksUsable, parseFfmpegListing, parseFfprobe, referenceDurationSec, shouldConfirmMediaEnd, truncatedSourceReason, unlistedIsoReport } from "./inspect.ts";
 import { isoInputAttempts, toolLocaleEnv } from "./optimize.ts";
 
 export type InspectionRunnerOptions = {
@@ -87,7 +88,9 @@ export function createInspectionRunner(opts: InspectionRunnerOptions) {
     for (const sibling of opts.store.itemsForPath(item.path, item.instanceId)) {
       if (sibling.id === item.id || sibling.sizeBytes !== item.sizeBytes) continue;
       const report = opts.store.getInspection(sibling.id);
-      if (report?.sourceSig === sourceSig) return report;
+      if (report?.sourceSig !== sourceSig) continue;
+      const current = readFileRevision(item.path);
+      if (!isTrustedRevision(current) || revisionsMatch(report.inspectedRevision, current)) return report;
     }
     return undefined;
   }
@@ -112,6 +115,11 @@ export function createInspectionRunner(opts: InspectionRunnerOptions) {
       access = opts.readable
         ? (await opts.readable(item.path) ? "ok" : "denied")
         : await pathAccess(item.path);
+      if (access === "missing" && item.sizeBytes > 0 && isMediaFilePath(item.path)) {
+        // An import may briefly disappear during the final rename.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        access = await pathAccess(item.path);
+      }
     } catch (error) {
       const warning = error instanceof Error ? error.message : "The file path could not be checked.";
       if (opts.store.fileStillCurrent(item) && !isIsoPath(item.path)) opts.store.setFileError(item.path, item.id, warning);
@@ -119,6 +127,11 @@ export function createInspectionRunner(opts: InspectionRunnerOptions) {
     }
     if (!opts.store.fileStillCurrent(item)) return { ok: false, warning: "The library file changed during inspection." };
     if (access === "missing") {
+      if (item.sizeBytes > 0 && isMediaFilePath(item.path)) {
+        const warning = "The library lists this file, but Polisharr cannot find it. Check the volume mount or refresh the library.";
+        opts.store.setFileError(item.path, item.id, warning);
+        return { ok: false, warning };
+      }
       return { ok: false, warning: "This title has no file yet." };
     }
     if (access === "denied") {
@@ -127,6 +140,7 @@ export function createInspectionRunner(opts: InspectionRunnerOptions) {
       return { ok: false, warning };
     }
     try {
+      const inspectedRevision = readFileRevision(item.path);
       const probed = isIsoPath(item.path) ? null : (
         opts.probe
           ? await opts.probe(item.path, item.sizeBytes)
@@ -143,6 +157,10 @@ export function createInspectionRunner(opts: InspectionRunnerOptions) {
           );
       const reason = probed ? await truncatedCopyReason(opts, item.path, item.sizeBytes, probed) : null;
       if (!opts.store.fileStillCurrent(item)) return { ok: false, warning: "The library file changed during inspection." };
+      if (isTrustedRevision(inspectedRevision) && !revisionsMatch(inspectedRevision, readFileRevision(item.path))) {
+        return { ok: false, warning: "The library file changed during inspection." };
+      }
+      report.inspectedRevision = inspectedRevision;
       applyReport(item, report);
       applyReportToPathSiblings(item, report);
       if (reason) {

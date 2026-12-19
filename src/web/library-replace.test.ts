@@ -1,7 +1,29 @@
-import { describe, expect, it } from "vitest";
-import { arrAppName, replaceSearchConfirm, untrackConfirm } from "./library-replace.ts";
+import { describe, expect, it, vi } from "vitest";
+import { requestReplacement, arrAppName, replaceSearchConfirm, untrackConfirm } from "./library-replace.ts";
 
 describe("library replace copy", () => {
+  it.each([true, false])("offers a search-only retry after a confirmed deletion (accept %s)", async (accept) => {
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", async (path: string) => {
+      requests.push(path);
+      if (path.endsWith("/retry-search")) return Response.json({ ok: true });
+      return Response.json({ error: "Sonarr removed the file.", removed: true }, { status: 502 });
+    });
+    const confirm = vi.fn(() => accept);
+    vi.stubGlobal("window", { confirm });
+    try {
+      const result = requestReplacement("ep-35", "replace-search");
+      if (accept) await expect(result).resolves.toMatchObject({ ok: true });
+      else await expect(result).rejects.toThrow(/Sonarr removed/);
+      expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/without deleting/i));
+      const expected = ["/api/library/items/ep-35/replace-search"];
+      if (accept) expected.push("/api/library/items/ep-35/retry-search");
+      expect(requests).toEqual(expected);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("names Radarr or Sonarr and warns when a shared file would go away", () => {
     expect(arrAppName("movie")).toBe("Radarr");
     expect(arrAppName("episode")).toBe("Sonarr");

@@ -1,3 +1,15 @@
+import { api, RemovedFileError } from "./api";
+
+export async function requestReplacement(id: string, action: "search-preferred" | "replace-search") {
+  try {
+    return await api.requestSearch(id, action);
+  } catch (error) {
+    if (!(error instanceof RemovedFileError)) throw error;
+    if (!window.confirm(error.message + " Retry the search without deleting another file?")) throw error;
+    return api.requestSearch(id, "retry-search");
+  }
+}
+
 export function arrAppName(type: "movie" | "episode"): "Radarr" | "Sonarr" {
   return type === "episode" ? "Sonarr" : "Radarr";
 }

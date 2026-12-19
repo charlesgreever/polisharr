@@ -17,10 +17,16 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
   });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string; removed?: boolean };
+  if (!res.ok) {
+    const message = data.error || `Request failed (${res.status})`;
+    if (data.removed === true) throw new RemovedFileError(message);
+    throw new Error(message);
+  }
   return data;
 }
+
+export class RemovedFileError extends Error {}
 
 export const api = {
   health: () => req<{ ok: boolean; service?: string; version?: string }>("/api/health"),
@@ -72,10 +78,8 @@ export const api = {
   },
   queueCustom: (id: string, draft: Record<string, unknown>, runNow = false, assignedNodeId?: string, playbackDiagnosticId?: string) =>
     req(`/api/library/items/${id}/queue`, { method: "POST", body: JSON.stringify({ draft, runNow, assignedNodeId, playbackDiagnosticId }) }),
-  searchPreferred: (id: string) =>
-    req(`/api/library/items/${id}/search-preferred`, { method: "POST", body: JSON.stringify({ confirm: true }) }),
-  replaceSearch: (id: string) =>
-    req<{ ok: true; healthyCount?: number; suggestionCount?: number }>(`/api/library/items/${id}/replace-search`, {
+  requestSearch: (id: string, action: "search-preferred" | "replace-search" | "retry-search") =>
+    req<{ ok: true; healthyCount?: number; suggestionCount?: number }>(`/api/library/items/${id}/${action}`, {
       method: "POST",
       body: JSON.stringify({ confirm: true }),
     }),
@@ -121,7 +125,7 @@ export const api = {
       `/api/library/items/${id}/apply-subtitle-language`,
       { method: "POST", body: JSON.stringify({ trackIndex, language, probability }) },
     ),
-  syncProfiles: () => req<{ results: Array<{ created: string[]; updated: string[]; failed: string[] }> }>("/api/settings/profiles/sync", { method: "POST" }),
+  syncProfiles: () => req<{ results: Array<{ instanceId: string; created: string[]; updated: string[]; failed: string[] }> }>("/api/settings/profiles/sync", { method: "POST" }),
   inspect: () => req<InspectState>("/api/inspect/status"),
   recheckFile: (id: string) => req<{ ok: true }>(`/api/library/items/${encodeURIComponent(id)}/recheck`, { method: "POST" }),
   errors: (offset = 0, limit = 50, query = "") =>

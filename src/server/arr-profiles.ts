@@ -112,12 +112,15 @@ export async function syncProfiles(opts: {
   const result: SyncResult = { instanceId: opts.instanceId, created: [], updated: [], unchanged: [], failed: [] };
   const base = opts.url.replace(/\/+$/, "");
   const headers = { "X-Api-Key": opts.apiKey, "Content-Type": "application/json" };
-  const listed = await opts.fetch(`${base}/api/v3/qualityprofile`, { headers });
-  if (!listed.ok) {
+  let existing;
+  try {
+    const listed = await opts.fetch(`${base}/api/v3/qualityprofile`, { headers });
+    if (!listed.ok) throw new Error("Profile listing failed.");
+    existing = parseProfiles(await listed.json());
+  } catch {
     result.failed.push("Could not list quality profiles.");
     return result;
   }
-  const existing = parseProfiles(await listed.json());
   for (const preview of profilesForArrKind(opts.kind, opts.caps)) {
     const found = findNamedProfile(existing, preview.name);
     if (found) {
@@ -175,6 +178,15 @@ export async function assignProfile(opts: ProfileAssignment): Promise<string | n
 }
 
 async function applyProfile(opts: ProfileAssignment): Promise<string | null> {
+  try {
+    return await updateProfile(opts);
+  } catch {
+    const app = opts.kind === "radarr" ? "Radarr" : "Sonarr";
+    return `Polisharr replaced the file but could not confirm the quality profile in ${app}. Check the connection and profile.`;
+  }
+}
+
+async function updateProfile(opts: ProfileAssignment): Promise<string | null> {
   const base = opts.connection.url.replace(/\/+$/, "");
   const headers = { "X-Api-Key": opts.connection.apiKey, "Content-Type": "application/json" };
   const listed = await opts.fetch(`${base}/api/v3/qualityprofile`, { headers });

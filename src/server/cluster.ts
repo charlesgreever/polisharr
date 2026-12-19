@@ -1,4 +1,7 @@
-import type { HardwareInfo, PreviewH264Encoder, PreviewRequest } from "./types.ts";
+import { isAbsolute } from "node:path";
+import { remoteOutputPath } from "./review-files.ts";
+import { isExecutablePlan, isInspectionReport } from "./execution-input.ts";
+import type { ExecutablePlan, InspectionReport, HardwareInfo, PreviewH264Encoder, PreviewRequest } from "./types.ts";
 
 export type { PreviewRequest };
 
@@ -287,13 +290,29 @@ export type RemoteJobDocument = {
   leaseToken: string;
   sourcePath: string;
   reviewDir: string;
-  plan: unknown;
-  report: unknown;
+  outputPath: string;
+  plan: ExecutablePlan;
+  report: InspectionReport;
   target: "hevc" | "av1";
   conservative: boolean;
   writeMode: "sidecar" | "direct";
   nodeId: string;
 };
+
+export function parseRemoteJobDocument(value: unknown, nodeId: string): RemoteJobDocument | null {
+  const raw = record(value);
+  const { id, leaseToken, sourcePath, reviewDir, outputPath, plan, report, target, conservative, writeMode } = raw;
+  const otherNodeBytes = raw.otherNodeBytes === undefined ? undefined : integerOrNull(raw.otherNodeBytes);
+  if (otherNodeBytes === null) return null;
+  if (raw.nodeId !== nodeId || !/^[a-zA-Z0-9_-]+$/.test(nodeId)) return null;
+  if (typeof id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(id) || typeof leaseToken !== "string" || !leaseToken.trim()) return null;
+  if (typeof sourcePath !== "string" || !isAbsolute(sourcePath) || sourcePath.includes("\0")) return null;
+  if (typeof reviewDir !== "string" || !isAbsolute(reviewDir) || reviewDir.includes("\0")) return null;
+  if (typeof outputPath !== "string" || outputPath !== remoteOutputPath(reviewDir, sourcePath, leaseToken)) return null;
+  if (!isExecutablePlan(plan) || !isInspectionReport(report) || writeMode !== plan.writeMode) return null;
+  if ((target !== "hevc" && target !== "av1") || typeof conservative !== "boolean") return null;
+  return { id, leaseToken, sourcePath, reviewDir, outputPath, otherNodeBytes, plan, report, target, conservative, writeMode: plan.writeMode, nodeId };
+}
 
 export function parseClusterClaim(value: unknown): { ok: true; nodeId: string; freeSlots: number } | { ok: false; error: string } {
   const raw = record(value);

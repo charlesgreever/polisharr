@@ -2,7 +2,7 @@
 import { createElement, StrictMode } from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { usePagedList } from "./use-paged-list.ts";
 
 declare global {
@@ -12,6 +12,40 @@ declare global {
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 describe("usePagedList", () => {
+  it("keeps loaded rows when a poll finds an insertion and removes only deleted rows", async () => {
+    vi.useFakeTimers();
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    let rows = ["b", "c", "d", "e"];
+    function List() {
+      const list = usePagedList({
+        loadPage: async (offset, limit) => ({
+          items: rows.slice(offset, offset + limit),
+          total: rows.length,
+          nextOffset: offset + limit < rows.length ? offset + limit : null,
+        }),
+        keyOf: (row) => row,
+        pageSize: 2,
+        pollMs: 100,
+      });
+      return createElement("button", { onClick: list.loadMore }, list.items.join(","));
+    }
+    try {
+      await act(async () => root.render(createElement(List)));
+      await act(async () => container.querySelector("button")?.click());
+      expect(container.textContent).toBe("b,c,d,e");
+      rows.unshift("a");
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(container.textContent).toBe("a,b,c,d,e");
+      rows = ["a", "c", "d", "e"];
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(container.textContent).toBe("a,c,d,e");
+    } finally {
+      act(() => root.unmount());
+      vi.useRealTimers();
+    }
+  });
+
   it("loads the latest filter when it changes during a refresh", async () => {
     let finishRefresh!: () => void;
     const refreshing = new Promise<void>((resolve) => { finishRefresh = resolve; });

@@ -22,6 +22,7 @@ export function usePagedList<T>(options: {
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
   const itemsRef = useRef<T[]>([]);
+  const totalRef = useRef(0);
   const loaderRef = useRef(options.loadPage);
   const keyRef = useRef(options.keyOf);
   const onPageRef = useRef(options.onPage);
@@ -58,7 +59,16 @@ export function usePagedList<T>(options: {
       const result = await loaderRef.current(offset, pageSize);
       if (!mountedRef.current || generation !== generationRef.current) return;
       const current = itemsRef.current;
+      const changed = mode === "poll" && current.length > pageSize && (
+        result.total !== totalRef.current ||
+        result.items.some((row, i) => keyRef.current(row) !== keyRef.current(current[i]))
+      );
+      if (changed) {
+        pendingRef.current ??= "refresh";
+        return;
+      }
       onPageRef.current?.(result);
+      totalRef.current = result.total;
       const nextItems =
         mode === "reset"
           ? result.items
@@ -117,7 +127,7 @@ export function usePagedList<T>(options: {
     setLoading(true);
     setError("");
     try {
-      const want = Math.max(itemsRef.current.length, pageSize);
+      let want = Math.max(itemsRef.current.length, pageSize);
       let collected: T[] = [];
       let next: number | null = 0;
       let total = 0;
@@ -127,6 +137,10 @@ export function usePagedList<T>(options: {
         const result = await loaderRef.current(next, pageSize);
         if (!mountedRef.current || generation !== generationRef.current) return;
         if (next === 0) onPageRef.current?.(result);
+        if (next === 0 && itemsRef.current.length > pageSize && result.total > totalRef.current) {
+          // Keep displaced rows visible without fetching an entire new library after a bulk import.
+          want += Math.min(pageSize, result.total - totalRef.current);
+        }
         const previous: number | null = next;
         collected = mergeByKey(collected, result.items, keyRef.current);
         next = result.nextOffset;
@@ -139,6 +153,7 @@ export function usePagedList<T>(options: {
       setItems(collected);
       setLoaded(true);
       setNextOffset(next);
+      totalRef.current = total;
       setTotal(total);
       setPendingCount(pendingCount);
       setFinishedCount(finishedCount);

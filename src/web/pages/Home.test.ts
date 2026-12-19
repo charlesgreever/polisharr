@@ -119,3 +119,17 @@ describe("Home dashboard", () => {
     expect(activityOutcomeLabel("searched")).toBe("Asked to search");
   });
 });
+
+it("shows storage growth in recent activity and plots signed changes within the chart", () => {
+  const growth = -(2 * 1024 ** 3);
+  const larger = {
+    ...data,
+    spaceSavedBytes: growth,
+    savingsByWeek: data.savingsByWeek.map((week) => ({ ...week, bytesSaved: week.files ? growth : 0 })),
+    recent: [{ ...data.recent[0], bytesSaved: growth }],
+  };
+  const html = renderToStaticMarkup(createElement(MemoryRouter, null, createElement(HomeDashboard, { data: larger })));
+  expect(html).toContain("2 GB added");
+  expect(html).toContain("-2 GB");
+  expect(html).not.toMatch(/top:(?:-|1\d{2,}\.)/);
+});

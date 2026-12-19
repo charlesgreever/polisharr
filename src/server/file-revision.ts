@@ -1,4 +1,4 @@
-import { statSync } from "node:fs";
+import { statSync, type Stats } from "node:fs";
 import type { PlaybackFileRevision } from "./types.ts";
 
 export function canonicalFilePath(path: string): string {
@@ -16,16 +16,22 @@ export function filePathsEqual(left: string, right: string): boolean {
   return a === b;
 }
 
+export function revisionFromStat(path: string, info: Stats): PlaybackFileRevision {
+  return {
+    canonicalPath: canonicalFilePath(path),
+    sizeBytes: info.size,
+    mtimeMs: info.mtimeMs,
+    birthtimeMs: info.birthtimeMs,
+    fileId: `${info.dev}:${info.ino}`,
+  };
+}
+
 export function readFileRevision(path: string): PlaybackFileRevision {
   const canonicalPath = canonicalFilePath(path);
   try {
     const info = statSync(path);
-    return {
-      canonicalPath,
-      sizeBytes: info.size,
-      mtimeMs: info.mtimeMs,
-      fileId: `${info.dev}:${info.ino}`,
-    };
+    if (!info.isFile()) return { canonicalPath, sizeBytes: null, mtimeMs: null, fileId: null };
+    return revisionFromStat(path, info);
   } catch {
     return { canonicalPath, sizeBytes: null, mtimeMs: null, fileId: null };
   }
@@ -49,6 +55,7 @@ export function parseFileRevision(value: unknown): PlaybackFileRevision | null {
     canonicalPath,
     sizeBytes: typeof row.sizeBytes === "number" && Number.isFinite(row.sizeBytes) ? row.sizeBytes : null,
     mtimeMs: typeof row.mtimeMs === "number" && Number.isFinite(row.mtimeMs) ? row.mtimeMs : null,
+    ...(typeof row.birthtimeMs === "number" ? { birthtimeMs: row.birthtimeMs } : {}),
     fileId: typeof row.fileId === "string" && row.fileId ? row.fileId : null,
   };
 }

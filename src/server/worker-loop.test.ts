@@ -1,3 +1,6 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   CLUSTER_NOT_MASTER,
@@ -5,7 +8,11 @@ import {
   PREVIEW_LEASE_MS,
   PREVIEW_PROTOCOL_VERSION,
   PREVIEW_SDR_1080P_PROFILE,
+  type RemoteJobDocument,
 } from "./cluster.ts";
+import { mkvNormalFfprobe } from "./fixtures/index.ts";
+import { parseFfprobe } from "./inspect.ts";
+import { remoteOutputPath } from "./review-files.ts";
 import { joinMasterPath, WorkerLoop } from "./worker-loop.ts";
 import type { HardwareInfo } from "./types.ts";
 
@@ -25,26 +32,81 @@ function loop(over: Partial<ConstructorParameters<typeof WorkerLoop>[0]> & { fet
   });
 }
 
+function workerClaim(sourcePath = "/source.mkv", reviewDir = "/review"): RemoteJobDocument {
+  const leaseToken = "attempt";
+  return {
+    id: "job", nodeId: "worker-1", sourcePath, reviewDir, leaseToken,
+    outputPath: remoteOutputPath(reviewDir, sourcePath, leaseToken),
+    otherNodeBytes: 8192,
+    report: parseFfprobe(sourcePath, 18_500_000_000, mkvNormalFfprobe),
+    plan: {
+      origin: "custom", video: { kind: "quality", codec: "hevc", quality: 21, bitDepth: 8, downscale1080p: false },
+      audio: [], subtitles: [], container: "mkv", category: "movie1080p",
+      estimatedOutputBytes: null, reasons: [], writeMode: "sidecar", warning: null,
+    },
+    conservative: false, target: "hevc", writeMode: "sidecar",
+  };
+}
+
 describe("worker loop", () => {
+  it.each([true, false])("only deletes the assigned copy after rejection (assigned path returned %s)", async (assigned) => {
+    const dir = mkdtempSync(join(tmpdir(), "polisharr-worker-"));
+    try {
+      const claim = workerClaim(join(dir, "original.mkv"), dir);
+      writeFileSync(claim.sourcePath, "original");
+      const replies: string[] = [];
+      const worker = loop({
+        tools: { ffmpeg: "ffmpeg", ffprobe: "ffprobe", mkvmerge: "mkvmerge" },
+        optimizer: async (req) => {
+          if (assigned) writeFileSync(claim.outputPath, "copy");
+          return { output: req.report, sidecarPath: assigned ? claim.outputPath : claim.sourcePath };
+        },
+        fetch: (async (url) => {
+          const path = String(url);
+          if (path.endsWith("/claim")) return Response.json({ jobs: [claim] });
+          if (path.endsWith("/complete")) {
+            replies.push("complete");
+            return Response.json({}, { status: 409 });
+          }
+          if (path.endsWith("/fail")) replies.push("fail");
+          return Response.json({ ok: true });
+        }) as typeof fetch,
+      });
+      await worker.tick();
+      await vi.waitFor(() => {
+        expect(replies).toHaveLength(1);
+        expect(worker.snapshot().currentJobId).toBeNull();
+      });
+      expect(readFileSync(claim.sourcePath, "utf8")).toBe("original");
+      expect(existsSync(claim.outputPath)).toBe(false);
+      expect(replies).toEqual([assigned ? "complete" : "fail"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each([true, false])("stops a rejected attempt or retries a lost completion (rejected %s)", async (rejected) => {
     const replies: unknown[] = [];
     let stopped = false;
     let runs = 0;
+    const claim = workerClaim();
+    let reserved: number | undefined;
+    let outputPath: string | undefined;
     const worker = loop({
       tools: { ffmpeg: "ffmpeg", ffprobe: "ffprobe", mkvmerge: "mkvmerge" },
       optimizer: async (req) => {
         runs++;
+        reserved = req.otherNodeBytes;
+        outputPath = req.outputPath;
         req.onPhase?.("transcoding", 0.5);
         await new Promise((resolve) => setTimeout(resolve, 20));
         stopped = Boolean(req.isCancelled?.());
         if (stopped) throw new Error("Stopped");
-        return { output: req.report, sidecarPath: "/review/attempt.mkv", stageMs: { encode: 124 } };
+        return { output: req.report, sidecarPath: claim.outputPath, stageMs: { encode: 124 } };
       },
       fetch: (async (url, init) => {
         const path = String(url);
-        if (path.endsWith("/claim")) return Response.json({ jobs: [{
-          id: "job", leaseToken: "attempt", report: {}, sourcePath: "/source.mkv", reviewDir: "/review",
-        }] });
+        if (path.endsWith("/claim")) return Response.json({ jobs: [claim] });
         if (path.endsWith("/progress") && rejected) return Response.json({}, { status: 409 });
         if (path.endsWith("/complete")) {
           replies.push(JSON.parse(String(init?.body)));
@@ -56,6 +118,8 @@ describe("worker loop", () => {
     await worker.tick();
     await vi.waitFor(() => expect(rejected ? stopped : replies.length === 2).toBe(true));
     expect(runs).toBe(1);
+    expect(outputPath).toBe(claim.outputPath);
+    expect(reserved).toBe(claim.otherNodeBytes);
     if (rejected) expect(replies).toHaveLength(0);
     else {
       expect(replies[0]).toEqual(replies[1]);
@@ -308,4 +372,30 @@ describe("worker loop", () => {
     await worker.tick();
     expect(killed).toBe(true);
   });
+});
+
+it.each([
+  { report: {}, plan: { origin: "bulk", video: {} } },
+  { otherNodeBytes: -1 },
+  { otherNodeBytes: "8192" },
+])("reports a malformed job without starting media tools (%j)", async (invalid) => {
+  const calls: string[] = [];
+  const worker = loop({
+    tools: { ffmpeg: "ffmpeg", ffprobe: "ffprobe", mkvmerge: "mkvmerge" },
+    optimizer: async () => {
+      calls.push("media");
+      throw new Error("Invalid input");
+    },
+    fetch: async (url) => {
+      const path = new URL(String(url)).pathname;
+      calls.push(path);
+      if (path.endsWith("/claim")) return Response.json({ jobs: [{
+        ...workerClaim(), id: "job-1", ...invalid,
+      }] });
+      return Response.json({ ok: true });
+    },
+  });
+  await worker.tick();
+  expect(calls).toContain("/api/cluster/jobs/job-1/fail");
+  expect(calls).not.toContain("media");
 });

@@ -2143,3 +2143,46 @@ describe("ISO remux and custom audio arguments", () => {
     expect(args).toContain("language=eng");
   });
 });
+
+it("preserves a completed retry when an older attempt on another node fails validation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "polisharr-retry-"));
+  try {
+    const sourcePath = join(dir, "Film.mp4");
+    const mkvmerge = join(dir, "mux.cjs");
+    const ffprobe = join(dir, "probe.cjs");
+    const badProbe = join(dir, "failed-probe.cjs");
+    await writeFile(sourcePath, "ORIGINAL");
+    await writeFile(mkvmerge, [
+      "#!/usr/bin/env node",
+      "const { writeFileSync } = require('node:fs');",
+      "writeFileSync(process.argv[process.argv.indexOf('-o') + 1], 'FINISHED');",
+    ].join("\n"));
+    const probe = {
+      format: { duration: "60" },
+      streams: [{ index: 0, codec_type: "video", codec_name: "hevc", width: 1920, height: 1080 }],
+    };
+    await writeFile(ffprobe, "#!/usr/bin/env node\nconsole.log(JSON.stringify(" + JSON.stringify(probe) + "));\n");
+    await writeFile(badProbe, "#!/usr/bin/env node\nprocess.exit(1);\n");
+    for (const script of [mkvmerge, ffprobe, badProbe]) await chmod(script, 0o755);
+    const optimizer = ffmpegOptimizer({ capacity: async () => 1024 ** 3 });
+    const request: OptimizeRequest = {
+      sourcePath, reviewDir: join(dir, "review"), jobId: "same-job",
+      target: "hevc", backend: "none", conservative: false, ffmpeg: "unused", ffprobe, mkvmerge,
+      plan: planFromSuggestion({
+        ...suggestion, actions: ["remux"], keepAudio: [], keepSubs: [],
+      }),
+      report: {
+        sourceSig: sourcePath + "|8", sourceMethod: "ffprobe", listingState: "complete",
+        videoCodec: "hevc", width: 1920, height: 1080, bitDepth: 8, hdr: "none",
+        sizeBytes: 8, durationSec: 60, sizePerHourGb: 0.1, audio: [], subtitles: [],
+        hasChapters: false, hasAttachments: false,
+      },
+    };
+    const accepted = await optimizer({ ...request, nodeId: "retry" });
+    await expect(optimizer({ ...request, nodeId: "expired", ffprobe: badProbe })).rejects.toThrow();
+    expect(existsSync(accepted.sidecarPath)).toBe(true);
+    expect(readFileSync(accepted.sidecarPath, "utf8")).toBe("FINISHED");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

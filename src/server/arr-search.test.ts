@@ -91,3 +91,17 @@ describe("preferred-language Arr search", () => {
     ]);
   });
 });
+
+it("reports the confirmed deletion if the search request loses its connection", async () => {
+  const calls: string[] = [];
+  const result = await deleteArrFileAndSearch({
+    kind: "sonarr", url: "http://sonarr", apiKey: "test", arrId: 42, episodeFileId: 36,
+  }, async (_url, init) => {
+    calls.push(init?.method ?? "GET");
+    if (init?.method === "DELETE") return new Response(null, { status: 204 });
+    throw new Error("Connection lost");
+  });
+  expect(calls).toEqual(["DELETE", "POST"]);
+  expect(result.ok).toBe(false);
+  if (!result.ok) expect(result.error).toMatch(/removed|deleted/i);
+});

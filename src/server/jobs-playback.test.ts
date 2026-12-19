@@ -185,7 +185,7 @@ describe("playback job admission", () => {
         });
         const sidecarPath = join(dir, "sidecar.mkv");
         writeFileSync(sidecarPath, "NEW");
-        return { sidecarPath, output: report(join(dir, "movie-10.mkv")) };
+        return { sidecarPath, output: { ...report(sidecarPath), sizeBytes: 3 } };
       },
     });
     jobs.start();

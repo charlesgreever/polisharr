@@ -28,7 +28,7 @@ export function soleNonPreferredAudio(
 export async function deleteArrFileAndSearch(
   input: PreferredLanguageSearch,
   httpFetch: typeof fetch,
-): Promise<{ ok: true } | { ok: false; error: string }> {
+): Promise<{ ok: true } | { ok: false; removed?: true; error: string }> {
   const app = input.kind === "radarr" ? "Radarr" : "Sonarr";
   try {
     const fileId = input.kind === "radarr"
@@ -45,6 +45,18 @@ export async function deleteArrFileAndSearch(
     if (!deleted.ok) {
       return { ok: false, error: `${app} could not remove the current file. The library file is unchanged.` };
     }
+    return searchAfterRemoval(input, httpFetch);
+  } catch {
+    return { ok: false, error: `Polisharr lost contact with ${app}. Check whether the file still exists before trying again.` };
+  }
+}
+
+export async function searchAfterRemoval(
+  input: Omit<PreferredLanguageSearch, "episodeFileId">,
+  httpFetch: typeof fetch,
+): Promise<{ ok: true } | { ok: false; removed: true; error: string }> {
+  const app = input.kind === "radarr" ? "Radarr" : "Sonarr";
+  try {
     const command = input.kind === "radarr"
       ? { name: "MoviesSearch", movieIds: [input.arrId] }
       : { name: "EpisodeSearch", episodeIds: [input.arrId] };
@@ -54,11 +66,11 @@ export async function deleteArrFileAndSearch(
       body: JSON.stringify(command),
     });
     if (!searched.ok) {
-      return { ok: false, error: `${app} removed the file but the search did not start. Check ${app}.` };
+      return { ok: false, removed: true, error: `${app} removed the file but the search did not start. Check ${app}.` };
     }
     return { ok: true };
   } catch {
-    return { ok: false, error: `${app} could not be reached. The library file is unchanged.` };
+    return { ok: false, removed: true, error: `${app} removed the file. Polisharr could not confirm whether the search started. Check ${app} before retrying.` };
   }
 }
 

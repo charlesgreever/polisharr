@@ -7,7 +7,7 @@ import { StateLabel } from "../components/ListControls";
 import { RefreshLibrary } from "../components/RefreshLibrary";
 import { PageHead } from "../components/Shell";
 import { Tip } from "../components/ui";
-import { outcomeLabels, storage, type Metric } from "../home-activity";
+import { outcomeLabels, storage, storageChange, type Metric } from "../home-activity";
 import { nodeActivityLine } from "../nav-work";
 
 export function HomePage() {
@@ -94,8 +94,10 @@ function Lifetime({ data, metric }: { data: HomePayload; metric: Metric }) {
   const total = size ? data.spaceSavedBytes : data.filesOptimized;
   const id = useId();
   const counts = data.savingsByWeek.map((week) => week[metric]);
-  const max = Math.max(...counts, 1);
-  const line = counts.map((value, i) => [i * 120 / (counts.length - 1), 40 - 36 * value / max].join(",")).join(" ");
+  const min = Math.min(...counts, 0);
+  const range = Math.max(...counts, 1) - min;
+  const y = (n: number) => 40 - 36 * (n - min) / range;
+  const line = counts.map((value, i) => [i * 120 / (counts.length - 1), y(value)].join(",")).join(" ");
   return (
     <div className="lifetime list-panel" data-metric={metric}>
       <div className="lifetime-title">
@@ -113,7 +115,7 @@ function Lifetime({ data, metric }: { data: HomePayload; metric: Metric }) {
           </linearGradient></defs>
           <polygon points={"0,44 " + line + " 120,44"} fill={`url(#${id})`} />
           <polyline points={line} fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
-          <circle cx="120" cy={40 - 36 * current / max} r="2.6" fill="currentColor" />
+          <circle cx="120" cy={y(current)} r="2.6" fill="currentColor" />
         </svg>
       )}
     </div>
@@ -141,7 +143,7 @@ function RecentEvent({ row }: { row: HistoryRow }) {
     <div className="recent-event">
       {row.href ? <Link className="media-title" to={row.href}>{row.displayTitle}</Link> : <strong>{row.displayTitle}</strong>}
       <StateLabel tone={tone}>{activityOutcomeLabel(row.outcome)}</StateLabel>
-      <span>{row.outcome === "kept" && row.bytesSaved > 0 ? storage(row.bytesSaved) + " saved" : ""}</span>
+      <span>{row.outcome === "kept" && row.bytesSaved !== 0 ? storageChange(row.bytesSaved) : ""}</span>
       <time dateTime={date.toISOString()}>{date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</time>
     </div>
   );

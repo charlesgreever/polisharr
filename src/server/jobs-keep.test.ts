@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -32,6 +32,7 @@ describe("interrupted Keep recovery", () => {
       flagReason: null,
       sourcePath: ctx.sourcePath,
       sidecarPath: ctx.sidecarPath,
+      sidecarRevision: readFileRevision(ctx.sidecarPath),
       ...compare(9, 10),
       error: null,
     });
@@ -111,6 +112,90 @@ describe("interrupted Keep recovery", () => {
     await ctx.jobs.recoverInterruptedKeeps();
     expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ENCODE");
     expect(ctx.store.getReview("rev-1")).toBeUndefined();
+    expect(ctx.store.savings().filesOptimized).toBe(1);
+    ctx.close();
+  });
+
+  it("recovers an MKV linked before the MP4 and Review copy were removed", async () => {
+    const ctx = setup();
+    const mp4 = join(ctx.dir, "movie.mp4");
+    ctx.store.updateItemFile(ctx.itemId, mp4, 9);
+    writeFileSync(mp4, "ORIGINAL!");
+    writeFileSync(ctx.sidecarPath, "ENCODE");
+    ctx.store.insertReview({
+      id: "rev-1", jobId: "job-1", itemId: ctx.itemId, displayTitle: "Film",
+      status: "keeping", flagged: false, flagReason: null, error: null, mutationStarted: true,
+      sourceRevision: readFileRevision(mp4), sidecarRevision: readFileRevision(ctx.sidecarPath),
+      sourcePath: mp4, sidecarPath: ctx.sidecarPath, ...compare(9, 6),
+    });
+    linkSync(ctx.sidecarPath, ctx.sourcePath);
+    await ctx.jobs.recoverInterruptedKeeps();
+    expect(ctx.store.getReview("rev-1")).toBeUndefined();
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ENCODE");
+    expect(readFileSync(mp4, "utf8")).toBe("ORIGINAL!");
+    expect(ctx.store.savings().filesOptimized).toBe(1);
+    ctx.close();
+  });
+
+  it.each(["partial", "completed", "replaced", "unrecorded", "unknown birth time"])("recovers a cross-volume MKV without removing another edition (%s)", async (state) => {
+    const ctx = setup();
+    const mp4 = join(ctx.dir, "movie.mp4");
+    ctx.store.updateItemFile(ctx.itemId, mp4, 9);
+    writeFileSync(mp4, "ORIGINAL!");
+    writeFileSync(ctx.sidecarPath, "ENCODE");
+    ctx.store.insertReview({
+      id: "rev-1", jobId: "job-1", itemId: ctx.itemId, displayTitle: "Film",
+      status: "keeping", flagged: false, flagReason: null, error: null, mutationStarted: true,
+      sourceRevision: readFileRevision(mp4), sidecarRevision: readFileRevision(ctx.sidecarPath),
+      sourcePath: mp4, sidecarPath: ctx.sidecarPath, ...compare(9, 6),
+    });
+    writeFileSync(ctx.sourcePath, "");
+    if (state !== "unrecorded") {
+      const reserved = readFileRevision(ctx.sourcePath);
+      if (state === "unknown birth time") delete reserved.birthtimeMs;
+      ctx.store.recordKeepCopy("rev-1", reserved);
+      writeFileSync(ctx.sourcePath, state === "completed" ? "ENCODE" : "ENC");
+    }
+    if (state === "completed") ctx.store.recordKeepCopy("rev-1", readFileRevision(ctx.sourcePath));
+    if (state === "replaced") {
+      const other = join(ctx.dir, "other.mkv");
+      writeFileSync(other, "ANOTHER EDITION");
+      renameSync(other, ctx.sourcePath);
+    }
+    await ctx.jobs.recoverInterruptedKeeps();
+    expect(readFileSync(mp4, "utf8")).toBe("ORIGINAL!");
+    if (state === "completed") {
+      expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ENCODE");
+      expect(ctx.store.getReview("rev-1")).toBeUndefined();
+      expect(ctx.store.savings().filesOptimized).toBe(1);
+    } else {
+      expect(ctx.store.getReview("rev-1")?.status).toBe("pending");
+      expect(readFileSync(ctx.sidecarPath, "utf8")).toBe("ENCODE");
+      if (state === "partial") {
+        expect(existsSync(ctx.sourcePath)).toBe(false);
+      } else {
+        const expected = state === "replaced" ? "ANOTHER EDITION" : state === "unrecorded" ? "" : "ENC";
+        expect(readFileSync(ctx.sourcePath, "utf8")).toBe(expected);
+        expect(ctx.store.getReview("rev-1")?.error).toContain(ctx.sourcePath);
+      }
+    }
+    ctx.close();
+  });
+
+  it("leaves an unrelated file that reused the Review path after a completed move", async () => {
+    const ctx = setup();
+    writeFileSync(ctx.sourcePath, "ORIGINAL!");
+    writeFileSync(ctx.sidecarPath, "ENCODE");
+    ctx.store.insertReview({
+      id: "rev-1", jobId: "job-1", itemId: ctx.itemId, displayTitle: "Film",
+      status: "keeping", flagged: false, flagReason: null, error: null, mutationStarted: true,
+      sourceRevision: readFileRevision(ctx.sourcePath), sidecarRevision: readFileRevision(ctx.sidecarPath),
+      sourcePath: ctx.sourcePath, sidecarPath: ctx.sidecarPath, ...compare(9, 6),
+    });
+    renameSync(ctx.sidecarPath, ctx.sourcePath);
+    writeFileSync(ctx.sidecarPath, "UNRELATED");
+    await ctx.jobs.recoverInterruptedKeeps();
+    expect(readFileSync(ctx.sidecarPath, "utf8")).toBe("UNRELATED");
     expect(ctx.store.savings().filesOptimized).toBe(1);
     ctx.close();
   });
@@ -300,7 +385,8 @@ describe("interrupted Keep recovery", () => {
         flagReason: null,
         sourcePath,
         sidecarPath: sidecar,
-        ...compare(9, 6),
+        sidecarRevision: readFileRevision(sidecar),
+        ...compare(9, 5),
         error: null,
       });
     }
@@ -336,6 +422,7 @@ describe("interrupted Keep recovery", () => {
       ctx.store.insertReview({
         id: itemId, jobId: "job-1", itemId, sourcePath, sidecarPath, displayTitle: "Film",
         status: "pending", flagged: false, flagReason: null, error: null, ...compare(9, 6),
+        sidecarRevision: readFileRevision(sidecarPath),
       });
     }
     let release!: () => void;
@@ -390,7 +477,8 @@ describe("interrupted Keep recovery", () => {
         flagReason: null,
         sourcePath: ctx.sourcePath,
         sidecarPath: sidecar,
-        ...compare(9, 6),
+        sidecarRevision: readFileRevision(sidecar),
+        ...compare(9, 5),
         error: null,
       });
     }
@@ -426,7 +514,8 @@ describe("interrupted Keep recovery", () => {
       flagReason: null,
       sourcePath: ctx.sourcePath,
       sidecarPath: ctx.sidecarPath,
-      ...compare(9, 6),
+      sidecarRevision: readFileRevision(ctx.sidecarPath),
+      ...compare(9, 10),
       error: null,
     });
     const jobs = new JobService({
@@ -471,7 +560,8 @@ describe("interrupted Keep recovery", () => {
       flagReason: null,
       sourcePath: oldPath,
       sidecarPath: ctx.sidecarPath,
-      ...compare(9, 6),
+      sidecarRevision: readFileRevision(ctx.sidecarPath),
+      ...compare(9, 10),
       error: null,
     });
     const jobs = new JobService({

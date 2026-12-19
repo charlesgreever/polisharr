@@ -1,4 +1,5 @@
-import { existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { parseRemoteJobDocument } from "./cluster.ts";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -15,6 +16,7 @@ import {
   WAITING_TO_REPLACE,
 } from "./review-recovery.ts";
 import { readFileRevision } from "./file-revision.ts";
+import { buildSuggestion } from "./suggest.ts";
 import { Store } from "./store.ts";
 import type { ExecutablePlan, InspectionReport, ReviewItem } from "./types.ts";
 
@@ -81,6 +83,7 @@ function copyPlan(writeMode: "sidecar" | "direct" = "sidecar"): ExecutablePlan {
 function harness(opts: {
   playback?: JobPlaybackGate;
   clock?: () => number;
+  fetch?: typeof fetch;
   promote?: ConstructorParameters<typeof JobService>[0]["promote"];
   localNodeId?: string;
 } = {}) {
@@ -147,14 +150,14 @@ function harness(opts: {
   });
   const jobs = new JobService({
     store,
-    optimizer: async () => {
+    optimizer: async (request) => {
       writeFileSync(sidecarPath, "SIDECAR!!!");
-      return { sidecarPath, output: { ...reportFor(sidecarPath, 10), videoCodec: "hevc", sizeBytes: 10 } };
+      return { sidecarPath, videoEncoded: request.plan?.video.kind !== "copy", output: { ...reportFor(sidecarPath, 10), videoCodec: "hevc", sizeBytes: 10 } };
     },
     hardware: async () => ({ backend: "cuda", cuda: true, vaapi: false, av1: false, reason: null }),
     tools: { ffmpeg: "ffmpeg", ffprobe: "ffprobe", mkvmerge: "mkvmerge" },
     decrypt: () => "key",
-    fetch: (async () => new Response("{}", { status: 201 })) as typeof fetch,
+    fetch: opts.fetch ?? (async () => new Response("{}", { status: 201 })),
     reinspectChangedItem: async () => ({ ok: true as const }),
     clock: opts.clock,
     playback: opts.playback,
@@ -177,6 +180,7 @@ function insertPending(ctx: ReturnType<typeof harness>, id = "rev-1"): void {
     flagReason: null,
     sourcePath: ctx.sourcePath,
     sidecarPath: ctx.sidecarPath,
+    sidecarRevision: readFileRevision(ctx.sidecarPath),
     ...compare(9, 10),
     error: null,
   });
@@ -188,11 +192,15 @@ describe("deferred replacement", () => {
     const queued = ctx.jobs.enqueueCustom(ctx.itemId, copyPlan(), { assignedNodeId: "worker-1" });
     if (!("id" in queued)) throw new Error(queued.error);
     const [claim] = ctx.jobs.claimForNode("worker-1", 1);
-    writeFileSync(ctx.sidecarPath, "SIDECAR!!!");
-    await ctx.jobs.completeRemote(queued.id, claim!.leaseToken, ctx.sidecarPath, { ...reportFor(ctx.sidecarPath, 10), stageMs: { encode: 110, mux: -1, replace: 900 } });
+    writeFileSync(claim.outputPath, "SIDECAR!!!");
+    const done = await ctx.jobs.completeRemote(queued.id, claim.leaseToken, claim.outputPath, {
+      ...reportFor(claim.outputPath, 10),
+      stageMs: { encode: 110, mux: -1, replace: 900 },
+    });
+    expect(done).toEqual({ ok: true });
     const review = ctx.store.listReviews()[0]!;
     expect(review.stageMs).toEqual({ encode: 110 });
-    writeFileSync(ctx.sidecarPath, "cut");
+    writeFileSync(claim.outputPath, "cut");
     expect(await ctx.jobs.keep(review.id)).toMatchObject({ status: 409 });
     expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
   });
@@ -258,11 +266,12 @@ describe("deferred replacement", () => {
         },
       },
     });
-    writeFileSync(ctx.sidecarPath, "SIDECAR!!!");
     const queued = ctx.jobs.enqueueCustom(ctx.itemId, copyPlan("direct"), { assignedNodeId: "worker-1" });
     expect("id" in queued).toBe(true);
     if (!("id" in queued)) return;
     const claimed = ctx.jobs.claimForNode("worker-1", 1);
+    ctx.sidecarPath = claimed[0]!.outputPath;
+    writeFileSync(ctx.sidecarPath, "SIDECAR!!!");
     expect(claimed).toHaveLength(1);
     expect(claimed[0]?.plan).toMatchObject({ writeMode: "direct" });
     ctx.store.saveSettings({ ...ctx.store.getSettings(), writeMode: "sidecar" });
@@ -317,11 +326,12 @@ describe("deferred replacement", () => {
         fileReplacement: () => blockedPlay,
       },
     });
-    writeFileSync(ctx.sidecarPath, "SIDECAR!!!");
     const queued = ctx.jobs.enqueueCustom(ctx.itemId, copyPlan("direct"), { assignedNodeId: "worker-1" });
     expect("id" in queued).toBe(true);
     if (!("id" in queued)) return;
     const claimed = ctx.jobs.claimForNode("worker-1", 1);
+    ctx.sidecarPath = claimed[0]!.outputPath;
+    writeFileSync(ctx.sidecarPath, "SIDECAR!!!");
     ctx.store.updateJob(queued.id, { sourceRevision: null });
     await ctx.jobs.completeRemote(queued.id, claimed[0]!.leaseToken, ctx.sidecarPath, {
       ...reportFor(ctx.sidecarPath, 10),
@@ -427,7 +437,8 @@ describe("deferred replacement", () => {
       flagReason: null,
       sourcePath: secondPath,
       sidecarPath: secondSidecar,
-      ...compare(9, 6),
+      sidecarRevision: readFileRevision(secondSidecar),
+      ...compare(9, 5),
       error: null,
     });
     ctx.store.insertReview({
@@ -701,7 +712,8 @@ describe("deferred replacement", () => {
       flagReason: null,
       sourcePath: busyPath,
       sidecarPath: busySidecar,
-      ...compare(9, 6),
+      sidecarRevision: readFileRevision(busySidecar),
+      ...compare(9, 9),
       error: null,
     });
     insertPending(ctx);
@@ -720,7 +732,7 @@ describe("deferred replacement", () => {
     expect(ctx.store.getReview("rev-1")?.status).toBe("pending");
   });
 
-  it("re-drives a missing direct intent when a succeeded completion is retried", async () => {
+  it.each([true, false])("resumes a duplicate completion only with a saved Direct write request (saved %s)", async (saved) => {
     const ctx = harness({
       playback: {
         nodeAdmission: () => PLAYBACK_ALLOWED,
@@ -728,11 +740,12 @@ describe("deferred replacement", () => {
         fileReplacement: () => blockedPlay,
       },
     });
-    writeFileSync(ctx.sidecarPath, "SIDECAR!!!");
     const queued = ctx.jobs.enqueueCustom(ctx.itemId, copyPlan("direct"), { assignedNodeId: "worker-1" });
     expect("id" in queued).toBe(true);
     if (!("id" in queued)) return;
     const claimed = ctx.jobs.claimForNode("worker-1", 1);
+    ctx.sidecarPath = claimed[0]!.outputPath;
+    writeFileSync(ctx.sidecarPath, "SIDECAR!!!");
     const done = await ctx.jobs.completeRemote(queued.id, claimed[0]!.leaseToken, ctx.sidecarPath, {
       ...reportFor(ctx.sidecarPath, 10),
       sizeBytes: 10,
@@ -741,8 +754,8 @@ describe("deferred replacement", () => {
     const review = ctx.store.listReviews()[0]!;
     ctx.store.updateReview(review.id, {
       status: "pending",
-      intentOrigin: null,
-      intentRequestedAt: null,
+      intentOrigin: saved ? "direct" : null,
+      intentRequestedAt: saved ? 1_000 : null,
       waitReason: null,
       mutationStarted: false,
     });
@@ -752,7 +765,9 @@ describe("deferred replacement", () => {
       sizeBytes: 10,
     });
     expect(retry).toEqual({ ok: true });
-    expect(ctx.store.getReview(review.id)).toMatchObject({ status: "waiting", intentOrigin: "direct" });
+    expect(ctx.store.getReview(review.id)).toMatchObject(saved
+      ? { status: "waiting", intentOrigin: "direct" }
+      : { status: "pending", intentOrigin: null });
     expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
     expect(ctx.store.listReviews()).toHaveLength(1);
   });
@@ -784,6 +799,8 @@ describe("encode again", () => {
     ctx.jobs.stop();
     insertPending(ctx);
     writeFileSync(ctx.sourcePath, "ARR-UPGRADE-BYTES");
+    ctx.store.updateItemFile(ctx.itemId, ctx.sourcePath, 17);
+    ctx.store.saveInspection(ctx.itemId, reportFor(ctx.sourcePath, 17));
     ctx.store.updateReview("rev-1", { error: SOURCE_CHANGED });
 
     const result = await ctx.jobs.encodeAgain("rev-1");
@@ -810,7 +827,8 @@ describe("encode again", () => {
     const nextPath = join(ctx.dir, "movie-new.mkv");
     writeFileSync(nextPath, "NEW-RELEASE");
     unlinkSync(ctx.sourcePath);
-    ctx.store.updateItemFile(ctx.itemId, nextPath, 12);
+    ctx.store.updateItemFile(ctx.itemId, nextPath, 11);
+    ctx.store.saveInspection(ctx.itemId, reportFor(nextPath, 11));
     ctx.store.updateReview("rev-1", { error: SOURCE_CHANGED });
 
     const result = await ctx.jobs.encodeAgain("rev-1");
@@ -895,6 +913,8 @@ describe("encode again", () => {
     ctx.jobs.stop();
     insertPending(ctx);
     writeFileSync(ctx.sourcePath, "ARR-UPGRADE-BYTES");
+    ctx.store.updateItemFile(ctx.itemId, ctx.sourcePath, 17);
+    ctx.store.saveInspection(ctx.itemId, reportFor(ctx.sourcePath, 17));
     ctx.store.updateReview("rev-1", { error: PREVIOUS_SOURCE_CHANGED });
 
     const result = await ctx.jobs.encodeAgain("rev-1");
@@ -917,4 +937,341 @@ describe("encode again", () => {
     expect(readFileSync(ctx.sidecarPath, "utf8")).toBe("SIDECAR!!!");
     expect(ctx.store.getReview("rev-1")).toMatchObject({ status: "pending", error: SOURCE_CHANGED });
   });
+});
+
+describe("review decisions", () => {
+  it("preserves the original when the finished copy shrinks while awaiting Keep", async () => {
+    const ctx = harness();
+    const queued = ctx.jobs.enqueueCustom(ctx.itemId, copyPlan());
+    if ("error" in queued) throw new Error(queued.error);
+    await vi.waitFor(() => expect(ctx.store.getReviewForJob(queued.id)?.status).toBe("pending"));
+    const review = ctx.store.getReviewForJob(queued.id)!;
+    expect(review.sidecar.sizeBytes).toBe(10);
+    writeFileSync(ctx.sidecarPath, "X");
+    const result = await ctx.jobs.keep(review.id);
+    if ("accepted" in result) {
+      await vi.waitFor(() => expect(ctx.store.getReview(review.id)?.status).not.toBe("keeping"));
+    }
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
+    expect(ctx.store.savings().filesOptimized).toBe(0);
+  });
+
+  it("checks the media before keeping a legacy result without a saved revision", async () => {
+    const ctx = harness();
+    insertPending(ctx);
+    ctx.store.updateReview("rev-1", { sidecarRevision: null });
+    writeFileSync(ctx.sidecarPath, "CORRUPTED!");
+    await ctx.jobs.keep("rev-1");
+    await vi.waitFor(() => expect(ctx.store.getReview("rev-1")?.status).not.toBe("keeping"));
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
+    expect(ctx.store.getReview("rev-1")).toMatchObject({ status: "pending", error: expect.any(String) });
+    expect(ctx.store.savings().filesOptimized).toBe(0);
+  });
+
+  it("honors Cancel wait when a worker repeats its completion message", async () => {
+    const ctx = harness({
+      playback: {
+        nodeAdmission: () => PLAYBACK_ALLOWED,
+        blockedNodeIds: () => [],
+        fileReplacement: () => blockedPlay,
+      },
+    });
+    const queued = ctx.jobs.enqueueCustom(ctx.itemId, copyPlan("direct"), { assignedNodeId: "worker-1" });
+    if ("error" in queued) throw new Error(queued.error);
+    const [claim] = ctx.jobs.claimForNode("worker-1", 1);
+    ctx.sidecarPath = claim.outputPath;
+    writeFileSync(ctx.sidecarPath, "SIDECAR!!!");
+    const complete = () => ctx.jobs.completeRemote(queued.id, claim.leaseToken, ctx.sidecarPath, {
+      ...reportFor(ctx.sidecarPath, 10),
+    });
+    expect(await complete()).toEqual({ ok: true });
+    const review = ctx.store.getReviewForJob(queued.id)!;
+    expect(review.status).toBe("waiting");
+    expect(await ctx.jobs.cancelKeep(review.id)).toEqual({ accepted: true });
+    expect(ctx.store.getReview(review.id)?.status).toBe("pending");
+    await complete();
+    expect(ctx.store.getReview(review.id)).toMatchObject({ status: "pending", intentOrigin: null });
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
+  });
+
+  it("counts the space used by a larger file when the owner keeps it", async () => {
+    const ctx = harness();
+    insertPending(ctx);
+    expect(await ctx.jobs.keep("rev-1")).toMatchObject({ accepted: true });
+    await vi.waitFor(() => expect(ctx.store.getReview("rev-1")).toBeUndefined());
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("SIDECAR!!!");
+    expect(ctx.store.savings()).toEqual({ filesOptimized: 1, spaceSavedBytes: -1 });
+  });
+});
+
+function movieWithTwoTracks(path: string, sizeBytes: number, languages: [string, string]): InspectionReport {
+  return {
+    ...reportFor(path, sizeBytes),
+    videoCodec: "hevc",
+    audio: languages.map((language, i) => ({
+      index: i + 1, language, channels: 2, codec: "aac", title: "", commentary: false, untagged: false,
+    })),
+  };
+}
+
+function suggestedMovie(ctx = harness(), sizePerHourGb = 1) {
+  const item = ctx.store.getItem(ctx.itemId)!;
+  const settings = { ...ctx.store.getSettings(), preferredLanguage: "eng" };
+  const report = { ...movieWithTwoTracks(item.path, item.sizeBytes, ["eng", "spa"]), sizePerHourGb };
+  ctx.store.saveInspection(item.id, report);
+  const suggestion = buildSuggestion({
+    item, report, settings, sizeExempt: false, excluded: false, videoTarget: "hevc", av1Available: false,
+  });
+  expect(suggestion).toMatchObject({ keepAudio: [1], stripAudio: [2] });
+  const saved = ctx.store.saveSuggestion(item.id, suggestion)!;
+  return { ...ctx, item, saved, report };
+}
+
+it("does not send old track selections to a worker after an upgrade changes track order", () => {
+  const { store, jobs, item, saved, dir } = suggestedMovie();
+  const queued = jobs.enqueue(item.id, saved, { assignedNodeId: "worker-1", writeMode: "direct" });
+  if ("error" in queued) throw new Error(queued.error);
+  const path = join(dir, "upgrade.mkv");
+  writeFileSync(path, "NEW EDITION");
+  store.upsertItem({ ...item, path, sizeBytes: 11 });
+  store.saveInspection(item.id, movieWithTwoTracks(path, 11, ["spa", "eng"]));
+  const [claim] = jobs.claimForNode("worker-1", 1);
+  if (claim) {
+    expect(claim.plan).toMatchObject({
+      audio: expect.arrayContaining([expect.objectContaining({ op: "keep", index: 2 })]),
+    });
+  } else {
+    expect(store.getJob(queued.id)?.status).not.toBe("running");
+  }
+});
+
+it("keeps the automatic suggestion if the selected node cannot encode the custom plan", () => {
+  const { store, jobs, item, saved } = suggestedMovie();
+  const result = jobs.enqueueCustom(item.id, {
+    ...copyPlan(),
+    video: { kind: "size", codec: "av1", targetBytes: 1_000_000, bitDepth: 8, downscale1080p: false },
+  }, { assignedNodeId: "worker-1" });
+  expect(result).toMatchObject({ status: 400 });
+  expect(store.activeJobForItem(item.id)).toBeUndefined();
+  expect(store.openSuggestionForItem(item.id)?.id).toBe(saved.id);
+});
+
+it("finishes recording a direct write when the profile connection drops after replacement", async () => {
+  const ctx = harness({
+    fetch: async (url) => {
+      if (String(url).endsWith("/qualityprofile")) throw new Error("Radarr connection lost");
+      return Response.json({});
+    },
+  });
+  const result = ctx.jobs.enqueueCustom(ctx.itemId, {
+    ...copyPlan("direct"),
+    video: { kind: "size", codec: "hevc", targetBytes: 10, bitDepth: 8, downscale1080p: false },
+  });
+  if ("error" in result) throw new Error(result.error);
+  await vi.waitFor(() => expect(ctx.store.getJob(result.id)?.promoteError).toBeTruthy());
+  expect(readFileSync(ctx.sourcePath, "utf8")).toBe("SIDECAR!!!");
+  expect(ctx.store.savings().filesOptimized).toBe(1);
+  expect(ctx.store.getReviewForJob(result.id)).toBeUndefined();
+});
+
+it("leaves the quality profile alone if the worker copied the video after track cleanup", async () => {
+  const calls: string[] = [];
+  const ctx = harness({
+    fetch: async (url, init) => {
+      if (String(url).endsWith("/qualityprofile")) {
+        return Response.json([{ id: 12, name: "Polisharr Movie 1080p", upgradeAllowed: false, items: [] }]);
+      }
+      if (init?.method === "PUT") calls.push(String(url));
+      return Response.json({});
+    },
+  });
+  const { saved, report } = suggestedMovie(ctx, 5);
+  expect(saved.mustEncode).toBe(false);
+  const queued = ctx.jobs.enqueue(ctx.itemId, saved, { assignedNodeId: "worker-1" });
+  if ("error" in queued) throw new Error(queued.error);
+  const [claim] = ctx.jobs.claimForNode("worker-1", 1);
+  ctx.sidecarPath = claim.outputPath;
+  writeFileSync(ctx.sidecarPath, "SMALL");
+  const output = {
+    ...reportFor(ctx.sidecarPath, 5), videoCodec: "hevc", videoEncoded: false, audio: report.audio.slice(0, 1),
+  };
+  expect(await ctx.jobs.completeRemote(queued.id, claim.leaseToken, ctx.sidecarPath, output)).toEqual({ ok: true });
+  const review = ctx.store.getReviewForJob(queued.id)!;
+  expect(review.sidecar.videoEncoded).toBe(false);
+  expect(await ctx.jobs.keep(review.id)).toMatchObject({ accepted: true });
+  await vi.waitFor(() => expect(ctx.store.getReview(review.id)).toBeUndefined());
+  expect(calls).toEqual([]);
+});
+
+it.each([
+  { videoCodec: "h264", mustEncode: false, error: null },
+  { videoCodec: "av1", mustEncode: false, error: "codec changed" },
+  { videoCodec: "h264", mustEncode: true, error: "required video encode" },
+])("checks copied $videoCodec video when the plan requires an encode ($mustEncode)", async ({ videoCodec, mustEncode, error }) => {
+  const ctx = harness();
+  const queued = ctx.jobs.enqueueCustom(ctx.itemId, {
+    ...copyPlan(),
+    video: { kind: "size", codec: "hevc", targetBytes: 8, bitDepth: 8, downscale1080p: false, mustEncode },
+  }, { assignedNodeId: "worker-1" });
+  if ("error" in queued) throw new Error(queued.error);
+  const [claim] = ctx.jobs.claimForNode("worker-1", 1);
+  writeFileSync(claim.outputPath, "SMALL");
+  const result = await ctx.jobs.completeRemote(queued.id, claim.leaseToken, claim.outputPath, {
+    ...reportFor(claim.outputPath, 5), videoCodec, videoEncoded: false, stageMs: { mux: 38, validate: 12 },
+  });
+  if (error === null) {
+    expect(result).toEqual({ ok: true });
+    const review = ctx.store.getReviewForJob(queued.id)!;
+    expect(review.sidecar.videoEncoded).toBe(false);
+    expect(await ctx.jobs.keep(review.id)).toMatchObject({ accepted: true });
+    await vi.waitFor(() => expect(ctx.store.getReview(review.id)).toBeUndefined());
+    expect(ctx.store.listHistory().find((row) => row.outcome === "kept")?.comparison?.stageMs)
+      .toMatchObject({ mux: 38, validate: 12, replace: expect.any(Number), sync: expect.any(Number), notify: expect.any(Number) });
+  } else {
+    expect(result).toMatchObject({ status: 409, error: expect.stringContaining(error) });
+    expect(ctx.store.getReviewForJob(queued.id)).toBeUndefined();
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
+  }
+});
+
+it("preserves the original if a worker mistakenly returns its input as the finished copy", async () => {
+  const ctx = harness();
+  const reviewPath = join(ctx.dir, "review");
+  mkdirSync(reviewPath);
+  ctx.store.saveSettings({ ...ctx.store.getSettings(), reviewPath });
+  const queued = ctx.jobs.enqueueCustom(ctx.itemId, copyPlan(), { assignedNodeId: "worker-1" });
+  if ("error" in queued) throw new Error(queued.error);
+  const [claim] = ctx.jobs.claimForNode("worker-1", 1);
+  await ctx.jobs.completeRemote(queued.id, claim.leaseToken, ctx.sourcePath, { ...reportFor(ctx.sourcePath, 9) });
+  const review = ctx.store.getReviewForJob(queued.id);
+  if (review) await ctx.jobs.discard(review.id);
+  expect(existsSync(ctx.sourcePath)).toBe(true);
+  expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
+  expect(review).toBeUndefined();
+});
+
+it("leaves a retryable card when Discard cannot unlink the finished copy", async () => {
+  const ctx = harness();
+  insertPending(ctx);
+  unlinkSync(ctx.sidecarPath);
+  mkdirSync(ctx.sidecarPath);
+  const result = await ctx.jobs.discard("rev-1");
+  expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
+  expect(existsSync(ctx.sidecarPath)).toBe(true);
+  expect(result).toHaveProperty("error");
+  expect(ctx.store.getReview("rev-1")?.status).toBe("pending");
+  expect(ctx.store.historyPage(0, 10).items.some((row) => row.outcome === "discarded")).toBe(false);
+});
+
+it("preserves a flagged result if a new file error prevents Encode smaller", async () => {
+  const ctx = harness();
+  const queued = ctx.jobs.enqueueCustom(ctx.itemId, copyPlan());
+  if ("error" in queued) throw new Error(queued.error);
+  await vi.waitFor(() => expect(ctx.store.getReviewForJob(queued.id)?.flagged).toBe(true));
+  const review = ctx.store.getReviewForJob(queued.id)!;
+  ctx.store.setFileError(ctx.sourcePath, ctx.itemId, "The source is unreadable.");
+  const retry = await ctx.jobs.requeueFlagged(review.id);
+  expect(retry).toMatchObject({ status: 409 });
+  expect(ctx.store.activeJobForItem(ctx.itemId)).toBeUndefined();
+  expect(existsSync(ctx.sidecarPath)).toBe(true);
+  expect(readFileSync(ctx.sidecarPath, "utf8")).toBe("SIDECAR!!!");
+  expect(ctx.store.getReview(review.id)?.status).toBe("pending");
+});
+
+it("keeps the only finished copy when the new source has no completed inspection", async () => {
+  const ctx = harness();
+  insertPending(ctx);
+  ctx.store.updateReview("rev-1", { error: SOURCE_CHANGED });
+  ctx.store.deleteInspection(ctx.itemId);
+  expect(await ctx.jobs.encodeAgain("rev-1")).toMatchObject({ status: 409 });
+  expect(ctx.store.activeJobForItem(ctx.itemId)).toBeUndefined();
+  expect(readFileSync(ctx.sidecarPath, "utf8")).toBe("SIDECAR!!!");
+});
+
+it("allows Discard after an upgrade replaces the source path with another readable file", async () => {
+  const ctx = harness();
+  insertPending(ctx);
+  const upgrade = join(ctx.dir, "upgraded.mkv");
+  writeFileSync(upgrade, "UPGRADED");
+  ctx.store.updateItemFile(ctx.itemId, upgrade, 8);
+  unlinkSync(ctx.sourcePath);
+  expect(await ctx.jobs.discard("rev-1")).toEqual({ accepted: true });
+  expect(readFileSync(upgrade, "utf8")).toBe("UPGRADED");
+  expect(existsSync(ctx.sidecarPath)).toBe(false);
+});
+
+it.each(["missing", "different size", "same size replacement"])("rejects track instructions for a %s file at approval", (condition) => {
+  const { store, jobs, item, saved } = suggestedMovie();
+  if (condition === "same size replacement") {
+    const upgrade = join(item.path, "..", "new.mkv");
+    writeFileSync(upgrade, "UPGRADED!");
+    renameSync(upgrade, item.path);
+  } else if (condition === "missing") unlinkSync(item.path);
+  else writeFileSync(item.path, "UPGRADED");
+  jobs.enqueue(item.id, saved, { assignedNodeId: "worker-1", writeMode: "direct" });
+  if (condition === "missing") writeFileSync(item.path, "UPGRADED!");
+  expect(jobs.claimForNode("worker-1", 1)).toEqual([]);
+  expect(store.activeJobForItem(item.id)).toBeUndefined();
+});
+
+it("keeps an older Review card usable when Settings changes folder", async () => {
+  const ctx = harness();
+  insertPending(ctx);
+  ctx.store.saveSettings({ ...ctx.store.getSettings(), reviewPath: join(ctx.dir, "another") });
+  expect(await ctx.jobs.discard("rev-1")).toEqual({ accepted: true });
+  expect(existsSync(ctx.sidecarPath)).toBe(false);
+  expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
+});
+
+it.each([{ audio: [null] }, { width: 0 }, { durationSec: 0 }])("rejects an invalid worker report %j before creating a Review card", async (bad) => {
+  const ctx = harness();
+  const queued = ctx.jobs.enqueueCustom(ctx.itemId, copyPlan(), { assignedNodeId: "worker-1" });
+  if ("error" in queued) throw new Error(queued.error);
+  const [claim] = ctx.jobs.claimForNode("worker-1", 1);
+  writeFileSync(claim.outputPath, "FINISHED");
+  const invalid = { ...reportFor(claim.outputPath, 8), ...bad };
+  expect(await ctx.jobs.completeRemote(queued.id, claim.leaseToken, claim.outputPath, invalid)).toMatchObject({ status: 409 });
+  expect(ctx.store.getReviewForJob(queued.id)).toBeUndefined();
+  expect(ctx.store.getJob(queued.id)?.status).toBe("failed");
+  expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
+});
+
+it("finishes a worker job in its assigned Review folder after Settings changes", async () => {
+  const ctx = harness();
+  const queued = ctx.jobs.enqueueCustom(ctx.itemId, copyPlan(), { assignedNodeId: "worker-1" });
+  if ("error" in queued) throw new Error(queued.error);
+  const [claim] = ctx.jobs.claimForNode("worker-1", 1);
+  expect(parseRemoteJobDocument(JSON.parse(JSON.stringify(claim)), "worker-1")).toEqual(claim);
+  expect(parseRemoteJobDocument({ ...claim, plan: { ...claim.plan, audio: [null] } }, "worker-1")).toBeNull();
+  ctx.store.saveSettings({ ...ctx.store.getSettings(), reviewPath: join(ctx.dir, "different") });
+  writeFileSync(claim.outputPath, "FINISHED");
+  expect(await ctx.jobs.completeRemote(queued.id, claim.leaseToken, claim.outputPath, {
+    ...reportFor(claim.outputPath, 8),
+  })).toEqual({ ok: true });
+  const review = ctx.store.getReviewForJob(queued.id)!;
+  expect(await ctx.jobs.discard(review.id)).toEqual({ accepted: true });
+  expect(existsSync(claim.outputPath)).toBe(false);
+  expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
+});
+
+it("preserves the finished copy if a replacement has not been inspected yet", async () => {
+  const ctx = harness();
+  insertPending(ctx);
+  writeFileSync(ctx.sourcePath, "ARR-UPGRADE-BYTES");
+  ctx.store.updateReview("rev-1", { error: SOURCE_CHANGED });
+  expect(await ctx.jobs.encodeAgain("rev-1")).toMatchObject({ status: 409 });
+  expect(ctx.store.activeJobForItem(ctx.itemId)).toBeUndefined();
+  expect(readFileSync(ctx.sidecarPath, "utf8")).toBe("SIDECAR!!!");
+});
+
+it("keeps the card and cancels the reserved retry when cleanup fails", async () => {
+  const ctx = harness();
+  insertPending(ctx);
+  ctx.store.updateReview("rev-1", { error: SOURCE_CHANGED });
+  unlinkSync(ctx.sidecarPath);
+  mkdirSync(ctx.sidecarPath);
+  expect(await ctx.jobs.encodeAgain("rev-1")).toMatchObject({ status: 409 });
+  expect(ctx.store.activeJobForItem(ctx.itemId)).toBeUndefined();
+  expect(ctx.store.getReview("rev-1")?.status).toBe("pending");
+  expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
 });

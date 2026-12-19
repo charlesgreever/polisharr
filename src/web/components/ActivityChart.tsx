@@ -2,7 +2,7 @@ import { useId, useState } from "react";
 import { Link } from "react-router-dom";
 import { rangeLabel, utcDate } from "../activity-dates";
 import type { ActivityOutcomes, HomePayload } from "../api";
-import { activitySeries, chartScale, historyUrl, outcomeKeys, outcomeLabels, storage,
+import { activitySeries, chartScale, historyUrl, outcomeKeys, outcomeLabels, storage, storageChange,
   type Bucket, type Metric, type Period } from "../home-activity";
 import { Icons } from "./icons";
 import { Tip } from "./ui";
@@ -60,8 +60,9 @@ function TrendPlot({ buckets, metric, title }: { buckets: Bucket[]; metric: Metr
   const best = values.lastIndexOf(peak);
   const index = point ?? best;
   const selected = buckets[index];
-  const scale = chartScale(peak, metric);
-  const coords = values.map((n, i) => ({ x: i * 100 / last, y: 100 - n * 100 / scale.ceiling }));
+  const scale = chartScale(peak, metric, Math.min(...values));
+  const height = scale.ceiling - scale.floor;
+  const coords = values.map((n, i) => ({ x: i * 100 / last, y: (scale.ceiling - n) * 100 / height }));
   const segments = coords.map(({ x, y }, i) => {
     if (!i) return `M0 ${y}`;
     const previous = coords[i - 1];
@@ -78,7 +79,7 @@ function TrendPlot({ buckets, metric, title }: { buckets: Bucket[]; metric: Metr
     ArrowRight: index + 1, ArrowUp: index + 1, ArrowLeft: index - 1, ArrowDown: index - 1, Home: 0, End: last,
   };
   const fileCount = selected.files.toLocaleString() + (selected.files === 1 ? " file" : " files");
-  const summary = rangeLabel(selected) + " · " + storage(selected.bytesSaved) + " saved · " + fileCount;
+  const summary = rangeLabel(selected) + " · " + storageChange(selected.bytesSaved) + " · " + fileCount;
   function indexAt(el: HTMLElement, clientX: number) {
     const rect = el.getBoundingClientRect();
     return Math.max(0, Math.min(last, Math.round((clientX - rect.left) / rect.width * last)));
@@ -134,7 +135,7 @@ function TrendPlot({ buckets, metric, title }: { buckets: Bucket[]; metric: Metr
           <strong>{rangeLabel(selected)}</strong>
           {index === last ? <span>In progress</span> : index === best && peak > 0 ? <span>Peak</span> : null}
         </div>
-        <div>{storage(selected.bytesSaved)} saved · {fileCount}
+        <div>{storageChange(selected.bytesSaved)} · {fileCount}
           {selected.files > 0 && <> · {storage(selected.bytesSaved / selected.files)}/file</>}
         </div>
         <Link className="section-link" to={historyUrl(selected, "kept")} aria-label={"View History for " + rangeLabel(selected)}>

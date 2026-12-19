@@ -516,3 +516,31 @@ describe("inspection runner", () => {
     store.close();
   });
 });
+
+it.each(["mkv", "iso"])("reports missing %s media when Radarr lists a file with a positive size", async (extension) => {
+  const store = new Store(":memory:");
+  const dir = mkdtempSync(join(tmpdir(), "polisharr-missing-mount-"));
+  try {
+    const instanceId = store.upsertInstance({
+      kind: "radarr", name: "Radarr", url: "http://radarr", secret: "packed", enabled: true,
+    });
+    const path = join(dir, "unmounted", "Film." + extension);
+    store.upsertItem({
+      id: "film", instanceId, arrId: 1, arrSeriesId: null, arrEpisodeFileId: null,
+      type: "movie", title: "Film", showTitle: null, season: null, episode: null, episodeTitle: null,
+      path, sizeBytes: 1_000_000, quality: "HD", resolution: "1080", profile: "HD",
+      tags: [], posterRemoteUrl: null, sizeExempt: false,
+    });
+    const runner = createInspectionRunner({
+      store, ffmpeg: "ffmpeg", ffprobe: "ffprobe",
+      recomputeSuggestion: () => undefined,
+      probe: async () => { throw new Error("Missing source"); },
+    });
+    await runner.inspectPending();
+    await runner.inspectPending();
+    expect(store.listErrors().map((row) => row.path)).toEqual([path]);
+    expect(runner.leftoverCount()).toBe(0);
+  } finally {
+    store.close();
+  }
+});

@@ -1,5 +1,8 @@
 import { StageTimer, readStageTimes } from "./stage-timing.ts";
 import { notifyPlayers } from "./notify.ts";
+import { isInspectionReport } from "./execution-input.ts";
+import { bindPlanInput, planInputMatches, PLAN_INPUT_CHANGED } from "./plan-input.ts";
+import { unsafeReviewPath } from "./library-sync.ts";
 import { extname } from "node:path";
 import { subtitleTrackLabel } from "./tracks.ts";
 import { randomUUID } from "node:crypto";
@@ -10,7 +13,8 @@ import { isTruncatedSourceError } from "./inspect.ts";
 import type { AlertSink } from "./alerts.ts";
 import { displayTitle } from "./titles.ts";
 import type { Optimizer } from "./optimize.ts";
-import { CancelledError, optimizeSteps, peakReviewBytes, cleanReviewLeftovers, isExecutablePlan, planFromSuggestion, removeReviewArtifact, resolvePlan } from "./optimize.ts";
+import { CHANGED_COPY, remoteOutputPath, reviewFileRevision, UNSAFE_COPY, verifiedCopy } from "./review-files.ts";
+import { assertOutputIntegrity, probeOutput, CancelledError, optimizeSteps, peakReviewBytes, cleanReviewLeftovers, deleteMediaFile, isExecutablePlan, planFromSuggestion, removeReviewArtifact, resolvePlan } from "./optimize.ts";
 import { aggressiveTargetBytes, missedOutputTarget } from "./size-budget.ts";
 import {
   classifyInterruptedKeep,
@@ -44,7 +48,7 @@ import { refreshAndRenameArr } from "./arr.ts";
 import { encodeNeedFromPlan, isAnyOpenNode, LEASE_MS, nodeCanEncode, pickOpenEncodeNode, type RemoteJobDocument } from "./cluster.ts";
 import type { PreviewCoordinator } from "./review-previews.ts";
 import { encodeApiLabel } from "./hardware.ts";
-import { placeMethodSentence } from "./fs-copy.ts";
+import { placeMethodSentence, removeUnfinishedCopy } from "./fs-copy.ts";
 import { isArrSearchOnly } from "./arr-search.ts";
 import {
   admitNodeWork,
@@ -214,7 +218,7 @@ export class JobService {
       runNow: Boolean(options.runNow),
       createdAt: this.now(),
       writeMode,
-      plan,
+      plan: bindPlanInput(plan, item, this.opts.store.getInspection(item.id)),
       assignedNodeId,
     });
     return { id };
@@ -225,38 +229,53 @@ export class JobService {
     plan: import("./types.ts").ExecutablePlan,
     runNowOrOpts: boolean | EnqueueOptions = false,
   ): { id: string } | { error: string; status: number } {
+    const options = typeof runNowOrOpts === "boolean" ? { runNow: runNowOrOpts } : runNowOrOpts;
+    const result = this.insertCustomJob(itemId, plan, options);
+    if ("id" in result) void this.tick();
+    return result;
+  }
+
+  private insertCustomJob(
+    itemId: string,
+    plan: ExecutablePlan,
+    options: EnqueueOptions,
+    retry?: ReviewItem,
+  ): { id: string } | { error: string; status: number } {
     const item = this.opts.store.getItem(itemId);
     if (!item) return { error: "That title is not in the library.", status: 404 };
     const blocked = this.fileErrorBlock(item.path);
     if (blocked) return blocked;
-    const busy = this.enqueueLock(item);
+    const busy = this.enqueueLock(item, retry?.id);
     if (busy) return busy;
-    this.dismissOpenSuggestionsForItem(item);
-    const options = typeof runNowOrOpts === "boolean" ? { runNow: runNowOrOpts } : runNowOrOpts;
     const assignedNodeId = this.pinLeastLoadedNode(plan, this.assignedNodeId(options.assignedNodeId));
     if (assignedNodeId) {
       const incapable = this.rejectIncapableNode(assignedNodeId, plan);
       if (incapable) return incapable;
     }
     const id = randomUUID();
-    this.opts.store.insertJob({
-      id,
-      itemId,
-      suggestionId: null,
-      status: "queued",
-      phase: "queued",
-      progress: 0,
-      error: null,
-      warning: plan.warning,
-      runNow: Boolean(options.runNow),
-      createdAt: this.now(),
-      writeMode: plan.writeMode,
-      promoteError: null,
-      plan,
-      assignedNodeId,
+    return this.opts.store.queueBatch(() => {
+      if (retry && !this.opts.store.claimReviewDiscard(retry.id)) {
+        return { error: REPLACEMENT_STARTED, status: 409 };
+      }
+      this.opts.store.insertJob({
+        id,
+        itemId,
+        suggestionId: null,
+        status: "queued",
+        phase: "queued",
+        progress: 0,
+        error: null,
+        warning: plan.warning,
+        runNow: Boolean(options.runNow),
+        createdAt: this.now(),
+        writeMode: plan.writeMode,
+        promoteError: null,
+        plan: bindPlanInput(plan, item, this.opts.store.getInspection(item.id)),
+        assignedNodeId,
+      });
+      this.dismissOpenSuggestionsForItem(item);
+      return { id };
     });
-    void this.tick();
-    return { id };
   }
 
   enqueueSuggestions(
@@ -378,8 +397,9 @@ export class JobService {
     this.opts.alerts?.noteFailure({ title, error, nodeName: node?.name ?? null }, this.now());
   }
 
-  private enqueueLock(item: NonNullable<ReturnType<Store["getItem"]>>): { error: string; status: number } | undefined {
-    if (this.opts.store.pendingReviewForItem(item.id)) {
+  private enqueueLock(item: LibraryItem, retryId?: string): { error: string; status: number } | undefined {
+    const pending = this.opts.store.pendingReviewForItem(item.id);
+    if (pending && pending.id !== retryId) {
       return { error: "This title already has a sidecar waiting in Review.", status: 409 };
     }
     if (this.opts.store.activeJobForItem(item.id)) {
@@ -409,7 +429,7 @@ export class JobService {
     if (job.status === "succeeded" || job.status === "failed" || job.status === "cancelled") {
       return { error: "Finished jobs cannot be cancelled.", status: 409 };
     }
-    this.cancelled.add(id);
+    if (this.running.has(id)) this.cancelled.add(id);
     this.opts.store.updateJob(id, { status: "cancelled", phase: "idle", error: "Cancelled." });
     this.opts.store.addHistory(job.itemId, "cancelled", 0, this.now());
     return { ok: true };
@@ -417,7 +437,7 @@ export class JobService {
 
   cancelAll(): { cancelled: number } {
     const ids = this.opts.store.cancelActiveJobs(this.now());
-    for (const id of ids) this.cancelled.add(id);
+    for (const id of ids) if (this.running.has(id)) this.cancelled.add(id);
     return { cancelled: ids.length };
   }
 
@@ -463,7 +483,13 @@ export class JobService {
     const docs: RemoteJobDocument[] = [];
     for (const job of claimed) {
       const item = this.opts.store.getItem(job.itemId);
-      if (item) this.captureDispatch(job.id, item, settings);
+      if (item) {
+        const dispatch = this.captureDispatch(job.id, item, settings);
+        if ("error" in dispatch) {
+          this.failRemote(job.id, job.leaseToken, dispatch.error);
+          continue;
+        }
+      }
       const captured = this.opts.store.getJob(job.id);
       const doc = captured ? this.toRemoteDocument({ ...captured, leaseToken: job.leaseToken }, job.leaseToken, settings) : null;
       if (doc) docs.push(doc);
@@ -488,7 +514,7 @@ export class JobService {
     const job = this.opts.store.getJob(id);
     if (!job) return { error: "That job does not exist.", status: 404 };
     if (job.status === "cancelled" || this.cancelled.has(id)) return { cancelled: true };
-    if (!this.opts.store.leaseMatches(id, leaseToken)) return { error: "That job lease is not valid.", status: 409 };
+    if (!this.opts.store.leaseMatches(id, leaseToken, this.now())) return { error: "That job lease is not valid.", status: 409 };
     const logOnly = Boolean(log) && (progress == null || progress === 0);
     const nextPhase = logOnly || !phase ? job.phase : jobPhaseOr(phase, job.phase);
     const nextProgress = logOnly || progress == null ? job.progress : progress;
@@ -512,20 +538,38 @@ export class JobService {
       await this.resumeDirectIntent(id);
       return { ok: true };
     }
-    if (!this.opts.store.leaseMatches(id, leaseToken)) return { error: "That job lease is not valid.", status: 409 };
+    if (!this.opts.store.leaseMatches(id, leaseToken, this.now())) return { error: "That job lease is not valid.", status: 409 };
     const item = this.opts.store.getItem(job.itemId);
     const report = this.opts.store.getInspection(job.itemId);
     if (!item || !report) return { error: "This title has no completed inspection.", status: 409 };
     const settings = this.opts.store.getSettings();
-    const output = normalizeInspection(outputRaw, sidecarPath, Number(outputRaw.sizeBytes ?? 0));
+    if (!filePathsEqual(sidecarPath, remoteOutputPath(this.opts.store.jobReviewPath(id), item.path, leaseToken))) {
+      this.failRemote(id, leaseToken, UNSAFE_COPY);
+      return { error: UNSAFE_COPY, status: 409 };
+    }
+    const stageMs = readStageTimes(outputRaw.stageMs, true);
+    const videoEncoded = typeof outputRaw.videoEncoded === "boolean" ? outputRaw.videoEncoded : undefined;
+    if (!isInspectionReport(outputRaw)) {
+      const message = "The worker returned an invalid inspection of the finished copy.";
+      this.failRemote(id, leaseToken, message);
+      return { error: message, status: 409 };
+    }
+    const output = normalizeInspection(outputRaw, sidecarPath, outputRaw.sizeBytes);
     const resolved = resolvePlan(job.plan, job.writeMode);
     const writeMode = job.dispatchedWriteMode ?? "sidecar";
     const plan = { ...resolved, writeMode };
     try {
+      assertOutputIntegrity(plan, output, report, item.path, videoEncoded);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : CHANGED_COPY;
+      this.failRemote(id, leaseToken, message);
+      return { error: message, status: 409 };
+    }
+    try {
       this.recordValidatedOutput({
         job, item, report, sidecarPath, output, plan, writeMode, settings,
-        stageMs: readStageTimes(outputRaw.stageMs, true),
-        videoEncoded: typeof outputRaw.videoEncoded === "boolean" ? outputRaw.videoEncoded : undefined,
+        stageMs,
+        videoEncoded,
       });
       if (writeMode === "direct") await this.resumeDirectIntent(id);
       await this.sweepReviewLeftovers();
@@ -553,8 +597,9 @@ export class JobService {
     const job = this.opts.store.getJob(id);
     if (!job) return { error: "That job does not exist.", status: 404 };
     if (job.status === "cancelled" || this.cancelled.has(id)) return { cancelled: true };
-    if (!this.opts.store.leaseMatches(id, leaseToken)) return { error: "That job lease is not valid.", status: 409 };
+    if (!this.opts.store.leaseMatches(id, leaseToken, this.now())) return { error: "That job lease is not valid.", status: 409 };
     this.opts.store.updateJob(id, { status: "failed", error, nodeId: job.nodeId });
+    this.opts.store.releaseJobLease(id);
     this.noteTruncatedSource(job.itemId, error);
     this.opts.store.addHistory(job.itemId, "failed", 0, this.now(), { error });
     const failedItem = this.opts.store.getItem(job.itemId);
@@ -592,6 +637,7 @@ export class JobService {
       otherNodeBytes: this.otherNodeBytes(job.nodeId ?? this.localNodeId()),
       sourcePath: item.path,
       reviewDir: settings.reviewPath,
+      outputPath: remoteOutputPath(settings.reviewPath, item.path, leaseToken),
       plan: { ...resolved, writeMode },
       report,
       target: this.opts.store.videoTargetForItem(item) ?? houseVideoTarget(settings, item.type),
@@ -623,7 +669,7 @@ export class JobService {
       const queued = this.opts.store.queuedJobsForNode(localId);
       if (!localNode) {
         for (const job of queued.filter((row) => assignedToNode(row.assignedNodeId, localId)).slice(0, capacity)) {
-          void this.run(job.id, settings);
+          void this.run(job.id);
         }
         return;
       }
@@ -640,7 +686,7 @@ export class JobService {
         pool.map(planNeed),
         this.blockedNodeIds(),
       );
-      for (const job of [...takePinned, ...pool.slice(0, poolBudget)]) void this.run(job.id, settings);
+      for (const job of [...takePinned, ...pool.slice(0, poolBudget)]) void this.run(job.id);
     } catch (error) {
       const message = error instanceof Error ? error.message : "unknown error";
       console.error(`The job runner skipped a tick because ${message}`);
@@ -652,7 +698,7 @@ export class JobService {
     this.opts.store.applyQueueWindow(inWindow);
   }
 
-  private async run(id: string, settings: Settings): Promise<void> {
+  private async run(id: string): Promise<void> {
     if (this.running.has(id) || this.cancelled.has(id)) return;
     const job = this.opts.store.getJob(id);
     if (!job) return;
@@ -668,6 +714,9 @@ export class JobService {
       if (this.cancelled.has(id) || this.stopped) return;
       if (!this.opts.store.claimLocalJob(id, this.localNodeId(), this.now())) return;
       this.previews?.recordAdmission(this.localNodeId(), "optimize");
+      const hardware = await this.opts.hardware();
+      if (this.cancelled.has(id) || this.stopped) return;
+      const settings = this.opts.store.getSettings();
       item = this.opts.store.getItem(job.itemId);
       const report = this.opts.store.getInspection(job.itemId);
       if (!item || !report) {
@@ -677,13 +726,12 @@ export class JobService {
         return;
       }
       const captured = this.captureDispatch(id, item, settings);
-      const hardware = await this.opts.hardware();
-      if (this.cancelled.has(id) || this.stopped) return;
+      if ("error" in captured) throw new Error(captured.error);
       const plan = captured.plan;
       const result = await this.opts.optimizer({
         sourcePath: item.path,
         otherNodeBytes: this.otherNodeBytes(this.localNodeId()),
-        reviewDir: settings.reviewPath,
+        reviewDir: captured.reviewDir,
         suggestion: isExecutablePlan(job.plan) ? undefined : job.plan,
         plan,
         report,
@@ -744,18 +792,18 @@ export class JobService {
       }
     } finally {
       this.running.delete(id);
+      this.cancelled.delete(id);
     }
   }
 
   async recoverInterruptedKeeps(): Promise<void> {
     for (const review of this.opts.store.listReviews()) {
+      if (review.status === "pending" && review.intentOrigin === "direct") {
+        await this.resumeDirectIntent(review.jobId);
+        continue;
+      }
       if (review.status === "discarding") {
-        if (!(await fileExists(review.sourcePath))) {
-          this.opts.store.updateReview(review.id, { status: "pending", error: LIBRARY_SOURCE_GONE });
-          continue;
-        }
-        await this.unlinkSidecarIfLast(review);
-        this.opts.store.recordDiscard(review, this.now());
+        await this.finishDiscard(review);
         continue;
       }
       if (review.status === "waiting" && !review.mutationStarted) continue;
@@ -783,22 +831,38 @@ export class JobService {
         sourceBytes: review.source.sizeBytes ?? 0,
         sidecarBytes: review.sidecar.sizeBytes ?? 0,
       });
-      // A same-volume rename moves the finished file before Keep removes the backup.
-      const renamed = !sidecarExists && review.sidecarRevision?.fileId
+      // A rename or hard link preserves the file identity even if another file now occupies the Review path.
+      const placedByIdentity = review.sidecarRevision?.fileId
         && revisionsMatch({ ...review.sidecarRevision, canonicalPath: dest.canonicalPath }, dest);
       // During a cross-volume copy the destination can reach its final size before all bytes arrive.
-      const originalRemains = !filePathsEqual(destPath, review.sourcePath) && await fileExists(review.sourcePath);
-      const copyInProgress = sidecarExists && (originalRemains || await fileExists(stagedBackupPath(destPath)));
-      if (renamed || (kind === "complete" && !copyInProgress)) {
+      const changedExtension = !filePathsEqual(destPath, review.sourcePath);
+      const originalRemains = changedExtension && await fileExists(review.sourcePath);
+      const copy = this.opts.store.keepCopyRevision(review.id);
+      const copyFinished = copy && copy.sizeBytes === review.sidecar.sizeBytes && revisionsMatch(copy, dest);
+      const copyInProgress = originalRemains || (sidecarExists && await fileExists(stagedBackupPath(destPath)));
+      if (placedByIdentity || copyFinished || (!copy && kind === "complete" && !copyInProgress)) {
         if (originalRemains && job) {
           this.opts.store.updateJob(job.id, { promoteError: "Polisharr recovered the new file. The original file is still in the library." });
         }
-        await clearStagedBackup(destPath);
+        if (!changedExtension) await clearStagedBackup(destPath);
         await this.finalizeCompletedKeep(review, destPath);
         continue;
       }
-      await recoverStagedReplace(destPath);
-      if (destPath !== review.sourcePath) await recoverStagedReplace(review.sourcePath);
+      const conflict = `Keep could not verify the file at ${destPath}. Check that path before trying Keep again.`;
+      if (copy && originalRemains && revisionsMatch(review.sourceRevision, readFileRevision(review.sourcePath))
+        && revisionsMatch(review.sidecarRevision, readFileRevision(review.sidecarPath))) {
+        try {
+          await removeUnfinishedCopy(destPath, copy);
+        } catch {
+          this.failReplacement(review.id, conflict);
+          continue;
+        }
+      }
+      if (changedExtension && await fileExists(destPath)) {
+        this.failReplacement(review.id, conflict);
+        continue;
+      }
+      if (!changedExtension) await recoverStagedReplace(review.sourcePath);
       if (kind === "sidecar_gone") {
         this.failReplacement(review.id, SIDECAR_GONE);
         continue;
@@ -851,7 +915,8 @@ export class JobService {
     const job = this.opts.store.getJob(jobId);
     if (!job || (job.dispatchedWriteMode ?? "sidecar") !== "direct") return;
     const review = this.opts.store.getReviewForJob(jobId);
-    if (!review || review.status !== "pending") return;
+    if (!review || review.status !== "pending" || review.error) return;
+    if (review.intentOrigin !== "direct") return;
     const result = await this.requestPromotion(review.id, "direct");
     if ("accepted" in result && result.disposition === "started") void this.performKeep(review.id);
   }
@@ -891,15 +956,24 @@ export class JobService {
     return { accepted: true, disposition: "started" };
   }
 
+  private checkedReviewCopy(review: ReviewItem) {
+    return verifiedCopy(
+      this.opts.store.jobReviewPath(review.jobId), review.sourcePath, review.sidecarPath,
+      review.sidecar.sizeBytes, review.sidecarRevision,
+    );
+  }
+
   private prepareIntent(review: ReviewItem, origin: ReplacementOrigin): { ok: true } | { error: string; status: number } {
     const job = this.opts.store.getJob(review.jobId);
     const captured = job?.sourceRevision ?? (origin === "keep" ? review.sourceRevision : null);
     const current = readFileRevision(review.sourcePath);
-    const sidecarRevision = readFileRevision(review.sidecarPath);
-    if (review.sidecarRevision && !revisionsMatch(review.sidecarRevision, sidecarRevision)) {
-      const error = "The finished copy changed before replacement. Discard it or run the job again.";
-      this.opts.store.updateReview(review.id, { status: "pending", error, intentOrigin: null });
-      return { error, status: 409 };
+    let sidecarRevision;
+    try {
+      sidecarRevision = this.checkedReviewCopy(review);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : UNSAFE_COPY;
+      this.failReplacement(review.id, message);
+      return { error: message, status: 409 };
     }
     if (origin === "direct") {
       if (!isTrustedRevision(captured)) {
@@ -919,7 +993,7 @@ export class JobService {
       intentOrigin: origin,
       intentRequestedAt: review.intentRequestedAt ?? this.now(),
       sourceRevision,
-      sidecarRevision,
+      sidecarRevision: review.sidecarRevision ? sidecarRevision : null,
       error: null,
     });
     return { ok: true };
@@ -986,6 +1060,17 @@ export class JobService {
     }
   }
 
+  private async checkLegacyCopy(review: ReviewItem, plan?: ExecutablePlan): Promise<void> {
+    const before = this.checkedReviewCopy(review);
+    const report = await probeOutput(this.opts.tools.ffprobe, review.sidecarPath);
+    assertOutputIntegrity(plan, report, {
+      durationSec: review.source.durationSec,
+      videoCodec: review.source.codec ?? "unknown",
+    }, review.sourcePath, review.sidecar.videoEncoded);
+    if (!revisionsMatch(before, this.checkedReviewCopy(review))) throw new Error(CHANGED_COPY);
+    this.opts.store.updateReview(review.id, { sidecarRevision: before });
+  }
+
   private async performKeep(reviewId: string): Promise<void> {
     this.promoting.add(reviewId);
     try {
@@ -1013,6 +1098,14 @@ export class JobService {
           this.parkWaiting(reviewId, latest.intentOrigin ?? "keep", this.waitReason(decision));
           return;
         }
+        if (!isTrustedRevision(latest.sidecarRevision)) {
+          try {
+            await this.checkLegacyCopy(latest, plan);
+          } catch {
+            this.failReplacement(reviewId, "Polisharr could not validate this older Review copy. Inspect the title and run the job again.");
+            return;
+          }
+        }
         const destPath = promotedPath(item.path, plan);
         const keys = this.mutationKeys(item, destPath, latest.sidecarPath);
         await this.previews?.withdrawAndWait(reviewId);
@@ -1028,19 +1121,14 @@ export class JobService {
             this.failReplacement(reviewId, SOURCE_CHANGED);
             return;
           }
-          if (!revisionsMatch(claimed.sidecarRevision, readFileRevision(claimed.sidecarPath))) {
-            this.failReplacement(reviewId, "The finished copy changed before replacement. Discard it or run the job again.");
+          try {
+            this.checkedReviewCopy(claimed);
+          } catch (error) {
+            this.failReplacement(reviewId, error instanceof Error ? error.message : CHANGED_COPY);
             return;
           }
           const timer = new StageTimer("replace", claimed.stageMs);
-          const outcome = await this.promoteOutput(
-            timer,
-            current,
-            claimed.sidecarPath,
-            claimed.source.sizeBytes ?? 0,
-            claimed.sidecar.sizeBytes ?? 0,
-            plan,
-          );
+          const outcome = await this.promoteOutput(timer, current, claimed, plan);
           if (!outcome.replaced) {
             this.failReplacement(reviewId, outcome.error ?? "Keep could not replace the library file.");
             return;
@@ -1078,11 +1166,16 @@ export class JobService {
 
   private async finalizeCompletedKeep(review: ReviewItem, destPath: string): Promise<void> {
     try {
-      await removeReviewArtifact(review.sidecarPath);
+      const folder = this.opts.store.jobReviewPath(review.jobId);
+      const copy = reviewFileRevision(folder, review.sourcePath, review.sidecarPath);
+      if (copy && !revisionsMatch(review.sidecarRevision, copy)) throw new Error(CHANGED_COPY);
+      if (copy) await deleteMediaFile(review.sidecarPath);
     } catch {
-      // Sidecar may already have been removed after a successful replace.
+      const warning = "Polisharr recovered the new file but could not safely remove the Review copy.";
+      const previous = this.opts.store.getJob(review.jobId)?.promoteError;
+      this.opts.store.updateJob(review.jobId, { promoteError: [previous, warning].filter(Boolean).join(" ") });
     }
-    const saved = Math.max(0, (review.source.sizeBytes ?? 0) - (review.sidecar.sizeBytes ?? 0));
+    const saved = (review.source.sizeBytes ?? 0) - (review.sidecar.sizeBytes ?? 0);
     this.opts.store.recordKeptEvent(review, saved, this.now());
     const item = this.opts.store.getItem(review.itemId);
     if (item) await this.syncLibraryFile(item, destPath, review.sidecar.sizeBytes ?? item.sizeBytes);
@@ -1129,19 +1222,18 @@ export class JobService {
 
   private async promoteOutput(
     timer: StageTimer,
-    item: NonNullable<ReturnType<Store["getItem"]>>,
-    outputPath: string,
-    sourceSize: number,
-    outputSize: number,
-    plan: ReturnType<typeof resolvePlan> | undefined,
+    item: LibraryItem,
+    review: ReviewItem,
+    plan: ExecutablePlan | undefined,
   ) {
     const instance = this.opts.store.getInstance(item.instanceId);
     const promoteFn = this.opts.promote ?? promote;
     const outcome = await promoteFn({
+      recordCopy: (revision) => this.opts.store.recordKeepCopy(review.id, revision),
       item,
-      outputPath,
-      sourceSize,
-      outputSize,
+      outputPath: review.sidecarPath,
+      sourceSize: review.source.sizeBytes ?? 0,
+      outputSize: review.sidecar.sizeBytes ?? 0,
       plan,
       decrypt: this.opts.decrypt,
       fetch: this.opts.fetch,
@@ -1150,6 +1242,7 @@ export class JobService {
     });
     if (
       outcome.replaced &&
+      review.sidecar.videoEncoded === true &&
       plan &&
       profileAssignmentEligible({
         autoAssign: this.opts.store.getSettings().profileAutoAssign,
@@ -1197,10 +1290,9 @@ export class JobService {
     const bitDepth = previous?.video.kind === "size" || previous?.video.kind === "quality"
       ? previous.video.bitDepth
       : 8;
-    const discarded = await this.discard(reviewId);
-    if ("error" in discarded) return discarded;
-    return this.enqueueCustom(item.id, {
+    return this.retryReview(review, {
       origin: "custom",
+      approvedInput: previous?.approvedInput,
       video: { kind: "size", codec, targetBytes, downscale1080p, bitDepth },
       audio: previous?.audio ?? [],
       subtitles: previous?.subtitles ?? [],
@@ -1230,18 +1322,32 @@ export class JobService {
       return { error: ENCODE_AGAIN_JOB_GONE, status: 409 };
     }
     if (usesRetiredPreset(plan.video)) return { error: RETIRED_PRESET, status: 409 };
-    if (!(await fileExists(item.path))) return { error: LIBRARY_SOURCE_GONE, status: 409 };
-    const sourceRemains = await fileExists(review.sourcePath);
-    if (!sourceRemains && filePathsEqual(review.sourcePath, item.path)) {
-      return { error: LIBRARY_SOURCE_GONE, status: 409 };
-    }
-    // The encoded path can be gone after an Arr upgrade. The current library file is a different path and stays.
-    const discarded = await this.discard(reviewId, { allowMissingSource: !sourceRemains });
-    if ("error" in discarded) return discarded;
-    return this.enqueueCustom(item.id, plan);
+    return this.retryReview(review, plan);
   }
 
-  async discard(reviewId: string, options?: { allowMissingSource?: boolean }): Promise<{ accepted: true } | { error: string; status: number }> {
+  private async retryReview(review: ReviewItem, plan: ExecutablePlan): Promise<{ id: string } | { error: string; status: number }> {
+    await this.previews?.withdrawAndWait(review.id);
+    const item = this.opts.store.getItem(review.itemId);
+    const current = item && readFileRevision(item.path);
+    if (!item || !isTrustedRevision(current)) return { error: LIBRARY_SOURCE_GONE, status: 409 };
+    const pending = this.opts.store.getReview(review.id);
+    if (pending?.status !== "pending") return { error: REPLACEMENT_STARTED, status: 409 };
+    const report = this.opts.store.getInspection(item.id);
+    if (!report || current.sizeBytes !== item.sizeBytes || report.sourceSig !== `${item.path}|${item.sizeBytes}`) {
+      return { error: "Inspect the current library file before retrying this job.", status: 409 };
+    }
+    if ((plan.audio.length || plan.subtitles.length) && !planInputMatches(plan, item, report)) {
+      return { error: PLAN_INPUT_CHANGED, status: 409 };
+    }
+    const queued = this.insertCustomJob(item.id, plan, {}, pending);
+    if ("error" in queued) return queued;
+    const cleanup = await this.finishDiscard(pending);
+    if ("error" in cleanup) return cleanup;
+    void this.tick();
+    return queued;
+  }
+
+  async discard(reviewId: string): Promise<{ accepted: true } | { error: string; status: number }> {
     await this.previews?.withdrawAndWait(reviewId);
     const claimed = this.opts.store.claimReviewDiscard(reviewId);
     if (!claimed) {
@@ -1249,13 +1355,27 @@ export class JobService {
       if (!review) return { error: "That review item is gone.", status: 404 };
       return { error: REPLACEMENT_STARTED, status: 409 };
     }
-    if (!(await fileExists(claimed.sourcePath)) && !options?.allowMissingSource) {
-      this.opts.store.updateReview(reviewId, { status: "pending", error: LIBRARY_SOURCE_GONE });
-      return { error: LIBRARY_SOURCE_GONE, status: 409 };
+    return this.finishDiscard(claimed);
+  }
+
+  private async finishDiscard(claimed: ReviewItem): Promise<{ accepted: true } | { error: string; status: number }> {
+    try {
+      const item = this.opts.store.getItem(claimed.itemId);
+      const original = readFileRevision(claimed.sourcePath);
+      const current = item && readFileRevision(item.path);
+      if (!isTrustedRevision(original) && (!isTrustedRevision(current) || current.sizeBytes !== item?.sizeBytes)) {
+        throw new Error(LIBRARY_SOURCE_GONE);
+      }
+      await this.unlinkSidecarIfLast(claimed);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Polisharr could not delete the finished copy.";
+      const retry = this.opts.store.activeJobForItem(claimed.itemId);
+      if (retry) this.opts.store.cancelWaitingJob(retry.id, message, this.now());
+      this.opts.store.updateReview(claimed.id, { status: "pending", error: message });
+      return { error: message, status: 409 };
     }
-    await this.unlinkSidecarIfLast(claimed);
     this.opts.store.recordDiscard(claimed, this.now());
-    this.previews?.forgetReview(reviewId);
+    this.previews?.forgetReview(claimed.id);
     await this.sweepReviewLeftovers();
     return { accepted: true };
   }
@@ -1263,7 +1383,15 @@ export class JobService {
   private async unlinkSidecarIfLast(review: ReviewItem): Promise<void> {
     const others = this.opts.store.reviewsForSidecarPath(review.sidecarPath).filter((row) => row.id !== review.id);
     if (others.length > 0) return;
-    await removeReviewArtifact(review.sidecarPath);
+    const path = review.sidecarPath;
+    const sourcePath = this.opts.store.getItem(review.itemId)?.path ?? review.sourcePath;
+    const current = reviewFileRevision(this.opts.store.jobReviewPath(review.jobId), sourcePath, path);
+    if (!current) return;
+    if (!filePathsEqual(sourcePath, review.sourcePath) && current.fileId === readFileRevision(review.sourcePath).fileId) {
+      throw new Error(UNSAFE_COPY);
+    }
+    if (review.sidecarRevision?.fileId && current.fileId !== review.sidecarRevision.fileId) throw new Error(UNSAFE_COPY);
+    await deleteMediaFile(path);
   }
 
   private deleteReviewsForSidecar(sidecarPath: string): void {
@@ -1309,20 +1437,29 @@ export class JobService {
       }
     }
     for (const sibling of targets) {
-      const result = await this.opts.reinspectChangedItem(sibling.id, oldPath);
-      if (!result.ok) warnings.push(`The new file could not be inspected: ${result.warning}`);
+      try {
+        const result = await this.opts.reinspectChangedItem(sibling.id, oldPath);
+        if (!result.ok) warnings.push(result.warning);
+      } catch {
+        warnings.push("Polisharr could not inspect the new file. Run Inspect again.");
+      }
     }
     return { warning: warnings.length > 0 ? warnings.join(" ") : null };
   }
 
-  // Capture write mode and source identity here so a later Settings change or Arr upgrade cannot be mistaken for the encode input.
-  private captureDispatch(jobId: string, item: LibraryItem, settings: Settings): { writeMode: WriteMode; plan: ExecutablePlan } {
+  private captureDispatch(jobId: string, item: LibraryItem, settings: Settings):
+    { reviewDir: string; plan: ExecutablePlan } | { error: string } {
+    if (unsafeReviewPath(settings.reviewPath, this.opts.store.listLibraryRoots())) {
+      return { error: "Move the Review folder outside the library before starting this job." };
+    }
     const job = this.opts.store.getJob(jobId);
-    const resolved = job ? resolvePlan(job.plan, job.writeMode) : ({ writeMode: settings.writeMode } as ExecutablePlan);
+    if (!job) return { error: "This job is no longer in the queue." };
+    const resolved = resolvePlan(job.plan, job.writeMode);
+    if (!planInputMatches(resolved, item, this.opts.store.getInspection(item.id))) return { error: PLAN_INPUT_CHANGED };
     const writeMode = effectiveWriteMode(resolved, settings.writeMode);
     const sourceRevision = readFileRevision(item.path);
-    this.opts.store.updateJob(jobId, { dispatchedWriteMode: writeMode, sourceRevision });
-    return { writeMode, plan: { ...resolved, writeMode } };
+    this.opts.store.updateJob(jobId, { dispatchedWriteMode: writeMode, sourceRevision, reviewPath: settings.reviewPath });
+    return { reviewDir: settings.reviewPath, plan: { ...resolved, writeMode } };
   }
 
   private recordValidatedOutput(input: {
@@ -1353,8 +1490,14 @@ export class JobService {
     });
     const id = randomUUID();
     const provenance = this.reviewProvenance(input.job);
-    const video = input.plan.video;
+    const sidecarRevision = verifiedCopy(
+      this.opts.store.jobReviewPath(input.job.id), input.item.path, input.sidecarPath, input.output.sizeBytes,
+    );
     const review: ReviewItem = {
+      sidecarRevision,
+      sourceRevision: input.job.sourceRevision,
+      intentOrigin: input.writeMode === "direct" ? "direct" : null,
+      intentRequestedAt: input.writeMode === "direct" ? this.now() : null,
       id,
       jobId: input.job.id,
       itemId: input.item.id,
@@ -1364,14 +1507,11 @@ export class JobService {
       flagReason: flagged ? "The finished copy missed the size target or is larger than the original." : null,
       sourcePath: input.item.path,
       sidecarPath: input.sidecarPath,
-      sidecarRevision: readFileRevision(input.sidecarPath),
       stageMs: input.stageMs,
       source: comparisonFrame(input.report, input.item.path, input.item.quality),
       sidecar: {
         ...comparisonFrame(input.output, input.sidecarPath, input.item.quality),
         videoEncoded: input.videoEncoded,
-        ...input.videoEncoded && video.kind !== "copy" && {
-        },
       },
       error: null,
       ...provenance,

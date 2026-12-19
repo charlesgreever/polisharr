@@ -13,6 +13,21 @@ describe("store schema migration", () => {
     stores.length = 0;
   });
 
+  it("corrects old zero savings only for replacements with measured growth", () => {
+    const path = join(mkdtempSync(join(tmpdir(), "opt-signed-savings-")), "polisharr.db");
+    const previous = new Store(path);
+    const frame = { codec: "hevc", durationSec: 60, sizePerHourGb: 1, quality: "HD", tracks: "" };
+    previous.addHistory("larger", "kept", 0, 20, {
+      comparison: { flagReason: null, before: { ...frame, sizeBytes: 90 }, after: { ...frame, sizeBytes: 100 } },
+    });
+    previous.addHistory("unknown", "kept", 0, 10);
+    previous.close();
+    const migrated = new Store(path);
+    stores.push(migrated);
+    expect(migrated.savings()).toEqual({ filesOptimized: 2, spaceSavedBytes: -10 });
+    expect(migrated.historyPage(0, 2).items.map((row) => row.bytesSaved)).toEqual([-10, 0]);
+  });
+
   it("recovers only unique older replacements without using the current file or changing totals", () => {
     const path = join(mkdtempSync(join(tmpdir(), "opt-old-keeps-")), "polisharr.db");
     const store = new Store(path);

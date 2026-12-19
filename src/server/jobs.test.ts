@@ -127,6 +127,7 @@ describe("job promotion follow-up", () => {
     const itemId = `${instanceId}:movie:10`;
     const sourcePath = join(dir, "movie.mp4");
     const sidecarPath = join(dir, "sidecar.mkv");
+    store.saveSettings({ ...store.getSettings(), reviewPath: dir });
     writeFileSync(sourcePath, "ORIGINAL");
     store.upsertItem({
       id: itemId,
@@ -218,8 +219,9 @@ describe("job promotion follow-up", () => {
     const itemId = `${instanceId}:movie:1`;
     const sourcePath = join(dir, "movie.mkv");
     const sidecarPath = join(dir, "sidecar.mkv");
-    writeFileSync(sourcePath, "ORIGINAL");
-    writeFileSync(sidecarPath, "SIDECAR");
+    store.saveSettings({ ...store.getSettings(), reviewPath: dir });
+    writeFileSync(sourcePath, "ORIGINAL!!");
+    writeFileSync(sidecarPath, "SIDECAR!");
     store.upsertItem({
       id: itemId,
       instanceId,
@@ -291,6 +293,11 @@ describe("job promotion follow-up", () => {
       decrypt: () => "",
       fetch: (async () => new Response("{}")) as typeof fetch,
       reinspectChangedItem: async () => ({ ok: true }),
+    });
+    store.saveInspection(itemId, {
+      sourceSig: `${sourcePath}|10`, sourceMethod: "ffprobe", listingState: "complete",
+      durationSec: 60, sizeBytes: 10, sizePerHourGb: 1, videoCodec: "h264", width: 1920, height: 1080,
+      bitDepth: 8, hdr: "none", audio: [], subtitles: [], hasChapters: false, hasAttachments: false,
     });
     const result = await jobs.requeueFlagged("rev-1");
     expect(result).toMatchObject({ id: expect.any(String) });
@@ -372,6 +379,7 @@ describe("job promotion follow-up", () => {
     const itemId = `${instanceId}:movie:10`;
     const sourcePath = join(dir, "movie.mkv");
     const sidecarPath = join(dir, "sidecar.mkv");
+    store.saveSettings({ ...store.getSettings(), reviewPath: dir });
     writeFileSync(sourcePath, "ORIGINAL");
     store.upsertItem({
       id: itemId, instanceId, arrId: 10, arrSeriesId: null, arrEpisodeFileId: null, type: "movie",
@@ -430,6 +438,7 @@ describe("job promotion follow-up", () => {
     const itemId = `${instanceId}:movie:10`;
     const sourcePath = join(dir, "movie.mkv");
     const sidecarPath = join(dir, "sidecar.mkv");
+    store.saveSettings({ ...store.getSettings(), reviewPath: dir });
     writeFileSync(sourcePath, "ORIGINAL");
     store.upsertItem({
       id: itemId, instanceId, arrId: 10, arrSeriesId: null, arrEpisodeFileId: null, type: "movie",
@@ -484,6 +493,7 @@ describe("job promotion follow-up", () => {
     const itemId = `${instanceId}:movie:10`;
     const sourcePath = join(dir, "movie.mkv");
     const sidecarPath = join(dir, "sidecar.mkv");
+    store.saveSettings({ ...store.getSettings(), reviewPath: dir });
     writeFileSync(sourcePath, "ORIGINAL");
     store.upsertItem({
       id: itemId, instanceId, arrId: 10, arrSeriesId: null, arrEpisodeFileId: null, type: "movie",
@@ -642,9 +652,7 @@ describe("remote worker complete", () => {
     });
     const itemId = `${instanceId}:movie:10`;
     const sourcePath = join(dir, "movie.mkv");
-    const sidecarPath = join(dir, "sidecar.mkv");
     writeFileSync(sourcePath, "ORIGINAL");
-    writeFileSync(sidecarPath, "NEW");
     store.saveSettings({ ...store.getSettings(), reviewPath: dir, writeMode: "direct", defaultEncodeNodeId: "worker-1" });
     store.upsertNode({
       id: "worker-1",
@@ -730,6 +738,8 @@ describe("remote worker complete", () => {
     const claimed = jobs.claimForNode("worker-1", 1);
     expect(claimed).toHaveLength(1);
     expect(readFileSync(sourcePath, "utf8")).toBe("ORIGINAL");
+    const sidecarPath = claimed[0]!.outputPath;
+    writeFileSync(sidecarPath, "NEW");
     const done = await jobs.completeRemote(queued.id, claimed[0]!.leaseToken, sidecarPath, {
       ...report,
       videoCodec: "hevc",

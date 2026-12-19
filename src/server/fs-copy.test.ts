@@ -5,11 +5,36 @@ import { describe, expect, it, vi } from "vitest";
 import {
   KEEP_COPY_NOTE,
   KEEP_RENAME_NOTE,
+  copyNewFile,
   describePlacement,
   placeFile,
   placeMethodSentence,
   sameVolume,
 } from "./fs-copy.ts";
+
+it("copies to a new file exclusively and reports its identity before writing and after completion", async () => {
+  const root = mkdtempSync(join(tmpdir(), "opt-cross-volume-"));
+  const source = join(root, "finished.mkv");
+  const dest = join(root, "movie.mkv");
+  writeFileSync(source, "FINISHED");
+  const sizes: Array<number | null> = [];
+  await copyNewFile(source, dest, (revision) => sizes.push(revision.sizeBytes));
+  expect(sizes).toEqual([0, 8]);
+  expect(readFileSync(dest, "utf8")).toBe("FINISHED");
+  writeFileSync(source, "SOMETHING ELSE");
+  await expect(copyNewFile(source, dest)).rejects.toMatchObject({ code: "EEXIST" });
+  expect(readFileSync(dest, "utf8")).toBe("FINISHED");
+});
+
+it("removes the partial destination if the finished copy changes while copying", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "opt-copy-change-"));
+  const source = join(dir, "result.mkv");
+  const dest = join(dir, "movie.mkv");
+  writeFileSync(source, "FINISHED");
+  await expect(copyNewFile(source, dest, () => writeFileSync(source, "CHANGED"))).rejects.toThrow(/changed/i);
+  expect(() => readFileSync(dest)).toThrow(/ENOENT/);
+  expect(readFileSync(source, "utf8")).toBe("CHANGED");
+});
 
 describe("volume probe", () => {
   it("treats two folders in the same temp tree as one volume", async () => {

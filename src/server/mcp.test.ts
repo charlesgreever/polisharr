@@ -1,3 +1,4 @@
+import { cookie } from "./fixtures/http.ts";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,11 +7,6 @@ import { createApp } from "./app.ts";
 import { loadEnv } from "./env.ts";
 import { encodeDraftFromArgs, MCP_AUTH_ERROR, MCP_MASTER_ONLY, mcpToolNames } from "./mcp.ts";
 import type { HardwareInfo } from "./types.ts";
-
-function cookie(res: Response): string {
-  const raw = res.headers.get("set-cookie") ?? "";
-  return raw.split(";")[0] ?? "";
-}
 
 async function setup(role: "standalone" | "master" | "worker" = "standalone", av1 = false) {
   const dir = mkdtempSync(join(tmpdir(), "opt-"));
@@ -29,6 +25,7 @@ async function setup(role: "standalone" | "master" | "worker" = "standalone", av
       ],
     }),
     fetch: (async (url: string) => {
+      if (String(url).endsWith("/rootfolder")) return Response.json([{ path: "/mnt/nas/movies" }]);
       if (String(url).includes("/movie")) {
         return new Response(JSON.stringify([{
           id: 10,
@@ -154,7 +151,7 @@ describe("MCP agent access", () => {
     const ctx = await ready();
     apps.push(ctx);
     const itemId = ctx.store.listItems()[0]!.id;
-    ctx.store.db.prepare("DELETE FROM inspections WHERE item_id = ?").run(itemId);
+    ctx.store.deleteInspection(itemId);
     const title = await tool(ctx.app.app, ctx.token, "get_title", { itemId });
     expect(title.data.unread).toBe(true);
     expect(title.data.suggestion).toBeNull();
@@ -183,6 +180,25 @@ describe("MCP agent access", () => {
     const job = (listed.data.items as Array<{ jobId: string; progress: number; status: string }>)[0];
     expect(job).toMatchObject({ jobId: "job-run", status: "running", progress: 0.4 });
     expect(ctx.store.listJobs().filter((row) => row.status === "queued")).toHaveLength(0);
+  });
+
+  it.each(["before", "after"])("keeps MCP suggestions in Review when Direct write is enabled %s queueing", async (when) => {
+    const ctx = await ready();
+    apps.push(ctx);
+    const { headers } = ctx;
+    const enableDirect = async () => {
+      const res = await ctx.app.app.request("/api/settings", {
+        method: "PUT", headers, body: JSON.stringify({ writeMode: "direct" }),
+      });
+      expect(await res.json()).toMatchObject({ ok: true, settings: { writeMode: "direct" } });
+    };
+    if (when === "before") await enableDirect();
+    const itemId = ctx.store.listItems()[0]!.id;
+    const queued = await tool(ctx.app.app, ctx.token, "queue_suggestion", { itemId });
+    expect(queued.data.ok).toBe(true);
+    if (when === "after") await enableDirect();
+    const res = await ctx.app.app.request("/api/jobs", { headers });
+    expect(await res.json()).toMatchObject({ items: [{ id: queued.data.jobId, pendingWriteMode: "sidecar" }] });
   });
 
   it("queues an open suggestion and refuses a second queue", async () => {

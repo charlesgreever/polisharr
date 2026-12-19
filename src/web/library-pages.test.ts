@@ -59,3 +59,19 @@ describe("progressive library pages", () => {
     expect(result).toEqual({ items: [{ id: "only" }], nextOffset: null });
   });
 });
+
+it("keeps all loaded Review cards reachable after a new result sorts first", () => {
+  const loaded = ["b", "c", "d", "e"].map((id) => ({ id }));
+  const updated = [{ id: "a" }, ...loaded];
+  const polled = refreshFirstPage(loaded, updated.slice(0, 2), 2, updated.length);
+  const next = retainedNextOffset(polled.length, updated.length);
+  const visible = next === null ? polled : mergePage(polled, updated.slice(next));
+  expect(visible).toEqual(updated);
+});
+
+it("drops a removed row when a new row arrives on the only loaded page", () => {
+  const current = [{ id: "a" }, { id: "b" }];
+  const refreshed = refreshFirstPage(current, [{ id: "x" }, { id: "a" }], 2, 3);
+  expect(refreshed).toEqual([{ id: "x" }, { id: "a" }]);
+  expect(retainedNextOffset(refreshed.length, 3)).toBe(2);
+});

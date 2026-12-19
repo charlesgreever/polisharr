@@ -1,4 +1,6 @@
 import { StageTimer, type StageTimes } from "./stage-timing.ts";
+import { isExecutablePlan } from "./execution-input.ts";
+export { isExecutablePlan } from "./execution-input.ts";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
@@ -31,8 +33,21 @@ export function appleDoublePath(filePath: string): string | null {
   return join(dirname(filePath), `._${name}`);
 }
 
+export async function deleteMediaFile(path: string): Promise<void> {
+  try {
+    await unlink(path);
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+  }
+  await removeAppleDouble(path);
+}
+
 export async function removeReviewArtifact(path: string): Promise<void> {
   await tryUnlink(path);
+  await removeAppleDouble(path);
+}
+
+export async function removeAppleDouble(path: string): Promise<void> {
   const fork = appleDoublePath(path);
   if (fork) await tryUnlink(fork);
 }
@@ -219,6 +234,7 @@ export type OptimizeRequest = {
   onLog?: (text: string) => void;
   isCancelled?: () => boolean;
   jobId?: string;
+  outputPath?: string;
   nodeId?: string;
   mapSelectedTracks?: boolean;
   otherNodeBytes?: number;
@@ -236,10 +252,6 @@ export type OptimizeResult = {
 };
 
 export type Optimizer = (req: OptimizeRequest) => Promise<OptimizeResult>;
-
-export function isExecutablePlan(value: unknown): value is ExecutablePlan {
-  return Boolean(value && typeof value === "object" && value !== null && "origin" in value && "video" in value);
-}
 
 export function planFromSuggestion(suggestion: Suggestion, writeMode: WriteMode = "sidecar"): ExecutablePlan {
   const transcode = suggestion.actions.includes("transcode");
@@ -386,7 +398,7 @@ async function convert(req: OptimizeRequest, plan: ExecutablePlan, timer: StageT
   const workDir = optimizerWorkDir(req.reviewDir, req.nodeId, attempt);
   await claimOptimizerWorkDir(workDir);
   const suffix = req.jobId ? `-${attempt}` : "";
-  const sidecarPath = join(req.reviewDir, `${basename(req.sourcePath).replace(/\.[^.]+$/, "")}${suffix}.mkv`);
+  const sidecarPath = req.outputPath ?? join(req.reviewDir, `${basename(req.sourcePath).replace(/\.[^.]+$/, "")}${suffix}.mkv`);
   const temps: string[] = [];
   try {
     let current = req.sourcePath;
@@ -490,16 +502,7 @@ async function convert(req: OptimizeRequest, plan: ExecutablePlan, timer: StageT
     timer.next("validate");
     const output = await probeOutput(req.ffprobe, sidecarPath);
     throwIfSourceEndedEarly(sourceRead, req.report.durationSec);
-    if (output.durationSec <= 0 || (req.report.durationSec > 0 && output.durationSec < req.report.durationSec * 0.9)) {
-      const srcMin = Math.round(req.report.durationSec / 60);
-      const outMin = Math.round(output.durationSec / 60);
-      throw new Error(
-        isIsoPath(req.sourcePath)
-          ? `The remuxed file is ${outMin} minutes; the disc listing was ${srcMin} minutes. ffmpeg likely copied a short title instead of the feature.`
-          : "The finished file is missing duration or is shorter than the original.",
-      );
-    }
-    assertTrackIntegrity(plan, output, videoEncoded, req.report.videoCodec);
+    assertOutputIntegrity(plan, output, req.report, req.sourcePath, videoEncoded);
     return { sidecarPath, output, videoEncoded, stageMs: timer.finish() };
   } catch (error) {
     await removeReviewArtifact(sidecarPath);
@@ -512,12 +515,33 @@ async function convert(req: OptimizeRequest, plan: ExecutablePlan, timer: StageT
   }
 }
 
-function assertTrackIntegrity(plan: ExecutablePlan, output: InspectionReport, encoded: boolean, sourceCodec: string): void {
+export function assertOutputIntegrity(
+  plan: ExecutablePlan | undefined,
+  output: InspectionReport,
+  source: Pick<InspectionReport, "durationSec" | "videoCodec">,
+  sourcePath: string,
+  encoded = true,
+): void {
+  if (output.durationSec <= 0 || (source.durationSec > 0 && output.durationSec < source.durationSec * 0.9)) {
+    const srcMin = Math.round(source.durationSec / 60);
+    const outMin = Math.round(output.durationSec / 60);
+    throw new Error(
+      isIsoPath(sourcePath)
+        ? `The remuxed file is ${outMin} minutes; the disc listing was ${srcMin} minutes. ffmpeg likely copied a short title instead of the feature.`
+        : "The finished file is missing duration or is shorter than the original.",
+    );
+  }
   if (!output.videoCodec || output.videoCodec === "unknown" || output.width <= 0 || output.height <= 0) {
     throw new Error("The finished file has no playable video stream.");
   }
-  if (!encoded && plan.video.kind !== "copy" && output.videoCodec.toLowerCase() !== sourceCodec.toLowerCase()) {
-    throw new Error("The video codec changed while Polisharr copied the video.");
+  if (!plan) return;
+  if (!encoded && plan.video.kind !== "copy") {
+    if (plan.video.kind !== "size" || plan.video.mustEncode !== false) {
+      throw new Error("The worker skipped a required video encode.");
+    }
+    if (output.videoCodec.toLowerCase() !== source.videoCodec.toLowerCase()) {
+      throw new Error("The video codec changed while Polisharr copied the video.");
+    }
   }
   if (encoded && plan.video.kind !== "copy" && !new RegExp(plan.video.codec === "av1" ? "av1" : "hevc|h265", "i").test(output.videoCodec)) {
     throw new Error(`The finished file has ${output.videoCodec} video; the plan requested ${plan.video.codec.toUpperCase()}.`);
@@ -1250,7 +1274,7 @@ async function run(
   });
 }
 
-async function probeOutput(ffprobe: string, path: string): Promise<InspectionReport> {
+export async function probeOutput(ffprobe: string, path: string): Promise<InspectionReport> {
   const { stdout } = await execFileAsync(ffprobe, ["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", path], {
     maxBuffer: 1024 * 512,
     env: toolLocaleEnv(),

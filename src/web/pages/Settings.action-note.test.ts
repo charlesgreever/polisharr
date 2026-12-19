@@ -164,3 +164,16 @@ describe("settings action notes", () => {
     expect(textAfterAgent(host)).not.toContain("Sonarr refused the key.");
   });
 });
+
+it("shows a profile sync failure beside the Sync quality profiles button", async () => {
+  api.settings = async () => settings();
+  api.syncProfiles = async () => ({
+    results: [{ instanceId: "radarr-1", created: [], updated: [], failed: ["Could not list quality profiles."] }],
+  });
+  const host = await renderSettings();
+  const sync = [...host.querySelectorAll("button")].find((button) => button.textContent === "Sync quality profiles");
+  if (!sync) throw new Error("Missing Sync quality profiles button");
+  await act(async () => sync.click());
+  expect(host.querySelector(".ok")?.textContent).toBeUndefined();
+  expect(host.querySelector(".form-error")?.textContent ?? "").toMatch(/Greever Radarr.*could not/i);
+});

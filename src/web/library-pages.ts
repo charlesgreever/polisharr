@@ -28,7 +28,11 @@ export function refreshFirstPageByKey<T>(
   total: number,
   keyOf: (row: T) => string,
 ): T[] {
-  const firstIds = new Set(current.slice(0, pageSize).map(keyOf));
+  if (current.length <= pageSize) return incoming;
+  const first = current.slice(0, pageSize);
+  const last = incoming.at(-1);
+  const pivot = last ? first.findIndex((row) => keyOf(row) === keyOf(last)) : -1;
+  const firstIds = new Set(first.slice(0, pivot < 0 ? pageSize : pivot + 1).map(keyOf));
   const incomingIds = new Set(incoming.map(keyOf));
   const tail = current.filter((row) => !firstIds.has(keyOf(row)) && !incomingIds.has(keyOf(row)));
   return [...incoming, ...tail].slice(0, total);

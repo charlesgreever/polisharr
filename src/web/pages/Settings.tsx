@@ -90,6 +90,23 @@ export function SettingsPage({ firstRun, onChange }: { firstRun: FirstRun; onCha
     if (id === "playback" || id === "connections") document.getElementById(id)?.scrollIntoView({ block: "start" });
   }, [loaded, hasPlayback]);
 
+  async function syncQualityProfiles() {
+    if (!data) return;
+    try {
+      const { results } = await api.syncProfiles();
+      const messages = results.map((result) => {
+        const name = data.instances.find((row) => row.id === result.instanceId)?.name ?? "Library";
+        const counts = `${result.created.length} created, ${result.updated.length} updated`;
+        const failure = result.failed.length ? " · Sync failed. " + result.failed.join(", ") : "";
+        return `${name} · ${counts}${failure}`;
+      });
+      const failed = results.some((result) => result.failed.length > 0);
+      setNote("caps-sync", failed ? "bad" : "ok", messages.join(" · ") || "No connected libraries to sync.");
+    } catch (error) {
+      setNote("caps-sync", "bad", error instanceof Error ? error.message : "Profile sync failed.");
+    }
+  }
+
   const save = (noteId: string) => {
     if (!data) return;
     void api.saveSettings(data).then(() => api.settings()).then((payload) => {
@@ -298,7 +315,7 @@ export function SettingsPage({ firstRun, onChange }: { firstRun: FirstRun; onCha
           Assign a Polisharr profile after an eligible video transcode
         </label>
         <div className="flex flex-wrap items-center gap-2">
-          <button className="btn" type="button" onClick={() => void api.syncProfiles().then((r) => setNote("caps-sync", "ok", r.results.map((x) => `${x.created.length} created, ${x.updated.length} updated`).join(" · ") || "Profiles synced.")).catch((e: Error) => setNote("caps-sync", "bad", e.message))}>
+          <button className="btn" type="button" onClick={() => void syncQualityProfiles()}>
             Sync quality profiles
           </button>
           <Tip label="Sync quality profiles">Sync creates or repairs Polisharr-named profiles without changing other profiles or global quality-size limits. Auto-assign applies only after a video transcode and never starts a search. Sonarr assigns the profile to the whole series.</Tip>

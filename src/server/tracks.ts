@@ -27,7 +27,11 @@ export function suggestionTrackComparison(report: InspectionReport | null, sugge
     afterTracks.push(replaced ? "Audio: AAC 2.0 (replaced)" : "Audio: AAC 2.0 (added)");
   }
   return {
-    nowTracks: [...report.audio.map(audioTrackLabel), ...report.subtitles.map(subtitleTrackLabel)],
+    // Detected languages stay in the inspection until a job writes the tags to the new file.
+    nowTracks: [
+      ...report.audio.map((track) => audioTrackLabel(track.languagePending ? { ...track, language: "und" } : track)),
+      ...report.subtitles.map((track) => subtitleTrackLabel(track.languagePending ? { ...track, language: "und" } : track)),
+    ],
     afterTracks,
   };
 }

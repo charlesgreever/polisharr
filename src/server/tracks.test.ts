@@ -41,6 +41,21 @@ function suggestion(patch: Partial<Suggestion> = {}): Suggestion {
 }
 
 describe("suggestion track comparison", () => {
+  it("shows the untagged original before a plan writes a detected language", () => {
+    const detected = {
+      ...report,
+      audio: [{ ...report.audio[0], languagePending: true }],
+      subtitles: [{ index: 2, language: "spa", languagePending: true, codec: "srt", title: "", untagged: false, forced: false, sdh: false }],
+    };
+    const plan = suggestion({
+      actions: ["tracks"], keepSubs: [2], keepAudioLanguages: { "1": "eng" }, keepSubsLanguages: { "2": "spa" },
+    });
+    expect(suggestionTrackComparison(detected, plan)).toEqual({
+      nowTracks: ["Audio: und ac3 5.1", "Subtitle: und srt"],
+      afterTracks: ["Audio: eng ac3 5.1", "Subtitle: spa srt"],
+    });
+  });
+
   it("shows added stereo when the original mix stays", () => {
     expect(suggestionTrackComparison(report, suggestion()).afterTracks).toEqual([
       "Audio: eng ac3 5.1",

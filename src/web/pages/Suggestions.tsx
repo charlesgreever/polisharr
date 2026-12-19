@@ -1,353 +1,326 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { api, type ClusterNode, type SuggestionFilters, type SuggestionRow } from "../api";
+import { api, formatGbHour, formatSize, type ClusterNode, type SuggestionFilters, type SuggestionRow } from "../api";
+import { ConfirmAll, DetailToggle, LoadedSelection, SizeComparison } from "../components/DecisionControls";
 import { EncodeNodeSelect } from "../components/EncodeNodeSelect";
-import { bulkEncodeNeed } from "../encode-node";
+import { Icons } from "../components/icons";
+import { Poster, StateLabel } from "../components/ListControls";
 import { PagedListControls } from "../components/PagedListControls";
 import { PageHead } from "../components/Shell";
-import { FilterChip, MediaSnapshot, Tip } from "../components/ui";
-import {
-  loadedSelection,
-  queueAllConfirmCopy,
-  queueBatchCopy,
-  selectLoaded,
-  suggestionViewIsFiltered,
-  toggleRange,
-} from "../suggestion-selection";
+import { PlanSummary, SuggestionPlan } from "../components/SuggestionPlan";
+import { FilterChip, Tip } from "../components/ui";
+import { ANY_OPEN_NODE_ID, bulkEncodeNeed, capableEncodeNodes } from "../encode-node";
+import { queueAllConfirmCopy, queueBatchCopy, selectLoaded, suggestionViewIsFiltered, toggleRange } from "../suggestion-selection";
 import { usePagedList } from "../use-paged-list";
+
+type RowAction = "queue" | "dismiss";
 
 export function SuggestionsPage() {
   const [params, setParams] = useSearchParams();
-  const [q, setQ] = useState(params.get("q") ?? "");
-  const [debouncedQ, setDebouncedQ] = useState(q);
+  const query = params.get("q") ?? "";
+  const sort = params.get("sort") === "savings" ? "savings" : "title";
+  const [search, setSearch] = useState(query);
+  const [filters, setFilters] = useState<SuggestionFilters>({});
+  const [showFilters, setShowFilters] = useState(false);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [anchorId, setAnchorId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmAll, setConfirmAll] = useState(false);
-  const [msg, setMsg] = useState("");
-  const confirmRef = useRef<HTMLButtonElement>(null);
-  const headerRef = useRef<HTMLInputElement>(null);
-  const busyRef = useRef(false);
-  const [filters, setFilters] = useState<SuggestionFilters>({});
-  const [sort, setSort] = useState<"title" | "savings">(params.get("sort") === "savings" ? "savings" : "title");
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState<{ text: string; id?: string }>();
   const [nodes, setNodes] = useState<ClusterNode[]>([]);
+  const [nodeError, setNodeError] = useState("");
   const [defaultNodeId, setDefaultNodeId] = useState("");
-  const [encodeNodeId, setEncodeNodeId] = useState("");
+  const [node, setNode] = useState("");
 
   useEffect(() => {
-    const t = setTimeout(() => {
-      const next = new URLSearchParams();
-      if (q) next.set("q", q);
-      if (sort === "savings") next.set("sort", "savings");
-      setParams(next);
-      setDebouncedQ(q);
-      setSelected({});
-      setAnchorId(null);
+    if (search === query) return;
+    const timer = setTimeout(() => {
+      const next = new URLSearchParams(params);
+      if (search) next.set("q", search);
+      else next.delete("q");
+      setParams(next, { replace: true });
     }, 280);
-    return () => clearTimeout(t);
-  }, [q, sort, setParams]);
+    return () => clearTimeout(timer);
+  }, [search, query, params, setParams]);
+
   useEffect(() => {
     void api.nodes().then((payload) => {
       setNodes(payload.nodes);
       setDefaultNodeId(payload.defaultEncodeNodeId);
-      setEncodeNodeId((current) => current || payload.defaultEncodeNodeId);
-    }).catch(() => undefined);
+      setNode(payload.defaultEncodeNodeId);
+    }).catch(() => setNodeError("Could not load encode nodes. Jobs will use the default setting."));
   }, []);
+
   const list = usePagedList({
-    queryKey: JSON.stringify([debouncedQ, filters, sort]),
-    loadPage: (offset, limit) => api.suggestions(debouncedQ, filters, offset, limit, sort),
+    queryKey: JSON.stringify([query, filters, sort]),
+    loadPage: (offset, limit) => api.suggestions(query, filters, offset, limit, sort),
     keyOf: (row: SuggestionRow) => row.id,
   });
-  const items = list.items;
-  const loadedIds = items.map((row) => row.id);
-  const selectedIds = loadedIds.filter((id) => selected[id]);
-  const header = loadedSelection(loadedIds, selected);
-  const filteredView = suggestionViewIsFiltered(debouncedQ, filters);
-  const nodeId = encodeNodeId || undefined;
+  const { items, total } = list;
+  const available = items.filter((item) => !item.destination);
+  const loadedIds = available.map((item) => item.id);
+  const chosen = available.filter((item) => selected[item.id]);
+  const need = bulkEncodeNeed(available.map((item) => item.actions.includes("transcode") ? item.after.codec?.toLowerCase() : null));
+  const capable = capableEncodeNodes(nodes, need);
+  const nodeId = nodes.length <= 1 ? node || undefined
+    : node === ANY_OPEN_NODE_ID || capable.some((n) => n.id === node) ? node : capable[0]?.id ?? ANY_OPEN_NODE_ID;
+  const filtered = suggestionViewIsFiltered(search, filters);
+  const filterCount = Object.values(filters).filter(Boolean).length;
+  const locked = busy || search !== query;
+  const canQueue = !locked && (available.length > 0 || list.nextOffset != null);
+  const direct = items[0]?.writeMode === "direct";
 
-  useEffect(() => {
-    if (headerRef.current) headerRef.current.indeterminate = header === "some";
-  }, [header]);
+  function resetSelection() {
+    setSelected({});
+    setAnchorId(null);
+    setMessage("");
+    setError(undefined);
+  }
 
-  useEffect(() => {
-    if (!confirmAll) return;
-    confirmRef.current?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setConfirmAll(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [confirmAll]);
+  function clearFilters() {
+    setFilters({});
+    setSearch("");
+    resetSelection();
+  }
 
-  async function runBatch(action: () => Promise<{ queued: number; skipped: number }>) {
-    if (busyRef.current) return;
-    busyRef.current = true;
+  function changeSort(value: string) {
+    const next = new URLSearchParams(params);
+    if (value === "savings") next.set("sort", value);
+    else next.delete("sort");
+    resetSelection();
+    setParams(next, { replace: true });
+  }
+
+  async function run(action: () => Promise<string>, item?: SuggestionRow) {
+    if (locked) return;
     setBusy(true);
+    setError(undefined);
+    setMessage("");
     try {
-      const result = await action();
-      setMsg(queueBatchCopy(result.queued, result.skipped));
-      setSelected({});
+      const text = await action();
+      setMessage(text);
+      setSelected((current) => item ? selectLoaded([item.id], current, false) : {});
       setAnchorId(null);
-      await list.reload();
-    } catch (error) {
-      setMsg(error instanceof Error ? error.message : "The queue request failed.");
+      await list.refresh();
+    } catch (cause) {
+      setError({ id: item?.id, text: cause instanceof Error ? cause.message : "Could not update suggestions." });
     } finally {
-      busyRef.current = false;
       setBusy(false);
     }
   }
 
+  function queueBatch(which: "selected" | "next" | "all") {
+    void run(async () => {
+      const result = which === "selected"
+        ? await api.queueSelected(chosen.map((row) => row.id), nodeId)
+        : await api.queueFiltered(query, filters, nodeId, which === "next" ? { sort, limit: 10 } : { sort });
+      return queueBatchCopy(result.queued, result.skipped);
+    });
+  }
+
+  function apply(item: SuggestionRow, action: RowAction) {
+    void run(async () => {
+      if (action === "dismiss") {
+        await api.dismiss(item.id);
+        return `Dismissed the suggestion for ${item.displayTitle}.`;
+      }
+      await api.queue({ suggestionId: item.id, assignedNodeId: nodeId });
+      return `Queued ${item.displayTitle}.`;
+    }, item);
+  }
+
   return (
-    <section>
-      <PageHead title="Suggestions" />
-      <div className="mt-5 space-y-4 rounded-2xl border border-gray-200 bg-white p-4 shadow-theme-sm dark:border-gray-800 dark:bg-white/[0.03]">
-        <input className="h-10 w-full" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search suggestions" />
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">
-          <FilterField label="Type">
-            <select className="h-10 w-full" value={filters.type ?? ""} onChange={(event) => setFilter("type", event.target.value)}>
-              <option value="">Movies and TV</option><option value="movie">Movies</option><option value="episode">TV episodes</option>
-            </select>
-          </FilterField>
-          <FilterField label="Resolution">
-            <select className="h-10 w-full" value={filters.resolution ?? ""} onChange={(event) => setFilter("resolution", event.target.value)}>
-              <option value="">Any resolution</option><option value="1080p">1080p</option><option value="4k">4K</option>
-            </select>
-          </FilterField>
-          <FilterField label="HDR">
-            <select className="h-10 w-full" value={filters.hdr ?? ""} onChange={(event) => setFilter("hdr", event.target.value)}>
-              <option value="">HDR and SDR</option><option value="hdr">HDR</option><option value="sdr">SDR</option>
-            </select>
-          </FilterField>
-          <FilterField label="Codec">
-            <select className="h-10 w-full" value={filters.codec ?? ""} onChange={(event) => setFilter("codec", event.target.value)}>
-              <option value="">Any codec</option><option value="h264">H.264</option><option value="hevc">HEVC</option><option value="av1">AV1</option>
-            </select>
-          </FilterField>
-          <FilterField label="Sort" tip="Largest savings puts the biggest estimated disk wins first.">
-            <select className="h-10 w-full" value={sort} onChange={(event) => setSort(event.target.value === "savings" ? "savings" : "title")}>
-              <option value="title">Title</option>
-              <option value="savings">Largest savings</option>
-            </select>
-          </FilterField>
-        </div>
-        <div>
-          <div className="mb-2 text-xs font-medium uppercase tracking-wide text-muted">Show</div>
-          <div className="flex flex-wrap gap-2">
-            {(["overCap", "extraTracks", "exempt", "hardwareWarning"] as const).map((key) => (
-              <FilterChip
-                key={key}
-                pressed={filters[key] === true}
-                onToggle={() => {
-                  setSelected({});
-                  setAnchorId(null);
-                  setFilters((current) => ({ ...current, [key]: current[key] ? undefined : true }));
-                }}
-              >
-                {filterLabel(key)}
-              </FilterChip>
-            ))}
-          </div>
-        </div>
-        <div className="flex flex-col gap-3 border-t border-gray-200 pt-4 dark:border-gray-800 lg:flex-row lg:items-center lg:justify-between">
-          <EncodeNodeSelect
-            nodes={nodes}
-            value={encodeNodeId}
-            defaultNodeId={defaultNodeId}
-            need={bulkEncodeNeed(items.map((row) => row.after.codec))}
-            onChange={setEncodeNodeId}
-          />
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1">
-              <button
-                className="btn-secondary"
-                type="button"
-                disabled={busy || list.total === 0}
-                onClick={() => void runBatch(() => api.queueFiltered(debouncedQ, filters, nodeId, { sort, limit: 10 }))}
-              >
-                Queue next 10
-              </button>
-              <Tip label="Queue next 10">Takes the first 10 rows in the current sort. Titles already queued or in Review are skipped.</Tip>
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <button
-                className="btn-secondary"
-                type="button"
-                disabled={busy || list.total === 0}
-                onClick={() => setConfirmAll(true)}
-              >
-                {`Queue all (${list.total})`}
-              </button>
-              <Tip label="Queue all">Asks before it adds the rest of this list. Checked rows queue on their own.</Tip>
-            </span>
-            <button
-              className="btn"
-              type="button"
-              disabled={busy || selectedIds.length === 0}
-              onClick={() => void runBatch(() => api.queueSelected(selectedIds, nodeId))}
-            >
-              {`Queue selected (${selectedIds.length})`}
+    <>
+      <section className="collection decisions">
+        <PageHead title="Suggestions">
+          <div className="button-row">
+            {items.length > 0 && <span className="write-mode">
+              <StateLabel tone={direct ? "warn" : "neutral"}>{direct ? "Replace originals automatically" : "Review before replacing"}</StateLabel>
+              <Tip label="Finished files">{direct
+                ? "Direct write is on. Polisharr checks this setting when a job starts and replaces the original after it checks the finished copy."
+                : "Polisharr checks this setting when a job starts. Finished copies go to Review until you choose Keep or Discard."}</Tip>
+            </span>}
+            <button className="btn-secondary" type="button" aria-label="Refresh" disabled={busy || list.loading} onClick={() => void list.refresh()}>
+              {Icons.refresh()}<span>Refresh</span>
             </button>
           </div>
+        </PageHead>
+        <div className="list-toolbar suggestion-tools">
+          <strong>{total.toLocaleString()} {total === 1 ? "suggestion" : "suggestions"}</strong>
+          <label className="history-search">
+            {Icons.search({ width: 16, height: 16 })}
+            <input type="search" value={search} placeholder="Search suggestions" aria-label="Search suggestions"
+              onChange={(e) => { resetSelection(); setSearch(e.target.value); }} />
+          </label>
+          <button className="btn-secondary" type="button" aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)}>
+            {Icons.sliders()} Filters{filterCount ? ` (${filterCount})` : ""}
+          </button>
+          <select value={sort} aria-label="Sort suggestions" onChange={(e) => changeSort(e.target.value)}>
+            <option value="title">Title A to Z</option><option value="savings">Largest savings</option>
+          </select>
+          {filtered && <button type="button" className="section-link" onClick={clearFilters}>{Icons.close()} Clear</button>}
         </div>
-      </div>
-      {confirmAll && (
-        <div className="modal-scrim" role="presentation" onClick={() => setConfirmAll(false)}>
-          <div
-            className="modal-card glass space-y-3 p-5"
-            role="dialog"
-            aria-labelledby="queue-all-title"
-            aria-modal="true"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <h2 id="queue-all-title" className="text-sm font-semibold tracking-wide text-ink">Queue all suggestions?</h2>
-            <p className="m-0 text-sm leading-5 text-muted">{queueAllConfirmCopy(list.total, filteredView)}</p>
-            <div className="flex flex-wrap gap-2">
-              <button
-                ref={confirmRef}
-                className="btn"
-                type="button"
-                onClick={() => {
-                  setConfirmAll(false);
-                  void runBatch(() => api.queueFiltered(debouncedQ, filters, nodeId, { sort }));
-                }}
-              >
-                Queue all
-              </button>
-              <button className="btn-secondary" type="button" onClick={() => setConfirmAll(false)}>
-                Cancel
-              </button>
+        {showFilters && <Filters filters={filters} onChange={(next) => { resetSelection(); setFilters(next); }} />}
+        {nodeError && <p className="job-warning" role="alert">{nodeError}</p>}
+        {message && <p className="decision-message" role="status">{message}</p>}
+        {error && !error.id && <p className="form-error" role="alert">{error.text}</p>}
+        {!items.length && list.loading && <div className="empty">Loading suggestions…</div>}
+        {!items.length && !list.loading && !list.error && <div className="list-panel decision-empty">
+          {filtered ? Icons.search() : Icons.check()}
+          <strong>{filtered ? "No Matching Suggestions" : "No Open Suggestions"}</strong>
+          {filtered ? <button className="btn-secondary" type="button" onClick={clearFilters}>Clear search and filters</button> : <>
+            <p>Polisharr lists files here when an inspection finds a change to suggest.</p>
+            <div className="button-row">
+              <Link className="btn-secondary" to="/movies">{Icons.film()}Movies</Link>
+              <Link className="btn-secondary" to="/series">{Icons.series()}Series</Link>
             </div>
-          </div>
-        </div>
-      )}
-      {items.length === 0 && list.loading && <div className="empty">Loading suggestions…</div>}
-      {items.length === 0 && !list.loading && !list.error && <div className="empty">No open work. Healthy files stay off this list.</div>}
-      {items.length > 0 && (
-        <div className="table-card">
-          <table>
-            <thead>
-              <tr>
-                <th className="w-10">
-                  <input
-                    ref={headerRef}
-                    className="size-4 accent-accent"
-                    type="checkbox"
-                    checked={header === "all"}
-                    aria-label="Select loaded suggestions"
-                    onChange={() => undefined}
-                    onClick={(event) => {
-                      event.preventDefault();
-                      setSelected((current) => selectLoaded(loadedIds, current, header !== "all"));
-                    }}
-                  />
-                </th>
-                <th>Title</th>
-                <th>Why</th>
-                <th>Now</th>
-                <th>
-                  <span className="inline-flex items-center gap-1">
-                    <button type="button" onClick={() => setSort((current) => current === "savings" ? "title" : "savings")}>
-                      After
-                      <span className="ml-1 text-xs font-normal text-muted">{sort === "savings" ? "Largest savings" : "Title"}</span>
-                    </button>
-                    <Tip label="After">After size stays blank when the video will not shrink. Largest savings puts the biggest estimated disk wins first.</Tip>
-                  </span>
+          </>}
+        </div>}
+        {items.length > 0 && (
+          <div className="list-panel">
+            <div className="decision-bulk">
+              <LoadedSelection label="Select loaded suggestions" disabled={locked} total={available.length} count={chosen.length}
+                onChange={(on) => { setSelected(selectLoaded(loadedIds, {}, on)); setAnchorId(null); }}>
+                <SelectionSummary chosen={chosen} />
+              </LoadedSelection>
+              <div className="decision-node">
+                <EncodeNodeSelect nodes={nodes} value={node} defaultNodeId={defaultNodeId} need={need} onChange={setNode} disabled={busy} />
+              </div>
+              <div className="button-row">
+                <button className="btn-secondary" type="button" disabled={!canQueue} onClick={() => queueBatch("next")}>Queue next 10</button>
+                <button className="btn-secondary" type="button" disabled={!canQueue} onClick={() => setConfirmAll(true)}>Queue all ({total})</button>
+                <button className="btn" type="button" disabled={locked || !chosen.length} onClick={() => queueBatch("selected")}>
+                  {Icons.queue()}Queue selected ({chosen.length})
+                </button>
+                <Tip label="Queue suggestions">Shift-click to select a range. Queue next 10 takes up to ten available files in this order. Queue all includes every matching page and asks for confirmation.</Tip>
+              </div>
+            </div>
+            <table className="suggestion-list">
+              <thead><tr>
+                <th>Title &amp; source</th>
+                <th>Planned changes</th>
+                <th aria-sort={sort === "savings" ? "descending" : undefined}>
+                  <button type="button" onClick={() => changeSort(sort === "savings" ? "title" : "savings")}>Estimated size</button>
                 </th>
                 <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((item) => (
-                <tr key={item.id}>
-                  <td>
-                    <input
-                      className="size-4 accent-accent"
-                      type="checkbox"
-                      checked={Boolean(selected[item.id])}
-                      aria-label={`Select ${item.displayTitle}`}
-                      onChange={() => undefined}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        const checked = !selected[item.id];
-                        setSelected((current) => (
-                          event.shiftKey
-                            ? toggleRange(loadedIds, current, anchorId, item.id, checked)
-                            : selectLoaded([item.id], current, checked)
-                        ));
-                        setAnchorId(item.id);
-                      }}
-                    />
-                  </td>
-                  <td className="min-w-44">
-                    <Link
-                      className="font-medium text-ink hover:text-accent"
-                      to={item.href || (item.type === "episode" ? `/series/episodes/${item.itemId}` : `/movies/${item.itemId}`)}
-                    >
-                      {item.displayTitle}
-                    </Link>
-                    <div className="mt-0.5 text-xs text-muted">{item.instanceName}</div>
-                  </td>
-                  <td className="max-w-sm">
-                    <ul className="space-y-1 text-sm leading-5 text-muted">
-                      {item.reasons.map((reason, index) => (
-                        <li key={`${index}:${reason}`}>{reason}</li>
-                      ))}
-                    </ul>
-                    {item.warning && <p className="mt-1 text-xs text-warn">{item.warning}</p>}
-                  </td>
-                  <td><MediaSnapshot snapshot={item.now} /></td>
-                  <td><MediaSnapshot snapshot={item.after} savingsBytes={item.estimatedSavingsBytes} emphasize /></td>
-                  <td>
-                    <div className="flex min-w-24 flex-col gap-1.5">
-                      <button className="btn" type="button" onClick={() => void api.queue({ suggestionId: item.id, assignedNodeId: encodeNodeId || undefined }).then(() => setMsg("Added to queue."))}>
-                        Queue
-                      </button>
-                      <button className="btn-secondary danger" type="button" onClick={() => void api.dismiss(item.id).then(list.reload)}>
-                        Dismiss
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      <PagedListControls loading={list.loading} error={list.error} nextOffset={list.nextOffset} noun="suggestions" onLoadMore={list.loadMore} onRetry={list.reload} />
-      {msg && <p className="mt-3 text-sm">{msg}</p>}
-    </section>
+              </tr></thead>
+              <tbody>
+                {items.map((item) => <Suggestion key={item.id} item={item} locked={locked}
+                  checked={!item.destination && Boolean(selected[item.id])} onSelect={(range) => {
+                    const checked = !selected[item.id];
+                    setSelected((current) => range ? toggleRange(loadedIds, current, anchorId, item.id, checked)
+                      : selectLoaded([item.id], current, checked));
+                    setAnchorId(item.id);
+                  }} onAction={(action) => apply(item, action)} error={error?.id === item.id ? error.text : undefined} />)}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <PagedListControls loading={list.loading} error={list.error} nextOffset={list.nextOffset} noun="suggestions" onLoadMore={list.loadMore} onRetry={list.reload} />
+      </section>
+      {confirmAll && <ConfirmAll action="Queue all" title="Queue All Suggestions?" onCancel={() => setConfirmAll(false)}
+        onConfirm={() => { setConfirmAll(false); queueBatch("all"); }}>
+        {queueAllConfirmCopy(total, filtered, direct)}
+      </ConfirmAll>}
+    </>
   );
+}
 
-  function setFilter(key: "type" | "resolution" | "hdr" | "codec", value: string) {
-    setSelected({});
-    setAnchorId(null);
-    if (key === "type" && (value === "" || value === "movie" || value === "episode")) {
-      setFilters((current) => ({ ...current, type: value || undefined }));
-    }
-    if (key === "resolution" && (value === "" || value === "1080p" || value === "4k")) {
-      setFilters((current) => ({ ...current, resolution: value || undefined }));
-    }
-    if (key === "hdr" && (value === "" || value === "hdr" || value === "sdr")) {
-      setFilters((current) => ({ ...current, hdr: value || undefined }));
-    }
-    if (key === "codec" && (value === "" || value === "h264" || value === "hevc" || value === "av1")) {
-      setFilters((current) => ({ ...current, codec: value || undefined }));
-    }
+function SelectionSummary({ chosen }: { chosen: SuggestionRow[] }) {
+  if (!chosen.length) return <>Select loaded</>;
+  const files = new Map<string, SuggestionRow>();
+  for (const item of chosen) {
+    if (!files.has(item.fileItemId)) files.set(item.fileItemId, item);
   }
-}
-
-function FilterField({ label, tip, children }: { label: string; tip?: string; children: ReactNode }) {
+  const estimated = [...files.values()].filter((item) => item.estimatedSavingsBytes != null);
+  const savings = estimated.reduce((sum, item) => sum + (item.estimatedSavingsBytes ?? 0), 0);
+  const scope = estimated.length < files.size ? ` for ${estimated.length} of ${files.size} files` : "";
   return (
-    <label className="block text-sm">
-      <span className="mb-1 flex items-center gap-1 text-xs font-medium uppercase tracking-wide text-muted">
-        {label}
-        {tip ? <Tip label={label}>{tip}</Tip> : null}
-      </span>
-      {children}
-    </label>
+    <>
+      {chosen.length} selected
+      {files.size < chosen.length && <small>{files.size} distinct {files.size === 1 ? "file" : "files"}</small>}
+      <small>{estimated.length ? `Est. savings of ${formatSize(savings)}${scope}` : "No size estimates"}</small>
+    </>
   );
 }
 
-function filterLabel(key: "overCap" | "extraTracks" | "exempt" | "hardwareWarning"): string {
-  return { overCap: "Over cap", extraTracks: "Extra tracks", exempt: "Exempt", hardwareWarning: "Hardware warnings" }[key];
+function Suggestion({ item, locked, checked, onSelect, onAction, error }: {
+  item: SuggestionRow;
+  locked: boolean;
+  checked: boolean;
+  onSelect: (range: boolean) => void;
+  onAction: (action: RowAction) => void;
+  error?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const { destination, now, after } = item;
+  const active = destination === "queue" || destination === "review";
+  return (
+    <>
+      <tr data-selected={checked} className="suggestion-entry">
+        <td>
+          <div className="suggestion-title">
+            <input type="checkbox" checked={checked} disabled={locked || !!destination} aria-label={`Select ${item.displayTitle}`}
+              onChange={() => undefined} onClick={(e) => onSelect(e.shiftKey)} />
+            <Link className="media-title" to={item.href}>
+              <Poster itemId={item.hasPoster ? item.itemId : null} series={item.type === "episode"} />
+              <span>{item.displayTitle}
+                <small>{[item.instanceName, now.quality || item.quality].filter(Boolean).join(" · ")}</small>
+              </span>
+            </Link>
+          </div>
+        </td>
+        <td>
+          <PlanSummary item={item} />
+          <DetailToggle open={open} title={item.displayTitle} onClick={() => setOpen(!open)}>Plan details</DetailToggle>
+        </td>
+        <td>
+          <SizeComparison before={now.sizeBytes} after={after.sizeBytes} estimate
+            fallback={destination === "search" ? "Search only" : after.sizePerHourGb
+              ? `Target ${formatGbHour(after.sizePerHourGb)}` : "No size estimate"} />
+        </td>
+        <td>
+          <div className="suggestion-actions">
+            {active ? <Link className="section-link" to={`/${destination}`}>{destination === "review" ? "In Review" : "In queue"}{Icons.chevron()}</Link>
+              : destination === "search" ? <Link className="btn-secondary" to={item.href}>Open title</Link>
+              : <button className="btn" type="button" disabled={locked} onClick={() => onAction("queue")}>{Icons.queue()}Queue</button>}
+            {!active && <button className="dismiss" type="button" disabled={locked} onClick={() => onAction("dismiss")}>{Icons.close()}Dismiss</button>}
+          </div>
+        </td>
+      </tr>
+      {(item.warning || error || open) && <tr data-selected={checked} className="suggestion-extra"><td colSpan={4}>
+        {item.warning && <p className="decision-warning">{Icons.flag()}{item.warning}</p>}
+        {error && <p role="alert" className="form-error">{error}</p>}
+        {open && <SuggestionPlan item={item} />}
+      </td></tr>}
+    </>
+  );
+}
+
+const filterOptions = [
+  ["type", "Type", [["", "Movies and TV"], ["movie", "Movies"], ["episode", "TV episodes"]]],
+  ["resolution", "Resolution", [["", "Any resolution"], ["1080p", "1080p"], ["4k", "4K"]]],
+  ["hdr", "HDR", [["", "HDR and SDR"], ["hdr", "HDR"], ["sdr", "SDR"]]],
+  ["codec", "Codec", [["", "Any codec"], ["h264", "H.264"], ["hevc", "HEVC"], ["av1", "AV1"]]],
+] as const;
+const flags = [["overCap", "Over cap"], ["extraTracks", "Extra tracks"], ["exempt", "Exempt"], ["hardwareWarning", "Hardware warnings"]] as const;
+
+function Filters({ filters, onChange }: { filters: SuggestionFilters; onChange: (value: SuggestionFilters) => void }) {
+  return (
+    <div className="list-panel suggestion-filters">
+      {filterOptions.map(([key, label, options]) => (
+        <select key={key} aria-label={label} value={filters[key] ?? ""} onChange={(e) => {
+          const option = options.find(([value]) => value === e.target.value);
+          if (option) onChange({ ...filters, [key]: option[0] || undefined });
+        }}>
+          {options.map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+        </select>
+      ))}
+      <div className="button-row">
+        {flags.map(([key, label]) => <FilterChip key={key} pressed={!!filters[key]}
+          onToggle={() => onChange({ ...filters, [key]: filters[key] ? undefined : true })}>{label}</FilterChip>)}
+      </div>
+    </div>
+  );
 }

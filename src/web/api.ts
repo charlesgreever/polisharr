@@ -1,5 +1,8 @@
-import type { ActivityDay, ActivityOutcomes, ActivityWeek, HistoryComparison, RecoveredSizes, SeriesSort } from "../server/types";
-export type { ActivityDay, ActivityOutcomes, ActivityWeek, HistoryComparison, SeriesSort };
+import type {
+  ActivityDay, ActivityOutcomes, ActivityWeek, HistoryComparison, RecoveredSizes,
+  ReviewAudioTrack, ReviewCompareFrame as MeasuredFrame, SeriesSort, SuggestionListing,
+} from "../server/types";
+export type { ActivityDay, ActivityOutcomes, ActivityWeek, HistoryComparison, ReviewAudioTrack, SeriesSort };
 
 async function connectionTest(path: string): Promise<{ ok: boolean; message?: string }> {
   const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" } });
@@ -451,19 +454,7 @@ export type LibraryRow = {
   resolution?: string;
   links?: ExternalLink[];
 };
-export type SuggestionRow = {
-  id: string;
-  itemId: string;
-  displayTitle: string;
-  instanceName?: string;
-  type?: "movie" | "episode";
-  href?: string;
-  reasons: string[];
-  warning: string | null;
-  estimatedSavingsBytes: number | null;
-  now: { codec: string | null; quality: string | null; sizeBytes: number | null; sizePerHourGb: number | null; tracks: string[] };
-  after: { codec: string | null; quality: string | null; sizeBytes: number | null; sizePerHourGb: number | null; tracks: string[] };
-};
+export type SuggestionRow = Omit<SuggestionListing, "dismissed" | "keepAudio" | "keepSubs" | "category">;
 export type SuggestionFilters = {
   type?: "movie" | "episode";
   resolution?: "1080p" | "4k";
@@ -545,22 +536,9 @@ export type PlaybackSettingsPayload = {
   historyDays: number;
   historyMaxOccurrences: number;
 };
-export type ReviewAudioTrack = {
-  index: number;
-  language: string;
-  channels: number;
-  codec: string;
-  default?: boolean;
-};
-export type ReviewCompareFrame = {
-  codec: string | null;
-  sizeBytes: number | null;
-  sizePerHourGb: number | null;
-  durationSec: number;
-  tracks: string;
-  audio?: ReviewAudioTrack[];
-};
+export type ReviewCompareFrame = Omit<MeasuredFrame, "quality"> & { quality?: string | null };
 export type ReviewRow = {
+  href?: string;
   id: string;
   displayTitle: string;
   status: "pending" | "waiting" | "keeping" | "discarding";

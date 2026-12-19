@@ -300,6 +300,20 @@ export type Suggestion = {
   mustEncode?: boolean;
 };
 
+export type SuggestionListing = Suggestion & {
+  fileItemId: string;
+  displayTitle: string;
+  instanceName?: string;
+  type?: LibraryItem["type"];
+  href: string;
+  quality?: string;
+  hasPoster: boolean;
+  writeMode: WriteMode;
+  destination: "queue" | "review" | "search" | null;
+  now: { tracks: string[]; container?: string; tracksAvailable: boolean };
+  after: { tracks: string[] };
+};
+
 export type LibraryItem = {
   id: string;
   instanceId: string;

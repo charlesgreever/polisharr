@@ -5,6 +5,7 @@ import { App } from "./App";
 import { applyTheme, resolveTheme } from "./theme";
 import "./index.css";
 import "./lists.css";
+import "./decisions.css";
 import "./home.css";
 
 applyTheme(resolveTheme());

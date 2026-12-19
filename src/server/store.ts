@@ -1,5 +1,7 @@
+import { extname } from "node:path";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
+import { isArrSearchOnly } from "./arr-search.ts";
 import { defaultAlertState, parseAlertState, type AlertState } from "./alerts.ts";
 import type {
   ActivityDay,
@@ -33,6 +35,7 @@ import type {
   SeriesSort,
   Settings,
   Suggestion,
+  SuggestionListing,
   VideoTarget,
 } from "./types.ts";
 import { activityOutcomes, PLAYBACK_HISTORY_DAYS, PLAYBACK_HISTORY_MAX } from "./types.ts";
@@ -1124,13 +1127,21 @@ export class Store {
     query = "",
     filters: SuggestionFilters = {},
     sort: "title" | "savings" = "title",
-  ): Page<Suggestion & { displayTitle: string; instanceName?: string; type?: LibraryItem["type"]; quality?: string; hasPoster: boolean }> {
-    const filtered = suggestionWhere(query, filters, this.getSettings());
+  ): Page<SuggestionListing> {
+    const settings = this.getSettings();
+    const filtered = suggestionWhere(query, filters, settings);
     const joins = "FROM suggestions s LEFT JOIN library_items i ON i.id = s.item_id LEFT JOIN instances n ON n.id = i.instance_id LEFT JOIN inspections ins ON ins.item_id = i.id";
     const total = Number((this.db.prepare(`SELECT COUNT(*) AS n ${joins} WHERE ${filtered.where}`).get(...filtered.params) as { n: number }).n);
     const order = suggestionOrder(sort);
+    // Queue and Review lock every episode stored in the same library file.
+    const fileItems = `SELECT f.id FROM library_items f WHERE f.path = i.path AND f.instance_id = i.instance_id
+                       AND (i.path <> '' OR f.id = i.id)`;
     const rows = this.db.prepare(
-      `SELECT s.payload, i.type AS item_type, i.title AS item_title, i.show_title AS item_show_title,
+      `SELECT s.payload, i.type AS item_type, i.title AS item_title, i.path AS item_path,
+              EXISTS(SELECT 1 FROM reviews WHERE item_id IN (${fileItems})) AS in_review,
+              EXISTS(SELECT 1 FROM jobs WHERE item_id IN (${fileItems}) AND status IN ('queued','held','paused','running')) AS in_queue,
+              (${fileItems} ORDER BY f.season, f.episode, f.id LIMIT 1) AS file_item_id,
+              i.show_title AS item_show_title,
               i.season AS item_season, i.episode AS item_episode, i.episode_title AS item_episode_title,
               i.quality AS item_quality, i.poster_bytes AS item_poster_bytes, i.poster_remote AS item_poster_remote,
               n.name AS item_instance_name, ins.report AS inspection_report
@@ -1139,7 +1150,7 @@ export class Store {
        ORDER BY ${order}
        LIMIT ? OFFSET ?`,
     ).all(...filtered.params, limit, offset) as Record<string, unknown>[];
-    return page(rows.map((row) => {
+    return page(rows.map((row): SuggestionListing => {
       const suggestion = JSON.parse(String(row.payload)) as Suggestion;
       const report = row.inspection_report == null
         ? null
@@ -1147,7 +1158,15 @@ export class Store {
       const tracks = suggestionTrackComparison(report, suggestion);
       return {
         ...suggestion,
-        now: { ...suggestion.now, tracks: tracks.nowTracks },
+        writeMode: settings.writeMode,
+        fileItemId: String(row.file_item_id ?? suggestion.itemId),
+        destination: row.in_review ? "review" : row.in_queue ? "queue" : isArrSearchOnly(suggestion.actions) ? "search" : null,
+        now: {
+          ...suggestion.now,
+          tracks: tracks.nowTracks,
+          tracksAvailable: report?.listingState === "complete",
+          container: extname(String(row.item_path ?? "")).slice(1).toUpperCase() || undefined,
+        },
         after: { ...suggestion.after, tracks: tracks.afterTracks },
         displayTitle: joinedDisplayTitle(row, suggestion.itemId),
         instanceName: row.item_instance_name == null ? undefined : String(row.item_instance_name),
@@ -1746,7 +1765,7 @@ export class Store {
     return (this.db.prepare("SELECT * FROM reviews").all() as Record<string, unknown>[]).map(mapReview);
   }
 
-  reviewPage(offset: number, limit: number): Page<ReviewItem> {
+  reviewPage(offset: number, limit: number): Page<ReviewItem & { href?: string }> {
     const total = Number((this.db.prepare("SELECT COUNT(*) AS n FROM reviews").get() as { n: number }).n);
     const rows = this.db.prepare(
       `SELECT r.*, i.type AS item_type, i.title AS item_title, i.show_title AS item_show_title,
@@ -1756,7 +1775,11 @@ export class Store {
     ).all(limit, offset) as Record<string, unknown>[];
     const title = this.pageTitles(rows);
     return {
-      ...page(rows.map((row) => ({ ...mapReview(row), displayTitle: title(row) })), total, offset, limit),
+      ...page(rows.map((row) => ({
+        ...mapReview(row),
+        displayTitle: title(row),
+        href: row.item_type ? itemHref(row.item_type, String(row.item_id)) : undefined,
+      })), total, offset, limit),
       pendingCount: this.pendingReviewCount(),
       waitingCount: this.reviewCountByStatus("waiting"),
       keepingCount: this.reviewCountByStatus("keeping"),

@@ -452,7 +452,10 @@ describe("public HTTP behavior", () => {
       await ctx.app.app.request("/api/suggestions?type=movie", { headers })
     ).json()) as { items: Array<{ now: { tracks: string[] }; after: { tracks: string[] } }>; total: number };
     expect(movieSuggestions.total).toBe(1);
-    expect(movieSuggestions.items[0]).toMatchObject({ href: "/movies/movie-1" });
+    expect(movieSuggestions.items[0]).toMatchObject({
+      href: "/movies/movie-1", destination: null, writeMode: "sidecar", now: { tracksAvailable: true },
+    });
+    expect(movieSuggestions.items[0]).not.toHaveProperty("path");
     expect(movieSuggestions.items[0]?.now.tracks).toEqual([
       "Audio: eng truehd 7.1",
       "Subtitle: eng pgs Forced SDH",
@@ -736,6 +739,28 @@ describe("public HTTP behavior", () => {
     });
     expect(await selected.json()).toEqual({ queued: 1, skipped: 1 });
     expect(await queuedItemIds(ctx, headers)).toEqual(["ep-1"]);
+    const listed = await ctx.app.app.request("/api/suggestions", { headers });
+    expect(await listed.json()).toMatchObject({
+      items: [
+        { destination: "queue", fileItemId: "ep-1", href: "/series/episodes/ep-1" },
+        { destination: "queue", fileItemId: "ep-1", href: "/series/episodes/ep-2" },
+      ],
+    });
+  });
+
+  it("identifies searches and direct writes before the user chooses a suggestion", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    ctx.store.saveSettings({ ...ctx.store.getSettings(), writeMode: "direct" });
+    seedSuggestion(ctx, { id: "find", title: "Find", savings: null, arrId: 1 });
+    const suggestion = ctx.store.openSuggestionForItem("find");
+    if (!suggestion) throw new Error("Missing test suggestion.");
+    ctx.store.saveSuggestion("find", { ...suggestion, actions: ["search_language"] });
+    const listed = await ctx.app.app.request("/api/suggestions", { headers });
+    expect(await listed.json()).toMatchObject({
+      items: [{ destination: "search", href: "/movies/find", writeMode: "direct" }],
+    });
   });
 
   it("refuses batch queue until language is confirmed", async () => {
@@ -851,7 +876,13 @@ describe("public HTTP behavior", () => {
       };
       expect(first.items, path).toHaveLength(2);
       expect(first, path).toMatchObject({ nextOffset: 2, total: 3 });
-      if (path === "review") expect(first).toMatchObject({ pendingCount: 3 });
+      if (path === "review") {
+        expect(first).toMatchObject({ pendingCount: 3 });
+        expect(first.items[0]).toMatchObject({ href: "/movies/list-item-1" });
+      }
+      if (path === "suggestions") {
+        expect(first.items[0]).toMatchObject({ destination: "review", now: { container: "MKV", tracksAvailable: false } });
+      }
       if (path === "jobs") expect(first).toMatchObject({ finishedCount: 0 });
 
       const second = (await (await ctx.app.app.request(`/api/${path}?offset=2&limit=2`, { headers })).json()) as {

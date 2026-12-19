@@ -56,7 +56,7 @@ describe("History comparisons", () => {
       expect(compare?.getAttribute("aria-expanded")).toBe("false");
       await act(async () => compare?.click());
       expect(compare?.getAttribute("aria-expanded")).toBe("true");
-      for (const label of ["Before", "8.00 GB", "2.00 GB", "2:00:00", "1:59:59", "eng AC3 5.1", "eng AAC stereo", "fra pgs", "Studio"]) {
+      for (const label of ["Before", "8.00 GB", "2.00 GB", "2:00:00", "1:59:59", "English · AC3 5.1", "English · AAC stereo", "French · PGS", "Studio"]) {
         expect(container.textContent).toContain(label);
       }
       if (outcome === "kept") {
@@ -70,7 +70,7 @@ describe("History comparisons", () => {
         expect(container.textContent).not.toContain("GB saved");
       }
       await act(async () => compare?.click());
-      expect(container.textContent).not.toContain("fra pgs");
+      expect(container.textContent).not.toContain("French · PGS");
     } finally {
       await act(async () => root.unmount());
     }

@@ -612,44 +612,6 @@ tr:last-child td {
   background: rgb(255 255 255 / 0.03);
 }
 
-.contact-sheet {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 0;
-  border: 1px solid var(--line);
-  border-radius: 0.75rem;
-  overflow: hidden;
-}
-
-.contact-frame {
-  padding: 12px 14px;
-  min-width: 0;
-}
-
-.contact-frame + .contact-frame {
-  border-left: 1px solid var(--line);
-  background: var(--color-brand-50);
-}
-
-.dark .contact-frame + .contact-frame {
-  background: rgb(70 95 255 / 0.1);
-}
-
-.contact-frame dt {
-  margin: 0;
-  color: var(--muted);
-  font-size: 11px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-.contact-frame dd {
-  margin: 6px 0 0;
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
-  font-size: 13px;
-  line-height: 1.45;
-}
-
 .modal-scrim {
   position: fixed;
   inset: 0;
@@ -713,15 +675,6 @@ tr:last-child td {
   .global-search label input { min-width: 0; font-size: 14px; }
   .global-search {
     width: 100%;
-  }
-
-  .contact-sheet {
-    grid-template-columns: 1fr;
-  }
-
-  .contact-frame + .contact-frame {
-    border-left: 0;
-    border-top: 1px solid var(--line);
   }
 }
 

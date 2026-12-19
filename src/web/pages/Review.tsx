@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
+import { Link } from "react-router-dom";
 import { isSourceChangedError } from "../../server/review-recovery.ts";
-import { api, formatDuration, formatGbHour, formatSize, type PreviewStatus, type ReviewRow } from "../api";
-import { reviewEncodeLine } from "../review-copy";
+import { api, formatSize, type PreviewStatus, type ReviewRow } from "../api";
+import { ConfirmAll, LoadedSelection } from "../components/DecisionControls";
+import { Icons } from "../components/icons";
+import { StateLabel } from "../components/ListControls";
+import { canKeep, ReviewCard, type ReviewAction } from "../components/ReviewCard";
 import { PagedListControls } from "../components/PagedListControls";
 import { PageHead } from "../components/Shell";
 import { Tip } from "../components/ui";
@@ -13,7 +17,6 @@ import {
   PREVIEW_POLL_MS,
   PREVIEW_PRESETS,
   actualIntervalCopy,
-  canCompareStatus,
   cancelPreviewThen,
   commonDurationMs,
   compareHotkey,
@@ -50,51 +53,52 @@ export function keepStartedCopy(started: number, skipped: number, waiting = 0): 
   return `Keep started for ${started}; waiting for playback on ${waiting}; skipped ${skipped}.`;
 }
 
-export const WAITING_TO_REPLACE = "Waiting to replace after playback.";
-
-export function frameFacts(frame: ReviewRow["source"]): string {
-  return [frame.codec, formatSize(frame.sizeBytes), formatDuration(frame.durationSec), formatGbHour(frame.sizePerHourGb), frame.tracks]
-    .filter(Boolean)
-    .join(" · ");
+function selectionSize(chosen: ReviewRow[]) {
+  let delta = 0;
+  for (const { source, sidecar } of chosen) {
+    if (source.sizeBytes == null || sidecar.sizeBytes == null) return "Some sizes unavailable";
+    delta += source.sizeBytes - sidecar.sizeBytes;
+  }
+  if (!delta) return "No net size change";
+  return `${formatSize(Math.abs(delta))} ${delta > 0 ? "smaller" : "larger"} in total`;
 }
 
 export function ReviewPage() {
   const list = usePagedList({ loadPage: api.review, keyOf: (row: ReviewRow) => row.id, pollMs: 3000 });
   const items = list.items;
-  const [selected, setSelected] = useState<Record<string, boolean>>();
+  const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [msg, setMsg] = useState("");
+  const [batchError, setBatchError] = useState("");
   const [confirmAll, setConfirmAll] = useState(false);
-  const [compareItem, setCompareItem] = useState<ReviewRow | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [active, setActive] = useState(0);
+  const [compareId, setCompareId] = useState<string | null>(null);
   const [compareTaskId, setCompareTaskId] = useState<string | null>(null);
 
-  const pending = items.filter((i) => i.status === "pending");
-  const chosen = pending.filter((i) => selected?.[i.id]);
-  const pendingCount = list.pendingCount || pending.length;
-  const liveCompare = compareItem ? items.find((row) => row.id === compareItem.id) ?? null : null;
-
-  const confirmRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!confirmAll) return;
-    confirmRef.current?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setConfirmAll(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [confirmAll]);
+  const available = items.filter(canKeep);
+  const chosen = available.filter((item) => selected[item.id]);
+  const pendingCount = list.pendingCount || items.filter((item) => item.status === "pending").length;
+  const pendingFlags = available.filter((item) => item.flagged).length;
+  const liveCompare = items.find((item) => item.id === compareId);
+  const batchLocked = batchBusy || active > 0;
 
   useEffect(() => {
-    if (compareItem && !items.some((row) => row.id === compareItem.id)) {
-      setCompareItem(null);
+    if (compareId && !liveCompare) {
+      setCompareId(null);
       setCompareTaskId(null);
     }
-  }, [items, compareItem]);
+  }, [liveCompare, compareId]);
 
-  async function cancelOpenPreview(reviewId: string) {
-    if (compareItem?.id !== reviewId || !compareTaskId) return;
-    await api.cancelReviewPreview(reviewId, compareTaskId).catch(() => undefined);
-    setCompareItem(null);
+  async function cancelOpenPreview() {
+    if (!compareId) return;
+    if (compareTaskId) {
+      try {
+        await api.cancelReviewPreview(compareId, compareTaskId);
+      } catch {
+        // The server waits for any remaining preview readers before replacing a file.
+      }
+    }
+    setCompareId(null);
     setCompareTaskId(null);
   }
 
@@ -103,206 +107,102 @@ export function ReviewPage() {
     await list.refresh();
   }
 
-  return (
-    <section>
-      <PageHead title="Review">
-        <div className="flex flex-wrap gap-2">
-          <button
-            className="btn"
-            type="button"
-            disabled={chosen.length === 0}
-            onClick={() => void (async () => {
-              const ids = chosen.map((row) => row.id);
-              if (compareItem && ids.includes(compareItem.id)) await cancelOpenPreview(compareItem.id);
-              const result = await api.keepSelected(ids);
-              setMsg(keepStartedCopy(result.started ?? result.accepted, result.skipped, result.waiting ?? 0));
-              await afterMutation(ids);
-            })()}
-          >
-            Keep selected ({chosen.length})
-          </button>
-          <Tip label="Keep">Keep replaces the library file. The original stays until Keep finishes. If a file is playing, Keep records the request and waits. Cancel wait leaves both copies in place.</Tip>
-          <button
-            className="btn-secondary"
-            type="button"
-            disabled={pendingCount === 0}
-            onClick={() => setConfirmAll(true)}
-          >
-            Keep all
-          </button>
-          <Tip label="Keep all">Keep all replaces every pending library file after you confirm. It skips cards that are already waiting.</Tip>
-        </div>
-      </PageHead>
+  async function keepBatch(all: boolean) {
+    if (batchLocked || !pendingCount || (!all && !chosen.length)) return;
+    const ids = (all ? available : chosen).map((row) => row.id);
+    setBatchBusy(true);
+    setBatchError("");
+    setMsg("");
+    try {
+      if (compareId && (all || ids.includes(compareId))) await cancelOpenPreview();
+      const result = all ? await api.keepAll() : await api.keepSelected(ids);
+      setMsg(keepStartedCopy(result.started ?? result.accepted, result.skipped, result.waiting ?? 0));
+      await afterMutation(ids);
+    } catch (cause) {
+      setBatchError(cause instanceof Error ? cause.message : "Keep failed. Try again.");
+    } finally {
+      setBatchBusy(false);
+    }
+  }
 
-      {confirmAll && (
-        <div className="modal-scrim" role="presentation" onClick={() => setConfirmAll(false)}>
-          <div
-            className="modal-card glass space-y-3 p-5"
-            role="dialog"
-            aria-labelledby="keep-all-title"
-            aria-modal="true"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <h2 id="keep-all-title" className="text-sm font-semibold tracking-wide text-ink">Keep all files?</h2>
-            <p className="m-0 text-sm leading-5 text-muted">{keepAllConfirmCopy(pendingCount)}</p>
-            <div className="flex flex-wrap gap-2">
-              <button
-                ref={confirmRef}
-                className="btn"
-                type="button"
-                onClick={() => {
-                  setConfirmAll(false);
-                  void (async () => {
-                    if (compareItem) await cancelOpenPreview(compareItem.id);
-                    try {
-                      const result = await api.keepAll();
-                      setMsg(keepStartedCopy(result.started ?? result.accepted, result.skipped, result.waiting ?? 0));
-                      setSelected({});
-                      await list.refresh();
-                    } catch (error) {
-                      setMsg(error instanceof Error ? error.message : "Keep all failed.");
-                    }
-                  })();
-                }}
-              >
-                Keep all
-              </button>
-              <button className="btn-secondary" type="button" onClick={() => setConfirmAll(false)}>
-                Cancel
-              </button>
-            </div>
+  async function mutate(item: ReviewRow, action: ReviewAction) {
+    setActive((count) => count + 1);
+    setBatchError("");
+    setMsg("");
+    try {
+      if (compareId === item.id) await cancelOpenPreview();
+      switch (action) {
+        case "keep": await api.keep(item.id); break;
+        case "discard": await api.discard(item.id); break;
+        case "cancel-wait": await api.cancelKeep(item.id); break;
+        case "again":
+          await api.encodeAgain(item.id);
+          setMsg("Queued the same plan for the current file.");
+          break;
+        case "smaller":
+          await api.requeueFlagged(item.id);
+          setMsg("Queued a smaller encode.");
+          break;
+      }
+      await afterMutation([item.id]);
+    } finally {
+      setActive((count) => count - 1);
+    }
+  }
+
+  return (
+    <>
+      <section className="collection decisions">
+        <PageHead title="Review">
+          {!!items.length && <div className="review-counts">
+            <StateLabel tone="accent">{pendingCount} pending</StateLabel>
+            {list.total > pendingCount && <StateLabel>{list.total - pendingCount} in progress</StateLabel>}
+          </div>}
+        </PageHead>
+        {!items.length && list.loading && <div className="empty">Loading Review…</div>}
+        {!items.length && !list.loading && !list.error && <div className="list-panel decision-empty">
+          {Icons.check()}
+          <strong>No Copies Waiting for Review</strong>
+          <p>When a copy is ready, compare it with the original here before deciding which to keep.</p>
+          <div className="button-row">
+            <Link className="btn-secondary" to="/queue">{Icons.queue()}View queue</Link>
+            <Link className="btn-secondary" to="/history">{Icons.history()}View history</Link>
           </div>
-        </div>
-      )}
-      {items.length === 0 && list.loading && <div className="empty">Loading review…</div>}
-      {items.length === 0 && !list.loading && !list.error && <div className="empty">Nothing is waiting for Keep or Discard.</div>}
-      {items.length > 0 && (
-        <ul className="mt-5 space-y-3">
-          {items.map((item) => (
-            <li key={item.id} className="rounded-2xl border border-gray-200 bg-white p-4 shadow-theme-sm dark:border-gray-800 dark:bg-white/[0.03]">
-              <div className="flex items-start gap-3">
-                <input
-                  type="checkbox"
-                  className="mt-1"
-                  disabled={item.status !== "pending" || isSourceChangedError(item.error)}
-                  checked={Boolean(selected?.[item.id])}
-                  onChange={(e) => setSelected((s) => ({ ...s, [item.id]: e.target.checked }))}
-                  aria-label={`Select ${item.displayTitle}`}
-                />
-                <div className="min-w-0 flex-1 space-y-3">
-                  <div className="font-semibold">{item.displayTitle}</div>
-                  {(() => {
-                    const line = reviewEncodeLine(item);
-                    return line ? <div className="text-sm text-muted">{line}</div> : null;
-                  })()}
-                  {item.status === "waiting" && (
-                    <div className="text-sm text-muted">{item.waitReason || WAITING_TO_REPLACE}</div>
-                  )}
-                  {item.flagged && <div className="text-sm text-accent">{item.flagReason}</div>}
-                  {item.error && <div className="text-sm text-bad">{item.error}</div>}
-                  <div className="contact-sheet">
-                    <dl className="contact-frame">
-                      <dt>Now</dt>
-                      <dd>{frameFacts(item.source)}</dd>
-                    </dl>
-                    <dl className="contact-frame">
-                      <dt>Sidecar</dt>
-                      <dd>{frameFacts(item.sidecar)}</dd>
-                    </dl>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      className="btn"
-                      type="button"
-                      disabled={item.status !== "pending" || isSourceChangedError(item.error)}
-                      onClick={() => void (async () => {
-                        await cancelOpenPreview(item.id);
-                        await api.keep(item.id);
-                        await afterMutation([item.id]);
-                      })()}
-                    >
-                      {item.status === "keeping" ? "Keeping…" : item.status === "waiting" ? "Waiting…" : "Keep"}
-                    </button>
-                    {item.status === "waiting" && item.cancellable !== false && (
-                      <button
-                        className="btn-secondary"
-                        type="button"
-                        onClick={() => void api.cancelKeep(item.id).then(() => list.refresh())}
-                      >
-                        Cancel wait
-                      </button>
-                    )}
-                    <button
-                      className="btn-secondary danger"
-                      type="button"
-                      disabled={item.status !== "pending" && item.status !== "waiting"}
-                      onClick={() => void (async () => {
-                        await cancelOpenPreview(item.id);
-                        await api.discard(item.id);
-                        await afterMutation([item.id]);
-                      })()}
-                    >
-                      Discard
-                    </button>
-                    <Tip label="Discard">Discard throws the sidecar away. The library file stays.</Tip>
-                    {item.status === "pending" && isSourceChangedError(item.error) && (
-                      <>
-                        <button
-                          className="btn-secondary"
-                          type="button"
-                          onClick={() => void (async () => {
-                            await cancelOpenPreview(item.id);
-                            try {
-                              await api.encodeAgain(item.id);
-                              setMsg("Queued the same plan for the current file.");
-                              await afterMutation([item.id]);
-                            } catch (error) {
-                              setMsg(error instanceof Error ? error.message : "Encode again failed.");
-                            }
-                          })()}
-                        >
-                          Encode again
-                        </button>
-                        <Tip label="Encode again">Throws this finished copy away and encodes the current library file with the same plan.</Tip>
-                      </>
-                    )}
-                    {canCompareStatus(item.status) && (
-                      <>
-                        <button className="btn-secondary" type="button" onClick={() => setCompareItem(item)}>
-                          Compare clips
-                        </button>
-                        <Tip label="Compare clips">Plays matching samples after you pick a position. Opening Review does not start that work.</Tip>
-                      </>
-                    )}
-                    {item.flagged && item.status === "pending" && !isSourceChangedError(item.error) && (
-                      <>
-                        <button
-                          className="btn-secondary"
-                          type="button"
-                          onClick={() => void api.requeueFlagged(item.id).then(() => {
-                            setMsg("Queued a smaller encode.");
-                            return list.refresh();
-                          }).catch((error: Error) => setMsg(error.message))}
-                        >
-                          Encode smaller
-                        </button>
-                        <Tip label="Encode smaller">Queues a tighter size target after a miss.</Tip>
-                      </>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </li>
-          ))}
+        </div>}
+        {!!items.length && <div className="decision-bulk list-panel">
+          <LoadedSelection total={available.length} count={chosen.length} label="Select loaded reviews" disabled={batchLocked}
+            onChange={(on) => setSelected(on ? Object.fromEntries(available.map((row) => [row.id, true])) : {})}>
+            {chosen.length ? `${chosen.length} selected` : "Select loaded"}
+            {chosen.length > 0 && <small>{selectionSize(chosen)}</small>}
+          </LoadedSelection>
+          <span className="decision-hint">Keep replaces the original. Discard deletes only the finished copy.</span>
+          <div className="button-row">
+            <button className="btn-secondary" type="button" disabled={batchLocked || !pendingCount || (!available.length && list.nextOffset == null)}
+              onClick={() => setConfirmAll(true)}>Keep all</button>
+            <button className="btn" type="button" disabled={batchLocked || !chosen.length}
+              onClick={() => void keepBatch(false)}>{Icons.check()}Keep selected ({chosen.length})</button>
+            <Tip label="Keep">Keep waits for playback to finish. Cancel wait leaves both copies in place. Keep all includes pending files on every page and asks for confirmation.</Tip>
+          </div>
+        </div>}
+        {msg && <p className="decision-message" role="status">{msg}</p>}
+        {batchError && <p className="form-error" role="alert">{batchError}</p>}
+        <ul className="review-list">
+          {items.map((item) => <ReviewCard key={item.id} item={item} selected={canKeep(item) && Boolean(selected[item.id])}
+            disabled={batchBusy} onSelect={(checked) => setSelected((current) => ({ ...current, [item.id]: checked }))}
+            onCompare={() => setCompareId(item.id)} onAction={(action) => mutate(item, action)} />)}
         </ul>
-      )}
-      <PagedListControls loading={list.loading} error={list.error} nextOffset={list.nextOffset} noun="reviews" onLoadMore={list.loadMore} onRetry={list.reload} />
-      {msg && <p className="mt-3 text-sm">{msg}</p>}
+        <PagedListControls loading={list.loading} error={list.error} nextOffset={list.nextOffset} noun="reviews" onLoadMore={list.loadMore} onRetry={list.reload} />
+      </section>
+      {confirmAll && <ConfirmAll title="Keep All Files?" action="Keep all" onCancel={() => setConfirmAll(false)}
+        onConfirm={() => { setConfirmAll(false); void keepBatch(true); }}>
+        {keepAllConfirmCopy(pendingCount)}{(pendingFlags > 0 || list.nextOffset != null) && " This includes flagged copies on every page."}
+        {" "}Polisharr skips files whose originals have changed.
+      </ConfirmAll>}
       {liveCompare && (
         <CompareClipsDialog
           item={liveCompare}
           onClose={() => {
-            setCompareItem(null);
+            setCompareId(null);
             setCompareTaskId(null);
           }}
           onTaskChange={setCompareTaskId}
@@ -310,11 +210,11 @@ export function ReviewPage() {
             if (kind === "keep") await api.keep(liveCompare.id);
             else if (kind === "discard") await api.discard(liveCompare.id);
             else await api.cancelKeep(liveCompare.id);
-            await afterMutation(kind === "cancel-wait" ? [] : [liveCompare.id]);
+            await afterMutation([liveCompare.id]);
           }}
         />
       )}
-    </section>
+    </>
   );
 }
 
@@ -584,7 +484,7 @@ export function CompareClipsView({
   const fallbackPlayer = useRef<{ dispatch: (event: LinkedPlayerEvent) => void; currentTime: () => number } | null>(null);
   const linkedPlayer = playerRef ?? fallbackPlayer;
   const intervalCopy = actualIntervalCopy(task?.interval);
-  const keepDisabled = item.status !== "pending";
+  const keepDisabled = !canKeep(item);
   const discardDisabled = item.status !== "pending" && item.status !== "waiting";
 
   return (
@@ -700,6 +600,7 @@ export function CompareClipsView({
       </ul>
       <p id="compare-limits" className="m-0 text-sm text-muted">{PREVIEW_LIMITS_COPY}</p>
       <p className="m-0 text-sm text-muted">{PREVIEW_KEYBOARD_COPY}</p>
+      {isSourceChangedError(item.error) && <p className="m-0 text-sm text-bad">{item.error}</p>}
       {error && <p className="m-0 text-sm text-bad">{error}</p>}
       <div className="flex flex-wrap gap-2">
         {(kind === "failed" || kind === "unavailable" || kind === "cancelled") && (

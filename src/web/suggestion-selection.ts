@@ -37,10 +37,12 @@ export function selectLoaded(
   return next;
 }
 
-export function queueAllConfirmCopy(count: number, filtered: boolean): string {
+export function queueAllConfirmCopy(count: number, filtered: boolean, direct = false): string {
   const noun = count === 1 ? "suggestion" : "suggestions";
-  const scope = filtered ? " Only suggestions that match the current search and filters are included." : "";
-  return `Queue all ${count} ${noun}? This adds them to the queue. Titles already queued or in Review are skipped. The library file stays until Keep.${scope}`;
+  const scope = filtered ? " This includes only matches for the current search and filters." : "";
+  const mode = direct ? "Direct write is on. Polisharr replaces originals automatically after checking each finished copy."
+    : "Polisharr sends finished copies to Review. The originals stay until Keep.";
+  return `Queue all ${count} ${noun}?${scope} Polisharr skips active jobs, files in Review and titles that need a search. ${mode}`;
 }
 
 export function queueBatchCopy(queued: number, skipped: number): string {

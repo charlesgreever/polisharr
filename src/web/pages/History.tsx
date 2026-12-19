@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
 import { rangeLabel, readHistoryRange } from "../activity-dates";
 import { Link, useSearchParams } from "react-router-dom";
-import { api, formatGbHour, formatSize, type HistoryComparison, type HistoryRow } from "../api";
+import { api, formatSize, type HistoryComparison, type HistoryRow } from "../api";
 import { Icons } from "../components/icons";
 import { StateLabel } from "../components/ListControls";
 import { PagedListControls } from "../components/PagedListControls";
 import { PageHead } from "../components/Shell";
-import { channelLabel, hdrLabel } from "../title-display";
+import { audioLabels, clock, comparisonRows, ComparisonTable } from "../components/FileComparison";
 import { usePagedList } from "../use-paged-list";
 
 type Outcome = HistoryRow["outcome"];
@@ -179,37 +179,6 @@ function SpaceChange({ row }: { row: HistoryRow }) {
   );
 }
 
-type Frame = HistoryComparison["before"];
-
-function audioLabels(frame: Frame): string {
-  return frame.audio?.map((track) =>
-    `${track.language} ${track.codec.toUpperCase()} ${channelLabel(track.channels)}${track.default ? " (default)" : ""}`
-  ).join("\n") || "None";
-}
-
-function clock(seconds: number) {
-  const total = Math.round(seconds);
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${Math.floor(total / 3600)}:${pad(Math.floor(total / 60) % 60)}:${pad(total % 60)}`;
-}
-
-function comparisonRows({ before, after }: HistoryComparison) {
-  const fields: Array<[string, (frame: Frame) => string | undefined]> = [
-    ["File size", (frame) => formatSize(frame.sizeBytes)],
-    ["Size per hour", (frame) => formatGbHour(frame.sizePerHourGb)],
-    ["Container", (frame) => frame.container],
-    ["Video", (frame) => [frame.codec?.toUpperCase(), frame.bitDepth ? `${frame.bitDepth}-bit` : null,
-      frame.hdr && hdrLabel(frame.hdr)].filter(Boolean).join(" · ")],
-    ["Resolution", (frame) => frame.width && frame.height ? `${frame.width} × ${frame.height}` : undefined],
-    ["Duration", (frame) => frame.durationSec > 0 ? clock(frame.durationSec) : undefined],
-    ["Tracks", (frame) => frame.tracks],
-    ["Audio", (frame) => frame.audio && audioLabels(frame)],
-    ["Subtitles", (frame) => frame.subtitles && (frame.subtitles.join("\n") || "None")],
-  ];
-  return fields.map(([name, read]) => ({ name, original: read(before), result: read(after) }))
-    .filter(({ original, result }) => original || result);
-}
-
 function Comparison({ comparison, outcome }: { comparison: HistoryComparison; outcome: Outcome }) {
   const { after, nodeName, encodeMs } = comparison;
   const applied = outcome === "kept";
@@ -243,20 +212,5 @@ function RecoveredComparison({ recovered }: { recovered: NonNullable<HistoryRow[
         { name: "Container", original: beforeContainer, result: afterContainer },
       ]} />
     </div>
-  );
-}
-
-function ComparisonTable({ heading, rows }: { heading: string; rows: ReturnType<typeof comparisonRows> }) {
-  return (
-    <table>
-      <thead><tr><th>File details</th><th>Before</th><th>{heading}</th></tr></thead>
-      <tbody>
-        {rows.map(({ name, original, result }) => (
-          <tr key={name} className={original && result && original !== result ? "changed-field" : undefined}>
-            <th scope="row">{name}</th><td>{original || "—"}</td><td>{result || "—"}</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
   );
 }

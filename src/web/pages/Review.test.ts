@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { PreviewStatus, ReviewRow } from "../api";
 import { PREVIEW_LIMITS_COPY } from "../review-compare";
 import { formatEncodeDuration, reviewEncodeLine } from "../review-copy";
-import { CompareClipsView, frameFacts, keepAllConfirmCopy, keepStartedCopy } from "./Review.tsx";
+import { CompareClipsView, keepAllConfirmCopy, keepStartedCopy } from "./Review.tsx";
 
 function reviewRow(partial: Partial<ReviewRow> = {}): ReviewRow {
   return {
@@ -112,16 +112,6 @@ describe("Keep all copy", () => {
     expect(reviewEncodeLine({ encodeApi: "VAAPI" })).not.toContain("QuickSync");
     expect(reviewEncodeLine({ encodeApi: "VideoToolbox", gpuName: "Apple M4 Pro" })).toBe("VideoToolbox · Apple M4 Pro");
     expect(reviewEncodeLine({})).toBeNull();
-  });
-
-  it("joins Now and Sidecar facts for the contact sheet", () => {
-    expect(frameFacts({
-      codec: "h264",
-      sizeBytes: 1_000_000_000,
-      sizePerHourGb: 2.5,
-      durationSec: 3600,
-      tracks: "1 audio / 0 subtitles",
-    })).toContain("h264");
   });
 });
 

@@ -18,12 +18,10 @@ describe("suggestion selection", () => {
   });
 
   it("names the queue-all confirm and the batch result", () => {
-    expect(queueAllConfirmCopy(1, false)).toBe(
-      "Queue all 1 suggestion? This adds them to the queue. Titles already queued or in Review are skipped. The library file stays until Keep.",
-    );
-    expect(queueAllConfirmCopy(12, true)).toBe(
-      "Queue all 12 suggestions? This adds them to the queue. Titles already queued or in Review are skipped. The library file stays until Keep. Only suggestions that match the current search and filters are included.",
-    );
+    expect(queueAllConfirmCopy(1, false)).toContain("Queue all 1 suggestion?");
+    expect(queueAllConfirmCopy(1, false)).toContain("The originals stay until Keep.");
+    expect(queueAllConfirmCopy(12, true)).toContain("only matches for the current search and filters");
+    expect(queueAllConfirmCopy(12, true, true)).toContain("replaces originals automatically");
     expect(queueBatchCopy(10, 0)).toBe("Queued 10.");
     expect(queueBatchCopy(10, 1)).toBe("Queued 10. Skipped 1.");
     expect(suggestionViewIsFiltered("", {})).toBe(false);

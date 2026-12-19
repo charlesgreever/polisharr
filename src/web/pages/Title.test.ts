@@ -6,7 +6,7 @@ import { PlaybackTitleSummary } from "./Title";
 import type { PlaybackTitleSummary as Summary } from "../api";
 
 describe("title playback summary", () => {
-  it("names Direct Play after Keep and links to Playback", () => {
+  it("names Direct Play after Keep and links to Playback observations", () => {
     const playback: Summary = {
       windowDays: 30,
       problemCount: 1,
@@ -31,7 +31,7 @@ describe("title playback summary", () => {
     const html = renderToStaticMarkup(createElement(MemoryRouter, null, createElement(PlaybackTitleSummary, { playback })));
     expect(html).toContain("Direct playback observed on this device after Keep.");
     expect(html).toContain("Living Room TV");
-    expect(html).toContain("href=\"/playback\"");
+    expect(html).toContain("href=\"/playback?view=observations\"");
   });
 
   it("says Not yet observed when Keep has no later play", () => {

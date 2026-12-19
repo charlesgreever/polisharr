@@ -10,6 +10,7 @@ export function usePagedList<T>(options: {
   queryKey?: string;
   pageSize?: number;
   pollMs?: number;
+  onPage?: (page: LibraryPage<T>) => void;
 }) {
   const pageSize = options.pageSize ?? 50;
   const [items, setItems] = useState<T[]>([]);
@@ -23,6 +24,8 @@ export function usePagedList<T>(options: {
   const itemsRef = useRef<T[]>([]);
   const loaderRef = useRef(options.loadPage);
   const keyRef = useRef(options.keyOf);
+  const onPageRef = useRef(options.onPage);
+  onPageRef.current = options.onPage;
   const inFlightRef = useRef(false);
   const pendingRef = useRef<"reset" | "refresh" | null>(null);
   const mountedRef = useRef(true);
@@ -55,6 +58,7 @@ export function usePagedList<T>(options: {
       const result = await loaderRef.current(offset, pageSize);
       if (!mountedRef.current || generation !== generationRef.current) return;
       const current = itemsRef.current;
+      onPageRef.current?.(result);
       const nextItems =
         mode === "reset"
           ? result.items
@@ -122,6 +126,7 @@ export function usePagedList<T>(options: {
       while (next != null && collected.length < want) {
         const result = await loaderRef.current(next, pageSize);
         if (!mountedRef.current || generation !== generationRef.current) return;
+        if (next === 0) onPageRef.current?.(result);
         const previous: number | null = next;
         collected = mergeByKey(collected, result.items, keyRef.current);
         next = result.nextOffset;

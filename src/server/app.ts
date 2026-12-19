@@ -79,6 +79,7 @@ import {
 } from "./mcp.ts";
 import type { ArrKind, CustomPlanDraft, HardwareInfo, InspectionReport, PlayerKind, Settings, Suggestion } from "./types.ts";
 import { houseVideoTarget, parseAudioMix, parseVideoTarget, type VideoTarget } from "./types.ts";
+import { isQueueFilter, type QueueRequest } from "../queue-view.ts";
 import { createInspectionRunner } from "./inspection-runner.ts";
 import { createLibraryReadModel } from "./library-read-model.ts";
 import { collectTitleLinks } from "./external-links.ts";
@@ -200,15 +201,21 @@ export function createApp(opts: AppOptions) {
   const secret = loadOrCreateSecret(opts.env.secretPath);
   const httpFetch = opts.fetch ?? fetch;
   const hardware = opts.hardware ?? detectHardware(opts.env.ffmpeg);
-  const inspections = createInspectionRunner({
+  const inspectionOptions = {
     store,
     ffmpeg: opts.env.ffmpeg,
     ffprobe: opts.env.ffprobe,
     readable: opts.readable,
     probe: opts.probe,
     listIso: opts.listIso,
-    recomputeSuggestion: afterInspect,
+  };
+  const inspections = createInspectionRunner({ ...inspectionOptions, recomputeSuggestion: afterInspect });
+  // Manual checks update the report without starting the automatic import workflow.
+  const rechecks = createInspectionRunner({
+    ...inspectionOptions,
+    recomputeSuggestion: (id) => recomputeSuggestion(id, suggestionContext(), false),
   });
+  const checkingPaths = new Set<string>();
   const optimizer = opts.optimizer ?? ffmpegOptimizer();
   const playbackPolicy = createPlaybackPolicy({
     clock: opts.clock,
@@ -1493,7 +1500,7 @@ export function createApp(opts: AppOptions) {
     };
   }
 
-  function recomputeSuggestion(itemId: string, context = suggestionContext()): Suggestion | null {
+  function recomputeSuggestion(itemId: string, context = suggestionContext(), identifyLanguages = true): Suggestion | null {
     const item = store.getItem(itemId);
     const report = store.getInspection(itemId);
     if (!item || !report) return null;
@@ -1511,7 +1518,7 @@ export function createApp(opts: AppOptions) {
     });
     const saved = store.saveSuggestion(itemId, suggestion) ?? null;
     store.updateOpenJobWarnings(itemId, saved?.warning ?? null);
-    if (!isWorker && settings.suggestionDefaults.identifyUnknownLanguages) queueAutoLanguageId(itemId, { suggestion: saved });
+    if (identifyLanguages && !isWorker && settings.suggestionDefaults.identifyUnknownLanguages) queueAutoLanguageId(itemId, { suggestion: saved });
     return saved;
   }
 
@@ -1589,7 +1596,33 @@ export function createApp(opts: AppOptions) {
   });
   app.get("/api/errors", (c) => {
     const { offset, limit } = pageRequest(c.req.query("offset"), c.req.query("limit"));
-    return c.json(store.errorPage(offset, limit));
+    return c.json(store.errorPage(offset, limit, c.req.query("q")?.trim()));
+  });
+
+  app.post("/api/library/items/:id/recheck", async (c) => {
+    const item = store.getItem(c.req.param("id"));
+    if (!item) return c.json({ error: "This title is no longer in the library." }, 404);
+    if (!store.fileErrorReason(item.path)) return c.json({ error: "This file no longer has an error. Refresh the list." }, 409);
+    if (store.activeJobForPath(item.path, item.instanceId) || store.pendingReviewForPath(item.path, item.instanceId)) {
+      return c.json({ error: "Finish the work in Queue or Review before checking this file." }, 409);
+    }
+    if (checkingPaths.has(item.path)) return c.json({ error: "Polisharr is already checking this file." }, 409);
+    checkingPaths.add(item.path);
+    try {
+      const result = await rechecks.inspectOne(item.id);
+      if (!store.fileStillCurrent(item)) return c.json({ error: "The library file changed. Refresh the list." }, 409);
+      const state = store.getInspectState();
+      if (!state.walking) {
+        const { total, failed } = store.inspectionCounts();
+        store.setInspectState({ ...state, failed, inspected: Math.max(0, total - state.pending - failed) });
+      }
+      const reason = store.fileErrorReason(item.path);
+      if (reason) return c.json({ error: reason }, 422);
+      if (!result.ok) return c.json({ error: result.warning }, 422);
+      return c.json({ ok: true });
+    } finally {
+      checkingPaths.delete(item.path);
+    }
   });
 
   app.post("/api/library/items/:id/force", async (c) => {
@@ -2126,7 +2159,11 @@ export function createApp(opts: AppOptions) {
 
   app.get("/api/jobs", (c) => {
     const { offset, limit } = pageRequest(c.req.query("offset"), c.req.query("limit"));
-    return c.json(publicJobPage(offset, limit));
+    const view = c.req.query("view");
+    if (view !== undefined && view !== "auto" && !isQueueFilter(view)) {
+      return c.json({ error: "Choose active, queued, finished or failed jobs." }, 400);
+    }
+    return c.json(publicJobPage(offset, limit, view));
   });
 
   app.post("/api/jobs/:id/assign", async (c) => {
@@ -2634,8 +2671,8 @@ export function createApp(opts: AppOptions) {
     }
   }
 
-  function publicJobPage(offset: number, limit: number) {
-    const page = store.jobPage(offset, limit);
+  function publicJobPage(offset: number, limit: number, view?: QueueRequest) {
+    const page = store.jobPage(offset, limit, view);
     const defaultMode = store.getSettings().writeMode;
     const activity = new Map(store.nodeActivity().map((row) => [row.id, row]));
     const connections = store.getPlaybackSettings();

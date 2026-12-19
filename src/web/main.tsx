@@ -7,6 +7,7 @@ import "./index.css";
 import "./lists.css";
 import "./decisions.css";
 import "./home.css";
+import "./operations.css";
 
 applyTheme(resolveTheme());
 

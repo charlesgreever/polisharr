@@ -1,7 +1,8 @@
 import type {
   ActivityDay, ActivityOutcomes, ActivityWeek, HistoryComparison, RecoveredSizes,
-  ReviewAudioTrack, ReviewCompareFrame as MeasuredFrame, SeriesSort, SuggestionListing,
+  PlaybackSelectedTracks, ReviewAudioTrack, ReviewCompareFrame as MeasuredFrame, SeriesSort, SuggestionListing,
 } from "../server/types";
+import type { QueueRequest, QueueSummary } from "../queue-view";
 export type { ActivityDay, ActivityOutcomes, ActivityWeek, HistoryComparison, ReviewAudioTrack, SeriesSort };
 
 async function connectionTest(path: string): Promise<{ ok: boolean; message?: string }> {
@@ -122,7 +123,9 @@ export const api = {
     ),
   syncProfiles: () => req<{ results: Array<{ created: string[]; updated: string[]; failed: string[] }> }>("/api/settings/profiles/sync", { method: "POST" }),
   inspect: () => req<InspectState>("/api/inspect/status"),
-  errors: (offset = 0, limit = 50) => req<LibraryPage<FileError>>(`/api/errors?offset=${offset}&limit=${limit}`),
+  recheckFile: (id: string) => req<{ ok: true }>(`/api/library/items/${encodeURIComponent(id)}/recheck`, { method: "POST" }),
+  errors: (offset = 0, limit = 50, query = "") =>
+    req<LibraryPage<FileError>>(`/api/errors?offset=${offset}&limit=${limit}${query ? `&q=${encodeURIComponent(query)}` : ""}`),
   suggestions: (q = "", filters: SuggestionFilters = {}, offset = 0, limit = 50, sort: "title" | "savings" = "title") => {
     const params = new URLSearchParams({ q, offset: String(offset), limit: String(limit), sort });
     for (const [key, value] of Object.entries(filters)) if (value !== undefined) params.set(key, String(value));
@@ -144,7 +147,8 @@ export const api = {
     }),
   dismiss: (id: string) => req(`/api/suggestions/${id}/dismiss`, { method: "POST" }),
   queue: (body: Record<string, unknown>) => req("/api/queue", { method: "POST", body: JSON.stringify(body) }),
-  jobs: (offset = 0, limit = 50) => req<LibraryPage<JobRow>>(`/api/jobs?offset=${offset}&limit=${limit}`),
+  jobs: (offset = 0, limit = 50, view?: QueueRequest) =>
+    req<LibraryPage<JobRow>>(`/api/jobs?offset=${offset}&limit=${limit}${view ? `&view=${view}` : ""}`),
   cancel: (id: string) => req(`/api/jobs/${id}/cancel`, { method: "POST" }),
   cancelAll: () => req<{ ok: true; cancelled: number }>("/api/jobs/cancel-all", { method: "POST" }),
   removeJob: (id: string) => req(`/api/jobs/${id}`, { method: "DELETE" }),
@@ -243,6 +247,7 @@ function playbackQuery(query: PlaybackListParams): string {
 }
 
 export type LibraryPage<T> = {
+  queue?: QueueSummary;
   items: T[];
   nextOffset: number | null;
   total: number;
@@ -665,7 +670,11 @@ export type PlaybackRecommendation = {
   suggestionId: string | null;
 };
 export type PlaybackAfterKeep = { status: string; sentence: string | null };
-export type PlaybackDiagnostic = {
+type PlaybackTiming = {
+  startedAt?: number;
+  selectedTracks?: PlaybackSelectedTracks;
+};
+export type PlaybackDiagnostic = PlaybackTiming & {
   id: string;
   connectionId: string;
   connectionName: string;
@@ -686,7 +695,10 @@ export type PlaybackDiagnostic = {
   afterKeep: PlaybackAfterKeep;
   stale: boolean;
 };
-export type PlaybackObservation = {
+export type PlaybackObservation = PlaybackTiming & {
+  gap?: boolean;
+  endedAt?: number | null;
+  isPaused?: boolean | null;
   id: string;
   connectionId: string;
   deviceId: string;

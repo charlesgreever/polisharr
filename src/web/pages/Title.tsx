@@ -686,7 +686,7 @@ export function PlaybackTitleSummary({ playback }: { playback: PlaybackTitleSumm
           ))}
         </ul>
       )}
-      <Link className="btn-secondary inline-flex min-h-11 items-center" to="/playback">All playback observations</Link>
+      <Link className="btn-secondary inline-flex min-h-11 items-center" to="/playback?view=observations">All playback observations</Link>
     </section>
   );
 }

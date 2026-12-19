@@ -82,6 +82,14 @@ export function SettingsPage({ firstRun, onChange }: { firstRun: FirstRun; onCha
     return () => clearInterval(id);
   }, []);
 
+  const loaded = Boolean(data);
+  const hasPlayback = Boolean(playback?.connections.length);
+  useEffect(() => {
+    if (!loaded) return;
+    const id = window.location.hash.slice(1);
+    if (id === "playback" || id === "connections") document.getElementById(id)?.scrollIntoView({ block: "start" });
+  }, [loaded, hasPlayback]);
+
   const save = (noteId: string) => {
     if (!data) return;
     void api.saveSettings(data).then(() => api.settings()).then((payload) => {

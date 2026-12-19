@@ -86,7 +86,7 @@ async function queuedItemIds(ctx: Awaited<ReturnType<typeof setup>>, headers: { 
   return body.items.map((item) => item.itemId);
 }
 
-async function setup(options: { importQueueDelayMs?: number } = {}) {
+async function setup(options: { importQueueDelayMs?: number; readable?: (path: string) => Promise<boolean> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "opt-"));
   const env = loadEnv({ CONFIG_DIR: dir, PORT: "7373" });
   let probeCalls = 0;
@@ -103,7 +103,7 @@ async function setup(options: { importQueueDelayMs?: number } = {}) {
     env,
     importQueueDelayMs: options.importQueueDelayMs,
     hardware: async () => hw,
-    readable: async () => true,
+    readable: options.readable ?? (async () => true),
     probe: async () => {
       probeCalls += 1;
       return {
@@ -184,6 +184,69 @@ describe("public HTTP behavior", () => {
     }
     apps.length = 0;
     vi.useRealTimers();
+  });
+
+  it("checks the stored path on request and keeps an unresolved error until the file passes", async () => {
+    const path = "/movies/film.mkv";
+    let readable = false;
+    const ctx = await setup({ readable: async (file) => readable && file === path });
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    seedSuggestion(ctx, { id: "film", title: "Another Night", arrId: 11, savings: null, path });
+    ctx.store.setFileError(path, "film", "Permission denied");
+    ctx.store.setFileError("/other.mkv", null, "Invalid data");
+    const url = "/api/library/items/film/recheck";
+    const recheck = () => ctx.app.app.request(url, { method: "POST", headers, body: JSON.stringify({ path: "/other.mkv" }) });
+    expect((await ctx.app.app.request(url, { method: "POST" })).status).toBe(401);
+    expect((await recheck()).status).toBe(422);
+    expect(ctx.store.fileErrorReason(path)).toContain("not readable");
+    for (const q of ["AnoTHer", "not readable", "/movies/film"]) {
+      const result = await ctx.app.app.request(`/api/errors?q=${encodeURIComponent(q)}`, { headers });
+      expect(await result.json()).toMatchObject({ total: 1, items: [{ path }] });
+    }
+    readable = true;
+    expect((await recheck()).status).toBe(200);
+    expect(ctx.probeCalls()).toBe(1);
+    expect(ctx.store.getInspection("film")?.videoCodec).toBe("h264");
+    expect(ctx.store.fileErrorReason(path)).toBeNull();
+    expect(ctx.store.fileErrorReason("/other.mkv")).toBe("Invalid data");
+    expect((await recheck()).status).toBe(409);
+    expect(await queuedItemIds(ctx, headers)).toEqual([]);
+  });
+
+  it("pages each queue view independently, including paused jobs and failed results", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    const request = (query: string) => ctx.app.app.request(`/api/jobs?view=${query}`, { headers });
+    expect((await request("oops")).status).toBe(400);
+    const states = ["queued", "held", "paused", "failed", "succeeded", "cancelled", "running"] as const;
+    for (const [i, status] of states.entries()) {
+      ctx.store.insertJob({
+        id: status, itemId: status, suggestionId: null, status, phase: "idle", progress: 0,
+        position: i, createdAt: i, error: null, warning: null, runNow: false, plan: {},
+      });
+    }
+    const counts = { active: 1, queued: 3, finished: 3, paused: 1, held: 1, failed: 1 };
+    expect(await (await request("auto")).json()).toMatchObject({
+      queue: { view: "active", counts }, total: 1, items: [{ status: "running" }],
+    });
+    expect(await (await request("queued&limit=2")).json()).toMatchObject({
+      queue: { view: "queued", counts }, total: 3, nextOffset: 2, items: [{ status: "queued" }, { status: "held" }],
+    });
+    expect(await (await request("queued&offset=2")).json()).toMatchObject({
+      total: 3, nextOffset: null, items: [{ status: "paused" }],
+    });
+    expect(await (await request("finished")).json()).toMatchObject({
+      queue: { view: "finished", counts }, total: 3, items: [{ status: "cancelled" }, { status: "succeeded" }, { status: "failed" }],
+    });
+    expect(await (await request("failed")).json()).toMatchObject({
+      queue: { view: "failed", counts }, total: 1, items: [{ status: "failed" }],
+    });
+    ctx.store.clearFinishedJobs();
+    expect(await (await request("finished")).json()).toMatchObject({
+      queue: { counts: { ...counts, finished: 0, failed: 0 } }, total: 0, items: [],
+    });
   });
 
   it("rejects retired preset requests before they can queue a standard encode", async () => {

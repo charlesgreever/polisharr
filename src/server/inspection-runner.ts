@@ -101,8 +101,9 @@ export function createInspectionRunner(opts: InspectionRunnerOptions) {
 
   async function inspectItem(item: LibraryItem): Promise<ReinspectionResult> {
     if (!item.path) return { ok: false, warning: "This title has no file path to inspect." };
+    // A sibling's cached report cannot tell us whether a file error has cleared.
     const copied = siblingInspection(item);
-    if (copied) {
+    if (copied && !opts.store.fileErrorReason(item.path)) {
       applyReport(item, copied);
       return { ok: true, report: copied };
     }
@@ -268,11 +269,36 @@ async function defaultProbe(ffprobe: string, path: string): Promise<Record<strin
   const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
   const run = promisify(execFile);
-  const { stdout } = await run(ffprobe, ["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", path], {
-    maxBuffer: 1024 * 512,
-    env: toolLocaleEnv(),
-  });
-  return JSON.parse(stdout) as Record<string, unknown>;
+  const args = ["-v", "quiet", "-print_format", "json", "-show_error", "-show_format", "-show_streams", path];
+  try {
+    const { stdout } = await run(ffprobe, args, {
+      maxBuffer: 1024 * 512,
+      env: toolLocaleEnv(),
+    });
+    return JSON.parse(stdout) as Record<string, unknown>;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      throw new Error("Polisharr could not find ffprobe.");
+    }
+    const reason = probeFailure(error);
+    if (reason) throw new Error(`ffprobe reported “${reason}”`);
+    throw error;
+  }
+}
+
+// ffprobe writes its structured error to stdout even when it exits with a failure.
+function probeFailure(error: unknown): string | null {
+  if (!(error instanceof Error) || !("stdout" in error) || typeof error.stdout !== "string") return null;
+  try {
+    const report: unknown = JSON.parse(error.stdout);
+    if (!report || typeof report !== "object" || !("error" in report)) return null;
+    const detail = report.error;
+    if (!detail || typeof detail !== "object" || !("string" in detail)) return null;
+    return typeof detail.string === "string" ? detail.string.trim() : null;
+  } catch {
+    // An incomplete JSON response leaves the original process failure as the only evidence.
+    return null;
+  }
 }
 
 async function defaultIsoListing(ffmpeg: string, path: string): Promise<string> {

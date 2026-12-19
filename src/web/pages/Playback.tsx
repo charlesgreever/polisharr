@@ -1,13 +1,18 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { api, type PlaybackDiagnostic, type PlaybackObservation } from "../api";
+import { Icons } from "../components/icons";
+import { StateLabel } from "../components/ListControls";
+import { PlaybackStatus, playbackTime, usePlaybackStatus, type PlaybackConnection } from "../components/PlaybackStatus";
 import { PagedListControls } from "../components/PagedListControls";
 import { PageHead } from "../components/Shell";
-import { FilterChip, Tip } from "../components/ui";
 import { playbackFamilyLabel } from "../settings-copy";
 import { usePagedList } from "../use-paged-list";
 
-const FAMILIES = ["audio", "video", "subtitle", "container", "bitrate", "mixed", "unknown"] as const;
+const FAMILIES = ["audio", "video", "subtitle", "container", "bitrate", "mixed", "other", "unknown"] as const;
+type PlaybackEntry = PlaybackDiagnostic | PlaybackObservation;
+type Dismiss = (id: string) => void | Promise<void>;
+const emptyFilters = { title: "", client: "", connectionId: "", reasonFamily: "", unmatched: false };
 
 export function problemWindowLabel(total: number, days: number): string {
   const noun = total === 1 ? "problem" : "problems";
@@ -15,135 +20,145 @@ export function problemWindowLabel(total: number, days: number): string {
 }
 
 export function PlaybackPage() {
-  const [view, setView] = useState<"problems" | "observations">("problems");
+  const [params, setParams] = useSearchParams();
+  const observations = params.get("view") === "observations";
   const [days, setDays] = useState<7 | 30>(7);
-  const [title, setTitle] = useState("");
-  const [debouncedTitle, setDebouncedTitle] = useState("");
-  const [client, setClient] = useState("");
-  const [debouncedClient, setDebouncedClient] = useState("");
-  const [connectionId, setConnectionId] = useState("");
-  const [reasonFamily, setReasonFamily] = useState("");
-  const [msg, setMsg] = useState("");
-  const [connections, setConnections] = useState<Array<{ connectionId: string; name?: string }>>([]);
-
+  const [filters, setFilters] = useState(emptyFilters);
+  const [search, setSearch] = useState({ title: "", client: "" });
+  const [expanded, setExpanded] = useState(false);
+  const [message, setMessage] = useState("");
+  const health = usePlaybackStatus();
+  const { connections } = health;
+  const { title, client, connectionId, reasonFamily, unmatched } = filters;
+  const extraCount = [client.trim(), connectionId, unmatched].filter(Boolean).length;
+  const filtered = Boolean(title.trim() || reasonFamily || extraCount);
+  const settings = connections?.length ? "/settings#playback" : "/settings#connections";
   useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedTitle(title.trim());
-      setDebouncedClient(client.trim());
-    }, 280);
+    const timer = setTimeout(() => setSearch({ title: title.trim(), client: client.trim() }), 250);
     return () => clearTimeout(timer);
   }, [title, client]);
-  useEffect(() => {
-    void api.playbackSettings().then((payload) => {
-      setConnections(payload.connections.map((row) => ({ connectionId: row.connectionId, name: row.name })));
-    }).catch(() => undefined);
-  }, []);
+  function clear() {
+    setFilters(emptyFilters);
+    setSearch({ title: "", client: "" });
+  }
 
-  const queryKey = JSON.stringify([view, days, debouncedTitle, debouncedClient, connectionId, reasonFamily]);
-  const list = usePagedList({
-    queryKey,
+  const query = { days, ...search, connectionId, reasonFamily, unmatched };
+  const list = usePagedList<PlaybackEntry>({
+    queryKey: JSON.stringify([observations, query]),
     pollMs: 10_000,
-    loadPage: async (offset, limit) => {
-      const query = {
-        offset,
-        limit,
-        days,
-        title: debouncedTitle || undefined,
-        client: debouncedClient || undefined,
-        connectionId: connectionId || undefined,
-        reasonFamily: reasonFamily || undefined,
-      };
-      if (view === "problems") return api.playbackDiagnostics(query);
-      return api.playbackObservations(query);
-    },
-    keyOf: (row: PlaybackDiagnostic | PlaybackObservation) => row.id,
+    loadPage: (offset, limit) => observations
+      ? api.playbackObservations({ ...query, offset, limit })
+      : api.playbackDiagnostics({ ...query, offset, limit }),
+    keyOf: (row) => row.id,
   });
+  const problems = list.items.filter((row): row is PlaybackDiagnostic => "recommendation" in row);
+  const history = list.items.filter((row): row is PlaybackObservation => !("recommendation" in row));
+  async function dismiss(id: string) {
+    setMessage("");
+    await api.dismissPlaybackDiagnostic(id);
+    setMessage("Polisharr dismissed this recommendation for the same file, player and reason.");
+    await list.refresh();
+  }
 
   return (
-    <section>
-      <PageHead title="Playback" />
-      <div className="mt-5 space-y-3 rounded-2xl border border-gray-200 bg-white p-4 shadow-theme-sm dark:border-gray-800 dark:bg-white/[0.03]">
-        <div className="flex flex-wrap items-center gap-2">
-          <FilterChip pressed={view === "problems"} onToggle={() => setView("problems")}>Recent problems</FilterChip>
-          <Tip label="Recent problems">Observation never starts work. Open a repair plan to review a custom change before anything is queued.</Tip>
-          <FilterChip pressed={view === "observations"} onToggle={() => setView("observations")}>Recent observations</FilterChip>
+    <section className="collection operations playback-page">
+      <PageHead title="Playback">
+        <Link className="btn-secondary" to={settings}>{Icons.settings()} Playback settings</Link>
+      </PageHead>
+      <PlaybackStatus {...health} />
+      <div className="list-toolbar playback-tools">
+        <div className="work-filter">
+          <div role="group" aria-label="Playback view">
+            <button type="button" aria-pressed={!observations} onClick={() => setParams({})}>Problems</button>
+            <button type="button" aria-pressed={observations} onClick={() => setParams({ view: "observations" })}>Observations</button>
+          </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <input className="filter" value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Search titles" />
-          <input className="filter" value={client} onChange={(event) => setClient(event.target.value)} placeholder="Filter by player" />
-          <select value={connectionId} onChange={(event) => setConnectionId(event.target.value)}>
-            <option value="">Any Jellyfin connection</option>
-            {connections.map((row) => (
-              <option key={row.connectionId} value={row.connectionId}>{row.name || row.connectionId}</option>
-            ))}
-          </select>
-          <select value={reasonFamily} onChange={(event) => setReasonFamily(event.target.value)}>
-            <option value="">Any reason</option>
-            {FAMILIES.map((family) => (
-              <option key={family} value={family}>{playbackFamilyLabel(family)}</option>
-            ))}
-          </select>
-          <select value={String(days)} onChange={(event) => setDays(event.target.value === "30" ? 30 : 7)}>
-            <option value="7">Last 7 days</option>
-            <option value="30">Last 30 days</option>
-          </select>
-        </div>
-        {view === "problems" && (
-          <p className="m-0 text-sm text-muted">{problemWindowLabel(list.total, days)}</p>
-        )}
+        <select value={days} aria-label="Time range" onChange={(event) => setDays(event.target.value === "30" ? 30 : 7)}>
+          <option value="7">Last 7 days</option><option value="30">Last 30 days</option>
+        </select>
+        <label className="history-search">
+          {Icons.search()}
+          <input type="search" aria-label="Search titles" placeholder="Search titles" value={title}
+            onChange={(event) => setFilters({ ...filters, title: event.target.value })} />
+        </label>
+        <select value={reasonFamily} aria-label="Conversion reason"
+          onChange={(event) => setFilters({ ...filters, reasonFamily: event.target.value })}>
+          <option value="">All reasons</option>
+          {FAMILIES.map((family) => <option key={family} value={family}>{playbackFamilyLabel(family)}</option>)}
+        </select>
+        <button type="button" className="btn-secondary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {Icons.sliders()} Filters{extraCount > 0 && ` (${extraCount})`}
+        </button>
       </div>
-      {list.items.length === 0 && list.loading && <div className="empty">Loading playback…</div>}
-      {list.items.length === 0 && !list.loading && !list.error && (
-        <div className="empty">{view === "problems" ? "No conversion problems in this window." : "No playback observations in this window."}</div>
+      {expanded && (
+        <div className="list-toolbar playback-extra">
+          <label className="history-search">
+            {Icons.search()}
+            <input type="search" aria-label="Filter by player" placeholder="Filter by player" value={client}
+              onChange={(event) => setFilters({ ...filters, client: event.target.value })} />
+          </label>
+          <select value={connectionId} aria-label="Jellyfin connection"
+            onChange={(event) => setFilters({ ...filters, connectionId: event.target.value })}>
+            <option value="">All connections</option>
+            {connections?.map((row) => <option key={row.connectionId} value={row.connectionId}>{row.name}</option>)}
+          </select>
+          <label><input type="checkbox" checked={unmatched}
+            onChange={(event) => setFilters({ ...filters, unmatched: event.target.checked })} /> Unmatched only</label>
+        </div>
       )}
-      {view === "problems" && list.items.length > 0 && (
-        <PlaybackProblemList
-          items={list.items as PlaybackDiagnostic[]}
-          onDismiss={(id) => {
-            void api.dismissPlaybackDiagnostic(id).then(() => {
-              setMsg("Recommendation dismissed for this file, player, and reason.");
-              return list.reload();
-            }).catch((error: Error) => setMsg(error.message));
-          }}
-        />
+      <div className="ops-count">
+        {list.loaded && <strong>{observations ? `${list.total} ${list.total === 1 ? "viewing" : "viewings"} in the last ${days} days` : problemWindowLabel(list.total, days)}</strong>}
+        {filtered && <button type="button" className="section-link" onClick={clear}>Clear filters</button>}
+        {!observations && problems.length > 0 && <span>Opening a repair plan leaves the queue unchanged.</span>}
+      </div>
+      {message && <div className="ops-notice" role="status">{Icons.check()} {message}
+        <button type="button" aria-label="Close message" onClick={() => setMessage("")}>{Icons.close()}</button>
+      </div>}
+      {!list.loaded && list.loading && <div className="empty">Loading playback…</div>}
+      {list.loaded && !list.items.length && !list.error && (
+        <PlaybackEmpty observations={observations} filtered={filtered} connections={health.error ? undefined : connections} />
       )}
-      {view === "observations" && list.items.length > 0 && (
-        <PlaybackObservationList items={list.items as PlaybackObservation[]} />
-      )}
-      {msg && <p className="ok mt-3 text-sm">{msg}</p>}
-      <PagedListControls
-        loading={list.loading}
-        error={list.error}
-        nextOffset={list.nextOffset}
-        noun={view === "problems" ? "problems" : "observations"}
-        onLoadMore={list.loadMore}
-        onRetry={list.reload}
-      />
+      {observations
+        ? <PlaybackObservationList items={history} connections={health.error ? undefined : connections} />
+        : <PlaybackProblemList items={problems} onDismiss={dismiss} />}
+      <PagedListControls loading={list.loading} error={list.error} nextOffset={list.nextOffset}
+        noun={observations ? "observations" : "problems"} onLoadMore={list.loadMore} onRetry={list.reload} />
     </section>
   );
 }
 
-export function PlaybackProblemList({
-  items,
-  onDismiss,
-}: {
-  items: PlaybackDiagnostic[];
-  message?: string;
-  onDismiss?: (id: string) => void;
+function PlaybackEmpty({ observations, filtered, connections }: {
+  observations: boolean; filtered: boolean; connections?: PlaybackConnection[];
 }) {
+  const needsSetup = connections?.length === 0;
+  const disabled = connections && !connections.some((row) => row.observePlayback && row.retainHistory);
   return (
-    <ul className="mt-5 space-y-3">
-      {items.map((row) => (
-        <li key={row.id} className="table-card p-4">
-          <PlaybackProblemCard row={row} onDismiss={onDismiss} />
-        </li>
-      ))}
+    <div className="list-panel decision-empty">
+      {Icons.playback()}
+      <strong>{filtered ? "No matching playback reports" : needsSetup ? "Connect Jellyfin to see playback"
+        : disabled ? "Playback history is off" : observations ? "No viewings in this time range" : "No reported conversion problems"}</strong>
+      {!filtered && <p>{needsSetup ? "Add a Jellyfin connection in Settings. Turn on observation and playback history to see player activity here."
+        : disabled ? "In Settings, turn on Observe playback and Keep viewing history to collect new viewings."
+        : observations ? "Try a longer time range or play a title in Jellyfin."
+        : "Check Observations for direct playback and recent activity on each player."}</p>}
+      {!filtered && disabled && <Link className="section-link" to={needsSetup ? "/settings#connections" : "/settings#playback"}>
+        {needsSetup ? "Open connections" : "Open playback settings"} {Icons.arrow()}
+      </Link>}
+      {!filtered && !disabled && !observations && <Link className="section-link" to="?view=observations">View observations {Icons.arrow()}</Link>}
+    </div>
+  );
+}
+
+export function PlaybackProblemList({ items, onDismiss }: { items: PlaybackDiagnostic[]; onDismiss?: Dismiss }) {
+  return (
+    <ul className="ops-stack">
+      {items.map((row) => <li key={row.id}><PlaybackProblemCard row={row} onDismiss={onDismiss} /></li>)}
     </ul>
   );
 }
 
 export function playbackProblemActions(row: PlaybackDiagnostic): Array<{ label: string; to: string }> {
-  if (!row.href) return [];
+  if (!row.href || row.match !== "matched") return [];
   const actions: Array<{ label: string; to: string }> = [];
   if (row.recommendation.canRepair) {
     actions.push({ label: "Open repair plan", to: `${row.href}?repair=${encodeURIComponent(row.id)}` });
@@ -165,70 +180,171 @@ export function playbackProblemActions(row: PlaybackDiagnostic): Array<{ label: 
   return actions;
 }
 
-export function PlaybackProblemCard({ row, onDismiss }: { row: PlaybackDiagnostic; onDismiss?: (id: string) => void }) {
+export function PlaybackProblemCard({ row, onDismiss }: { row: PlaybackDiagnostic; onDismiss?: Dismiss }) {
   const actions = playbackProblemActions(row);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function dismiss() {
+    setBusy(true);
+    setError("");
+    try {
+      await onDismiss?.(row.id);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Polisharr could not dismiss this recommendation.");
+    } finally {
+      setBusy(false);
+    }
+  }
   return (
-    <article className="space-y-2">
-      <div className="flex flex-col gap-1 sm:flex-row sm:items-start sm:justify-between">
-        <div>
-          <h2 className="text-base font-semibold text-ink">
-            {row.href ? <Link className="hover:text-accent" to={row.href}>{row.itemName}</Link> : row.itemName}
-          </h2>
-          <p className="m-0 text-sm text-muted">{row.deviceLabel} · {row.connectionName || "Jellyfin"} · {new Date(row.lastSeenAt).toLocaleString()}</p>
+    <article className="list-panel ops-card">
+      <header className="ops-head">
+        <ViewingTitle row={row} connection={row.connectionName} />
+        <div className="problem-frequency">
+          <StateLabel tone="warn">{playbackFamilyLabel(row.reasonFamily)}</StateLabel>
+          <small>{row.occurrenceCount === 1 ? "1 viewing" : `${row.occurrenceCount} viewings`}</small>
         </div>
-        <p className="m-0 text-xs font-medium uppercase tracking-wide text-muted">{row.occurrenceCount === 1 ? "1 viewing" : `${row.occurrenceCount} viewings`}</p>
+      </header>
+      <div className="ops-advice">
+        <div>
+          <h3>{Icons.playback()} What Happened</h3>
+          <p>{row.summary}</p>
+          <ReasonText row={row} />
+        </div>
+        <div>
+          <h3>{Icons.sliders()} What to Try</h3>
+          <p>{row.recommendation.explanation}</p>
+          {row.match === "unmatched" && <small>Compare the file path in Jellyfin with the path in Movies or Series.</small>}
+        </div>
       </div>
-      <p className="m-0 text-sm text-ink">{row.summary}</p>
-      <p className="m-0 text-sm text-muted">{row.recommendation.explanation}</p>
-      {row.afterKeep.sentence && <p className="m-0 text-sm text-ink">{row.afterKeep.sentence}</p>}
-      {row.stale && <p className="m-0 text-sm text-warn">Last check is stale.</p>}
-      <details className="text-sm text-muted">
-        <summary className="min-h-11 cursor-pointer py-2">Show details</summary>
-        <p className="m-0">Playback method: {row.playMethod || "unknown"}</p>
-        <p className="m-0">Match: {row.match}</p>
-        <p className="m-0">Reported reason: {row.rawReasons.length ? row.rawReasons.join(", ") : "Jellyfin did not report the reason."}</p>
-      </details>
-      <div className="flex flex-wrap gap-2">
-        {actions.map((action) => (
-          <Link key={action.label} className="btn min-h-11" to={action.to}>{action.label}</Link>
-        ))}
-        {onDismiss && (
-          <button className="btn-secondary min-h-11" type="button" onClick={() => onDismiss(row.id)}>
-            Dismiss
-          </button>
-        )}
+      {row.afterKeep.sentence && (
+        <div className="after-keep">
+          <StateLabel tone={row.afterKeep.status === "observed_direct" ? "good" : "neutral"}>After Keep</StateLabel>
+          {row.afterKeep.sentence}
+        </div>
+      )}
+      <div className="problem-actions">
+        <ViewingDetails row={row} />
+        <div className="button-row">
+          {onDismiss && <button className="btn-secondary" type="button" disabled={busy} onClick={() => void dismiss()}>
+            {busy ? "Dismissing…" : "Dismiss"}
+          </button>}
+          {actions.map((action) => <Link key={action.label} className="btn" to={action.to}>{action.label} {Icons.arrow()}</Link>)}
+        </div>
       </div>
+      {error && <p role="alert" className="form-error">{error}</p>}
     </article>
   );
 }
 
-export function PlaybackObservationList({ items }: { items: PlaybackObservation[] }) {
+function ViewingTitle({ row, connection }: { row: PlaybackEntry; connection?: string }) {
   return (
-    <div className="table-card mt-5">
-      <table>
-        <thead>
-          <tr>
-            <th>When</th>
-            <th>Title</th>
-            <th>Player</th>
-            <th>What happened</th>
-          </tr>
-        </thead>
-        <tbody>
-          {items.map((row) => (
-            <tr key={row.id}>
-              <td>{new Date(row.lastSeenAt).toLocaleString()}</td>
-              <td className="font-medium text-ink">
-                {row.href
-                  ? <Link className="hover:text-accent" to={row.href}>{row.itemName}</Link>
-                  : row.itemName}
-              </td>
-              <td>{row.deviceLabel}</td>
-              <td>{row.summary}{row.stale ? " Connection looks stale." : ""}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+    <div>
+      <h2>{row.href && row.match === "matched" ? <Link to={row.href}>{row.itemName || "Unknown title"}</Link> : row.itemName || "Unknown title"}</h2>
+      <small>{row.deviceLabel || "Unknown player"} · {connection || "Jellyfin"} · {playbackTime(row.lastSeenAt)}</small>
+      {row.match !== "matched" && <small className="match-warning">{matchLabel(row.match)}</small>}
+      {row.stale && <small className="match-warning">Last check is stale.</small>}
     </div>
+  );
+}
+
+function matchLabel(match: string) {
+  if (match === "matched") return "Matched to a library file";
+  if (match === "ambiguous") return "Several possible library matches";
+  if (match === "remote") return "Remote stream";
+  return "No library match";
+}
+
+function methodLabel(method: string | null) {
+  if (method === "DirectPlay") return "Direct play";
+  if (method === "DirectStream") return "Direct stream";
+  if (method === "Transcode") return "Converted";
+  return method || "Method unknown";
+}
+
+const reasonText = new Map([
+  ["AudioCodecNotSupported", "The player cannot decode this audio format."],
+  ["AudioChannelsNotSupported", "The player cannot use this channel layout."],
+  ["VideoCodecNotSupported", "The player cannot decode this video format."],
+  ["SubtitleCodecNotSupported", "The player cannot display this subtitle format."],
+  ["ContainerNotSupported", "The player cannot open this file format directly."],
+  ["ContainerBitrateExceedsLimit", "The file exceeds the playback bitrate limit."],
+  ["VideoBitrateNotSupported", "The player does not support this video bitrate."],
+  ["AudioBitrateNotSupported", "The player does not support this audio bitrate."],
+  ["AudioIsExternal", "Jellyfin used a separate audio file."],
+  ["SecondaryAudioNotSupported", "The player cannot use the second audio track directly."],
+  ["VideoProfileNotSupported", "The player does not support this video profile."],
+  ["VideoLevelNotSupported", "The player does not support this video encoding level."],
+  ["VideoResolutionNotSupported", "The player does not support this resolution."],
+  ["VideoBitDepthNotSupported", "The player does not support this video bit depth."],
+  ["VideoFramerateNotSupported", "The player does not support this frame rate."],
+  ["RefFramesNotSupported", "The player cannot handle the reference frames in this video."],
+  ["AnamorphicVideoNotSupported", "The player cannot display this anamorphic video directly."],
+  ["InterlacedVideoNotSupported", "The player cannot display interlaced video directly."],
+  ["AudioProfileNotSupported", "The player does not support this audio profile."],
+  ["AudioSampleRateNotSupported", "The player does not support this audio sample rate."],
+  ["AudioBitDepthNotSupported", "The player does not support this audio bit depth."],
+  ["UnknownVideoStreamInfo", "Jellyfin could not identify the video format."],
+  ["UnknownAudioStreamInfo", "Jellyfin could not identify the audio format."],
+  ["DirectPlayError", "Jellyfin tried direct playback and it failed."],
+  ["VideoRangeTypeNotSupported", "The player does not support this video’s dynamic range."],
+  ["VideoCodecTagNotSupported", "The player does not recognize the video format tag."],
+  ["StreamCountExceedsLimit", "This file has more tracks than the player allows."],
+  ["VideoRotationNotSupported", "The player cannot rotate this video directly."],
+]);
+
+function ReasonText({ row }: { row: PlaybackEntry }) {
+  const reasons = row.rawReasons.map((reason) => reasonText.get(reason)).filter(Boolean);
+  return reasons.length ? <small>{reasons.join(" ")}</small> : null;
+}
+
+function ViewingDetails({ row }: { row: PlaybackEntry }) {
+  const [open, setOpen] = useState(false);
+  const tracks = row.selectedTracks;
+  const track = (index?: number | null) => index == null ? "Not reported" : index < 0 ? "Off" : `Stream ${index}`;
+  return (
+    <>
+      <button type="button" className="viewing-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {Icons.chevron()} {open ? "Hide details" : "Show details"}
+      </button>
+      {open && <dl className="viewing-details">
+        <div><dt>Playback method</dt><dd>{methodLabel(row.playMethod)}</dd></div>
+        <div><dt>File match</dt><dd>{matchLabel(row.match)}</dd></div>
+        <div><dt>Audio</dt><dd>{track(tracks?.audioStreamIndex)}</dd></div>
+        <div><dt>Subtitles</dt><dd>{track(tracks?.subtitleStreamIndex)}</dd></div>
+        {row.startedAt != null && <div><dt>First seen</dt><dd>{playbackTime(row.startedAt)}</dd></div>}
+        <div><dt>Last seen</dt><dd>{playbackTime(row.lastSeenAt)}</dd></div>
+        <div className="raw-reasons"><dt>Jellyfin report</dt>
+          <dd>{row.rawReasons.join(", ") || (row.playMethod === "DirectPlay" ? "Direct play" : "Jellyfin did not report the reason.")}</dd>
+        </div>
+      </dl>}
+    </>
+  );
+}
+
+export function PlaybackObservationList({ items, connections }: { items: PlaybackObservation[]; connections?: PlaybackConnection[] }) {
+  if (!items.length) return null;
+  return (
+    <ul className="list-panel viewing-list">
+      {items.map((row) => {
+        const server = connections?.find((connection) => connection.connectionId === row.connectionId);
+        const live = row.endedAt === null && !row.stale && !row.gap && server?.observePlayback
+          && !server.health.stale && server.health.status === "playing";
+        return (
+          <li key={row.id}>
+            <ViewingTitle row={row} connection={server?.name} />
+            <div>
+              <StateLabel tone={row.playMethod === "DirectPlay" ? "good" : row.reasonFamily ? "warn" : "neutral"}>
+                {row.reasonFamily ? playbackFamilyLabel(row.reasonFamily) : methodLabel(row.playMethod)}
+              </StateLabel>
+              {live && row.isPaused != null && <StateLabel tone="accent">{row.isPaused ? "Paused" : "Playing"}</StateLabel>}
+              <p>{row.summary}</p>
+              <ReasonText row={row} />
+              {row.gap && <small className="match-warning">Jellyfin missed part of this viewing.</small>}
+            </div>
+            <ViewingDetails row={row} />
+          </li>
+        );
+      })}
+    </ul>
   );
 }

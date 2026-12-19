@@ -1,5 +1,6 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { Link } from "react-router-dom";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Link, useSearchParams } from "react-router-dom";
+import { isQueueFilter, queueViews, type QueueCounts, type QueueFilter, type QueueSummary, type QueueView } from "../../queue-view";
 import { api, formatSize, type ClusterNode, type JobRow } from "../api";
 import { EncodeNodeSelect } from "../components/EncodeNodeSelect";
 import { ANY_OPEN_NODE_ID, encodeNeedFromPlan } from "../encode-node";
@@ -9,10 +10,6 @@ import { PagedListControls } from "../components/PagedListControls";
 import { PageHead } from "../components/Shell";
 import { Tip } from "../components/ui";
 import { usePagedList } from "../use-paged-list";
-
-export const WORKING_NOW_HEADING = "Working now";
-export const WAITING_HEADING = "Waiting";
-export const FINISHED_HEADING = "Finished";
 
 export function queueNodeLine(job: {
   assignedNodeName?: string | null;
@@ -55,38 +52,37 @@ export function queueFinishedWhen(at: number | null | undefined): string {
   return new Date(at).toLocaleString();
 }
 
-export function partitionQueueJobs<T extends { status: string }>(items: T[]): {
-  working: T[];
-  waiting: T[];
-  finished: T[];
-} {
-  const working: T[] = [];
-  const waiting: T[] = [];
-  const finished: T[] = [];
-  for (const job of items) {
-    if (job.status === "running") working.push(job);
-    else if (job.status === "queued" || job.status === "held" || job.status === "paused") waiting.push(job);
-    else finished.push(job);
+function useQueueJobs() {
+  const [params, setParams] = useSearchParams();
+  const value = params.get("view");
+  const requested = isQueueFilter(value) ? value : null;
+  const [initialView, setInitialView] = useState<QueueFilter>();
+  const [summary, setSummary] = useState<QueueSummary>();
+  const list = usePagedList({
+    queryKey: requested ?? "auto",
+    loadPage: (offset, limit) => api.jobs(offset, limit, requested ?? initialView ?? "auto"),
+    onPage: ({ queue }) => {
+      if (!queue) return;
+      // A job finishing during a poll should never switch the list under the operator.
+      if (!requested && !initialView) setInitialView(queue.view);
+      setSummary(queue);
+    },
+    keyOf: (row: JobRow) => row.id,
+    pollMs: 1000,
+  });
+  const filter = requested ?? initialView ?? "active";
+  const view = filter === "failed" ? "finished" : filter;
+  const items = summary?.view === filter ? list.items : [];
+  const top = useRef<HTMLElement>(null);
+  function select(next: QueueFilter) {
+    top.current?.scrollIntoView({ block: "start" });
+    setParams({ view: next });
   }
-  return { working, waiting, finished };
-}
-
-export function queueToolbar(input: { activeCount: number; finishedCount: number }): { cancelAll: boolean; clearFinished: boolean } {
-  return { cancelAll: input.activeCount > 0, clearFinished: input.finishedCount > 0 };
-}
-
-export function queueVisibleHeadings(items: Array<{ status: string }>): string[] {
-  const groups = partitionQueueJobs(items);
-  return [
-    groups.working.length > 0 ? WORKING_NOW_HEADING : null,
-    groups.waiting.length > 0 ? WAITING_HEADING : null,
-    groups.finished.length > 0 ? FINISHED_HEADING : null,
-  ].filter((heading): heading is string => heading !== null);
+  return { top, list, items, view, failedOnly: filter === "failed", counts: summary?.counts, select };
 }
 
 export function QueuePage() {
-  const list = usePagedList({ loadPage: api.jobs, keyOf: (row: JobRow) => row.id, pollMs: 1000 });
-  const items = list.items;
+  const { top, list, items, view, failedOnly, counts, select } = useQueueJobs();
   const [nodes, setNodes] = useState<ClusterNode[]>([]);
   const [defaultNodeId, setDefaultNodeId] = useState("");
   const [nodeError, setNodeError] = useState(false);
@@ -111,13 +107,9 @@ export function QueuePage() {
     void updateNodes();
     return () => { stopped = true; clearTimeout(timer); };
   }, []);
-  const { working, waiting, finished } = partitionQueueJobs(items);
-  const waitingIds = waiting.map((job) => job.id);
-  const finishedCount = Math.max(list.finishedCount, finished.length);
-  const toolbar = queueToolbar({
-    activeCount: working.length + waiting.length,
-    finishedCount,
-  });
+  const waitingIds = view === "queued" ? items.map((job) => job.id) : [];
+  const activeCount = counts ? counts.active + counts.queued : 0;
+  const finishedCount = counts?.finished ?? 0;
 
   async function moveJob(id: string, delta: number) {
     const index = waitingIds.indexOf(id);
@@ -144,60 +136,113 @@ export function QueuePage() {
   }
 
   const actions = { busy, waitingIds, nodes, defaultNodeId, onMove: moveJob, onMutate: mutate };
-  const activeCount = Math.max(0, list.total - finishedCount);
+  const section = sections[view];
   return (
-    <section className="collection queue-page">
+    <section className="collection queue-page" ref={top}>
       <PageHead title="Queue">
         <div className="button-row">
-          {toolbar.clearFinished && (
-            <button className="btn-secondary" type="button" disabled={busy} onClick={() => void mutate(api.clearFinishedJobs)}>
+          {view === "finished" && !failedOnly && finishedCount > 0 && (
+            <button className="btn-secondary" type="button" disabled={busy} onClick={() => {
+              if (window.confirm(`Remove all ${finishedCount} finished jobs from Queue? History and copies in Review will stay available.`)) {
+                void mutate(api.clearFinishedJobs);
+              }
+            }}>
               {Icons.clear()} Clear finished
             </button>
           )}
-          {toolbar.cancelAll && (
+          {view !== "finished" && activeCount > 0 && (
             <button className="btn-secondary danger" type="button" disabled={busy} onClick={() => {
-              if (window.confirm(`Cancel all ${activeCount} active jobs, including paused jobs? Polisharr will delete unfinished copies and keep the original files.`)) {
+              if (window.confirm(`Cancel all work (${counts?.active} active, ${counts?.queued} queued, including paused jobs)? Polisharr will delete unfinished copies and keep the original files.`)) {
                 void mutate(api.cancelAll);
               }
             }}>
-              {Icons.stop()} Cancel all
+              {Icons.stop()} Cancel all ({activeCount})
             </button>
           )}
         </div>
       </PageHead>
       {nodeError ? <p className="form-error">Could not refresh the machine status. Retrying…</p>
         : nodes.length > 0 && <NodeStatus nodes={nodes} />}
+      <QueueViews view={view} counts={counts} select={select} />
+      {view === "finished" && (
+        <div className="queue-results">
+          <div className="work-filter">
+            {(failedOnly || Boolean(counts?.failed)) && (
+              <div role="group" aria-label="Finished jobs">
+                <button type="button" aria-pressed={!failedOnly} onClick={() => select("finished")}>All results</button>
+                <button type="button" aria-pressed={failedOnly} onClick={() => select("failed")}>Failed ({counts?.failed ?? 0})</button>
+              </div>
+            )}
+          </div>
+          <Link className="section-link" to="/history">View file history {Icons.arrow()}</Link>
+        </div>
+      )}
       {mutationError && <p className="form-error" role="alert">{mutationError}</p>}
-      {!list.loaded && list.loading && <div className="empty">Loading queue…</div>}
-      {list.loaded && items.length === 0 && !list.error && (
-        <div className="empty"><div>The queue is idle. <Link className="text-accent underline" to="/suggestions">Browse suggestions</Link></div></div>
+      {!list.loaded && list.loading && <div className="empty">Loading jobs…</div>}
+      {list.loaded && !items.length && !list.error && (
+        <div className="list-panel decision-empty">
+          {section.icon()}
+          <strong>{failedOnly ? "No failed jobs" : section.empty}</strong>
+          {view === "finished" ? <p>File history and copies in Review stay available when you clear finished jobs.</p>
+            : view === "active" && counts?.queued ? <Link className="section-link" to="?view=queued">Check waiting jobs {Icons.arrow()}</Link>
+            : view === "active" && counts?.finished ? <Link className="section-link" to="?view=finished">See finished jobs {Icons.arrow()}</Link>
+            : <Link className="section-link" to="/suggestions">Browse suggestions {Icons.arrow()}</Link>}
+        </div>
       )}
-      {working.length > 0 && (
-        <QueueSection label={WORKING_NOW_HEADING} count={working.length}
-          tip="The bar shows progress on the current file. Review lets you check a copy first. Direct write replaces the original after the file passes its checks.">
-          {working.map((job) => <QueueJob key={job.id} job={job} actions={actions} kind="working" />)}
-        </QueueSection>
-      )}
-      {waiting.length > 0 && (
-        <QueueSection label={WAITING_HEADING} count={activeCount - working.length}
-          tip="Move jobs up or down to change their order. Pause keeps a job in the queue. Cancel leaves the original file in place."
-          action={nodes.length > 1 && (
-            <button className="btn-secondary" type="button" disabled={busy} onClick={() => void mutate(api.moveWaitingToOpenNodes)}>
-              {Icons.replace()} Move waiting jobs to open nodes
-            </button>
-          )}>
-          {waiting.map((job) => <QueueJob key={job.id} job={job} actions={actions} kind="waiting" />)}
-        </QueueSection>
-      )}
-      {finished.length > 0 && (
-        <QueueSection label={FINISHED_HEADING} count={finishedCount}
-          tip="Finished means processing ended. Check History for file replacements. Removing jobs from this list preserves History and copies in Review."
-          action={<Link className="section-link" to="/history">View history {Icons.arrow()}</Link>}>
-          {finished.map((job) => <QueueJob key={job.id} job={job} actions={actions} kind="finished" />)}
+      {items.length > 0 && (
+        <QueueSection label={failedOnly ? "Failed Jobs" : section.heading} count={list.total} tip={section.tip}
+          action={view === "queued" && nodes.length > 1 && (
+              <button className="btn-secondary" type="button" disabled={busy} onClick={() => void mutate(api.moveWaitingToOpenNodes)}>
+                {Icons.replace()} Move waiting jobs to open nodes
+              </button>
+            )}>
+          {items.map((job) => <QueueJob key={job.id} job={job} actions={actions} kind={section.kind} />)}
         </QueueSection>
       )}
       <PagedListControls loading={list.loading} error={list.error} nextOffset={list.nextOffset} noun="jobs" onLoadMore={list.loadMore} onRetry={list.reload} />
     </section>
+  );
+}
+
+const sections = {
+  active: {
+    label: "Active", heading: "Working Now", kind: "working", icon: Icons.tracks,
+    empty: "No jobs are running",
+    tip: "The bar shows progress on this file. Direct write replaces the original after checks pass. Review lets you check the copy first.",
+  },
+  queued: {
+    label: "Queued", heading: "Waiting to Start", kind: "waiting", icon: Icons.queue,
+    empty: "No jobs are waiting",
+    tip: "Move jobs up or down to change their order. Pause keeps a job in the queue. Cancel leaves the original in place.",
+  },
+  finished: {
+    label: "Finished", heading: "Recent Results", kind: "finished", icon: Icons.history,
+    empty: "No finished jobs to show",
+    tip: "Check History for file replacements. Removing a job here keeps its history and any copy in Review.",
+  },
+} as const;
+
+function queueHint(view: QueueView, counts: QueueCounts) {
+  if (view === "active") return counts.active ? "Processing now" : "Idle";
+  if (view === "finished") return counts.failed ? `${counts.failed} failed` : "Most recent first";
+  return [counts.paused && `${counts.paused} paused`, counts.held && `${counts.held} off-peak`].filter(Boolean).join(" · ") || "In queue order";
+}
+
+function QueueViews({ view, counts, select }: {
+  view: QueueView; counts?: QueueCounts; select: (view: QueueView) => void;
+}) {
+  return (
+    <div className="queue-views" role="group" aria-label="Queue status">
+      {queueViews.map((key) => (
+        <button type="button" key={key} aria-pressed={view === key} onClick={() => select(key)}>
+          <span>{sections[key].icon()}{sections[key].label}</span>
+          <strong>{counts ? counts[key].toLocaleString() : "…"}</strong>
+          <small className={key === "finished" && counts?.failed ? "has-failure" : undefined}>
+            {counts && queueHint(key, counts)}
+          </small>
+        </button>
+      ))}
+    </div>
   );
 }
 
@@ -283,6 +328,7 @@ function QueueJob({ job, kind, actions }: { job: JobRow; kind: JobKind; actions:
     <article className={`queue-job job-${kind}`}>
       <div className="job-main">
         <div className="job-title">
+          {kind === "waiting" && <span className="queue-position">#{actions.waitingIds.indexOf(job.id) + 1}</span>}
           {job.href ? <Link to={job.href}>{job.displayTitle}</Link> : job.displayTitle}
           <small>{planLabel(job)}</small>
         </div>
@@ -339,6 +385,7 @@ function WaitingStatus({ job }: { job: JobRow }) {
       <StateLabel tone={job.status === "queued" && !job.playbackHold && !job.waitingForNode ? "neutral" : "warn"}>{reason}</StateLabel>
       {node && !reason.includes(node) && <small>{node}</small>}
       {job.playbackHold?.detail && <small>{job.playbackHold.detail}</small>}
+      {job.playbackHold && <Link className="section-link" to="/playback?view=observations">Check playback {Icons.arrow()}</Link>}
       {job.playbackHold?.observedAt != null && <small>Last check {new Date(job.playbackHold.observedAt).toLocaleString()}</small>}
     </div>
   );

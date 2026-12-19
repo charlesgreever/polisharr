@@ -1,4 +1,5 @@
 import { readStageTimes, type StageTimes } from "./stage-timing.ts";
+import type { QueueCounts, QueueRequest, QueueSummary } from "../queue-view.ts";
 import { extname } from "node:path";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
@@ -1235,16 +1236,19 @@ export class Store {
     });
   }
 
-  errorPage(offset: number, limit: number): Page<FileError> {
-    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM file_errors e WHERE ${currentFileErrorSql("e")}`).get() as { n: number }).n);
+  errorPage(offset: number, limit: number, query = ""): Page<FileError> {
+    const source = `FROM file_errors e LEFT JOIN library_items i ON i.id = e.item_id
+       WHERE ${currentFileErrorSql("e")}${query ? ` AND instr(lower(
+         e.path || char(10) || e.reason || char(10) || coalesce(i.title, '') || char(10) ||
+         coalesce(i.show_title, '') || char(10) || coalesce(i.episode_title, '')), lower(?)) > 0` : ""}`;
+    const params = query ? [query] : [];
+    const total = (this.db.prepare(`SELECT COUNT(*) AS n ${source}`).get(...params) as { n: number }).n;
     const rows = this.db.prepare(
       `SELECT e.path, e.item_id, e.reason, i.type AS item_type, i.title AS item_title,
               i.show_title AS item_show_title, i.season AS item_season, i.episode AS item_episode,
               i.episode_title AS item_episode_title
-       FROM file_errors e LEFT JOIN library_items i ON i.id = e.item_id
-       WHERE ${currentFileErrorSql("e")}
-       ORDER BY e.path LIMIT ? OFFSET ?`,
-    ).all(limit, offset) as Record<string, unknown>[];
+       ${source} ORDER BY e.path LIMIT ? OFFSET ?`,
+    ).all(...params, limit, offset) as Record<string, unknown>[];
     return page(rows.map((row) => {
       const itemId = row.item_id == null ? null : String(row.item_id);
       const fileName = String(row.path).split("/").pop() || String(row.path);
@@ -1445,17 +1449,32 @@ export class Store {
     ).get() as { total: number; failed: number };
   }
 
-  jobPage(offset: number, limit: number): Page<Job & { plan: JobPlan; reviewStatus?: ReviewStatus }> {
-    const total = Number((this.db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE queue_visible = 1").get() as { n: number }).n);
-    const finishedCount = Number((this.db.prepare(
-      "SELECT COUNT(*) AS n FROM jobs WHERE queue_visible = 1 AND status IN ('succeeded','failed','cancelled')",
-    ).get() as { n: number }).n);
+  jobPage(offset: number, limit: number, request?: QueueRequest): Page<Job & { plan: JobPlan; reviewStatus?: ReviewStatus }> & { queue?: QueueSummary } {
+    const groups = {
+      active: "j.status = 'running'",
+      queued: "j.status IN ('queued','held','paused')",
+      finished: "j.status IN ('succeeded','failed','cancelled')",
+      failed: "j.status = 'failed'",
+    };
+    const counts = this.db.prepare(
+      `SELECT COUNT(*) FILTER (WHERE ${groups.active}) AS active,
+              COUNT(*) FILTER (WHERE ${groups.queued}) AS queued,
+              COUNT(*) FILTER (WHERE ${groups.finished}) AS finished,
+              COUNT(*) FILTER (WHERE j.status = 'held') AS held,
+              COUNT(*) FILTER (WHERE j.status = 'paused') AS paused,
+              COUNT(*) FILTER (WHERE ${groups.failed}) AS failed
+       FROM jobs j WHERE j.queue_visible = 1`,
+    ).get() as QueueCounts;
+    const view = request === "auto"
+      ? counts.active ? "active" : counts.queued ? "queued" : counts.finished ? "finished" : "active"
+      : request;
+    const total = view ? counts[view] : counts.active + counts.queued + counts.finished;
     const rows = this.db.prepare(
       `SELECT ${jobColumns("j")}, i.type AS item_type, i.title AS item_title, i.show_title AS item_show_title,
               i.season AS item_season, i.episode AS item_episode, i.episode_title AS item_episode_title,
               (SELECT status FROM reviews WHERE job_id = j.id LIMIT 1) AS review_status
        FROM jobs j LEFT JOIN library_items i ON i.id = j.item_id
-       WHERE j.queue_visible = 1
+       WHERE j.queue_visible = 1 ${view ? `AND ${groups[view]}` : ""}
        ORDER BY CASE j.status
          WHEN 'running' THEN 0
          WHEN 'queued' THEN 1
@@ -1464,7 +1483,7 @@ export class Store {
          ELSE 2
        END ASC,
        CASE WHEN j.status IN ('running','queued','held','paused') THEN j.position ELSE 0 END ASC,
-       CASE WHEN j.status IN ('succeeded','failed','cancelled') THEN COALESCE(j.finished_at, j.created_at) ELSE 0 END DESC
+       CASE WHEN j.status IN ('succeeded','failed','cancelled') THEN COALESCE(j.finished_at, j.created_at) ELSE 0 END DESC, j.id
        LIMIT ? OFFSET ?`,
     ).all(limit, offset) as Record<string, unknown>[];
     const title = this.pageTitles(rows);
@@ -1478,7 +1497,8 @@ export class Store {
           href: row.item_type == null ? undefined : itemHref(row.item_type, itemId),
         };
       }), total, offset, limit),
-      finishedCount,
+      finishedCount: counts.finished,
+      ...(view ? { queue: { view, counts } } : {}),
     };
   }
 

@@ -1,16 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  FINISHED_HEADING,
-  partitionQueueJobs,
-  planLabel,
-  queueFinishedWhen,
-  queueNodeLine,
-  queueToolbar,
-  queueWaitingStatus,
-  queueVisibleHeadings,
-  WAITING_HEADING,
-  WORKING_NOW_HEADING,
-} from "./Queue";
+import { planLabel, queueFinishedWhen, queueNodeLine, queueWaitingStatus } from "./Queue";
 import type { JobRow } from "../api";
 
 function job(id: string, status: JobRow["status"]): JobRow {
@@ -27,43 +16,10 @@ function job(id: string, status: JobRow["status"]): JobRow {
 }
 
 describe("Queue sections", () => {
-  it("puts running jobs in Working now, held in waiting, and succeeded in finished", () => {
-    const groups = partitionQueueJobs([
-      job("done", "succeeded"),
-      job("run", "running"),
-      job("hold", "held"),
-      job("pause", "paused"),
-      job("fail", "failed"),
-    ]);
-    expect(groups.working.map((row) => row.id)).toEqual(["run"]);
-    expect(groups.waiting.map((row) => row.id)).toEqual(["hold", "pause"]);
-    expect(groups.finished.map((row) => row.id)).toEqual(["done", "fail"]);
-  });
-
-  it("still offers Clear finished when finished jobs are not on the loaded page", () => {
-    expect(queueToolbar({ activeCount: 2, finishedCount: 55 })).toEqual({ cancelAll: true, clearFinished: true });
-    expect(queueToolbar({ activeCount: 0, finishedCount: 0 })).toEqual({ cancelAll: false, clearFinished: false });
-  });
-
-  it("keeps finished jobs in the order the page sent them and names the completion time", () => {
-    const groups = partitionQueueJobs([
-      job("run", "running"),
-      { ...job("new", "succeeded"), finishedAt: 2 },
-      { ...job("old", "succeeded"), finishedAt: 1 },
-    ]);
-    expect(groups.finished.map((row) => row.id)).toEqual(["new", "old"]);
+  it("names the completion time when available", () => {
     const at = Date.UTC(2026, 8, 16, 17, 22, 0);
     expect(queueFinishedWhen(at)).toBe(new Date(at).toLocaleString());
     expect(queueFinishedWhen(null)).toBe("");
-  });
-
-  it("names Working now when a running job is present and does not call the queue idle", () => {
-    expect(queueVisibleHeadings([job("run", "running"), job("done", "succeeded")])).toEqual([
-      WORKING_NOW_HEADING,
-      FINISHED_HEADING,
-    ]);
-    expect(queueVisibleHeadings([job("wait", "queued")])).toEqual([WAITING_HEADING]);
-    expect(queueVisibleHeadings([])).toEqual([]);
   });
 
   it("names the encode node without calling it Encode target", () => {

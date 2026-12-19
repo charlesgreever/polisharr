@@ -6,6 +6,31 @@ import { createInspectionRunner } from "./inspection-runner.ts";
 import { Store } from "./store.ts";
 
 describe("inspection runner", () => {
+  it("keeps the tool’s explanation when probing a file fails", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "opt-file-error-"));
+    const store = new Store(":memory:");
+    const instanceId = store.upsertInstance({ kind: "radarr", name: "Movies", url: "http://radarr", enabled: true });
+    const path = join(dir, "example.mkv");
+    const ffprobe = join(dir, "ffprobe.cjs");
+    writeFileSync(path, "incomplete");
+    writeFileSync(ffprobe, [
+      "#!/usr/bin/env node",
+      "if (process.argv.includes('-show_error')) process.stdout.write(JSON.stringify({error:{string:'Invalid data found when processing input'}}));",
+      "process.exitCode = 1;",
+    ].join("\n"), { mode: 0o755 });
+    store.upsertItem({
+      id: "film", instanceId, path, arrId: 1, arrSeriesId: null, arrEpisodeFileId: null, type: "movie",
+      title: "Film", showTitle: null, season: null, episode: null, episodeTitle: null, sizeBytes: 10,
+      quality: "HD", resolution: "1080", profile: "HD", tags: [], posterRemoteUrl: null, sizeExempt: false,
+    });
+    const runner = createInspectionRunner({ store, ffmpeg: "ffmpeg", ffprobe, recomputeSuggestion: () => undefined });
+    const result = await runner.inspectOne("film");
+    expect(result.ok).toBe(false);
+    expect(store.fileErrorReason(path)).toBe("ffprobe reported “Invalid data found when processing input”");
+    expect(store.getInspection("film")).toBeUndefined();
+    store.close();
+  });
+
   it("records a file error when the bytes end before the inspected duration", async () => {
     const dir = mkdtempSync(join(tmpdir(), "opt-truncated-"));
     const store = new Store(join(dir, "polisharr.db"));

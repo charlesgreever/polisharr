@@ -225,6 +225,27 @@ describe("public HTTP behavior", () => {
     expect(await queuedItemIds(ctx, headers)).toEqual([]);
   });
 
+  it("identifies a missing worker and lets the operator move the paused job", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    ctx.store.insertJob({
+      id: "paused", itemId: "movie", suggestionId: null, status: "paused", phase: "paused", progress: 0,
+      assignedNodeId: "removed", createdAt: 1, error: null, warning: null, runNow: false,
+      plan: { origin: "bulk", video: { kind: "copy" }, audio: [], subtitles: [], container: "mkv",
+        writeMode: "sidecar", warning: null, reasons: [], estimatedOutputBytes: 1, category: "movie1080p" },
+    });
+    const queue = async () => (await ctx.app.app.request("/api/jobs?view=queued", { headers })).json();
+    expect(await queue()).toMatchObject({
+      items: [{ status: "paused", assignedNodeId: "removed", waitingForNode: true, waitingReason: "missing" }],
+    });
+    const moved = await ctx.app.app.request("/api/jobs/paused/move-open", { method: "POST", headers });
+    expect(moved.status).toBe(200);
+    expect(await queue()).toMatchObject({
+      items: [{ status: "paused", assignedNodeId: ctx.store.localNodeId(), waitingReason: null }],
+    });
+  });
+
   it("pages each queue view independently, including paused jobs and failed results", async () => {
     const ctx = await setup();
     apps.push(ctx);
@@ -3871,7 +3892,17 @@ describe("public HTTP behavior", () => {
     });
     const busy = await created.app.request("/api/nodes/mac-1", { method: "DELETE", headers });
     expect(busy.status).toBe(409);
-    created.store.updateJob("job-1", { status: "cancelled" });
+    const pause = await created.app.request("/api/jobs/job-1/pause", { method: "POST", headers });
+    expect(pause.status).toBe(200);
+    const paused = await created.app.request("/api/nodes/mac-1", { method: "DELETE", headers });
+    expect(paused.status).toBe(409);
+    expect(await paused.json()).toMatchObject({ error: expect.stringContaining("Move or cancel") });
+    const queue = await created.app.request("/api/jobs?view=queued", { headers });
+    expect(await queue.json()).toMatchObject({
+      items: [{ id: "job-1", status: "paused", assignedNodeName: "MacBook Pro" }],
+    });
+    const cancel = await created.app.request("/api/jobs/job-1/cancel", { method: "POST", headers });
+    expect(cancel.status).toBe(200);
     await created.app.request("/api/settings", {
       method: "PUT",
       headers,

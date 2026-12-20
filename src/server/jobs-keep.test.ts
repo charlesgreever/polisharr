@@ -134,6 +134,7 @@ describe("interrupted Keep recovery", () => {
     expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ENCODE");
     expect(readFileSync(mp4, "utf8")).toBe("ORIGINAL!");
     expect(ctx.store.savings().filesOptimized).toBe(1);
+    expect(ctx.store.historyPage(0, 1).items[0]?.comparison?.warning).toContain("original file is still in the library");
     ctx.close();
   });
 
@@ -196,6 +197,7 @@ describe("interrupted Keep recovery", () => {
     writeFileSync(ctx.sidecarPath, "UNRELATED");
     await ctx.jobs.recoverInterruptedKeeps();
     expect(readFileSync(ctx.sidecarPath, "utf8")).toBe("UNRELATED");
+    expect(ctx.store.historyPage(0, 1).items[0]?.comparison?.warning).toContain("could not safely remove");
     expect(ctx.store.savings().filesOptimized).toBe(1);
     ctx.close();
   });
@@ -219,18 +221,48 @@ describe("interrupted Keep recovery", () => {
     ctx.close();
   });
 
-  it("restores the backup when an interrupted copy allocated the full destination size", async () => {
+  it.each(["NEW IMPORT", "NEW-HD"])("preserves an import that arrived during an interrupted Keep (%s)", async (imported) => {
     const ctx = setup();
-    writeFileSync(stagedBackupPath(ctx.sourcePath), "ORIGINAL!");
-    writeFileSync(ctx.sourcePath, "BAD...");
+    const backup = stagedBackupPath(ctx.sourcePath);
+    writeFileSync(ctx.sourcePath, "ORIGINAL!");
+    writeFileSync(ctx.sidecarPath, "ENCODE");
+    ctx.store.insertReview({
+      id: "rev-1", jobId: "job-1", itemId: ctx.itemId, displayTitle: "Film",
+      status: "keeping", flagged: false, flagReason: null, error: null, mutationStarted: true,
+      sourceRevision: readFileRevision(ctx.sourcePath), sidecarRevision: readFileRevision(ctx.sidecarPath),
+      sourcePath: ctx.sourcePath, sidecarPath: ctx.sidecarPath, ...compare(9, 6),
+    });
+    renameSync(ctx.sourcePath, backup);
+    writeFileSync(ctx.sourcePath, imported);
+    await ctx.jobs.recoverInterruptedKeeps();
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe(imported);
+    expect(readFileSync(backup, "utf8")).toBe("ORIGINAL!");
+    expect(readFileSync(ctx.sidecarPath, "utf8")).toBe("ENCODE");
+    expect(ctx.store.getReview("rev-1")).toMatchObject({ status: "pending", error: expect.stringContaining(ctx.sourcePath) });
+    expect(ctx.store.savings().filesOptimized).toBe(0);
+    ctx.close();
+  });
+
+  it.each([true, false])("restores only a proven partial copy even at full size (recorded %s)", async (recorded) => {
+    const ctx = setup();
+    const backup = stagedBackupPath(ctx.sourcePath);
+    writeFileSync(ctx.sourcePath, "ORIGINAL!");
     writeFileSync(ctx.sidecarPath, "ENCODE");
     ctx.store.insertReview({
       id: "rev-1", jobId: "job-1", itemId: ctx.itemId, displayTitle: "Film",
       status: "keeping", flagged: false, flagReason: null, error: null,
+      ...(recorded && {
+        mutationStarted: true, sourceRevision: readFileRevision(ctx.sourcePath), sidecarRevision: readFileRevision(ctx.sidecarPath),
+      }),
       sourcePath: ctx.sourcePath, sidecarPath: ctx.sidecarPath, ...compare(9, 6),
     });
+    renameSync(ctx.sourcePath, backup);
+    writeFileSync(ctx.sourcePath, "");
+    if (recorded) ctx.store.recordKeepCopy("rev-1", readFileRevision(ctx.sourcePath));
+    writeFileSync(ctx.sourcePath, "BAD...");
     await ctx.jobs.recoverInterruptedKeeps();
-    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe(recorded ? "ORIGINAL!" : "BAD...");
+    if (!recorded) expect(readFileSync(backup, "utf8")).toBe("ORIGINAL!");
     expect(readFileSync(ctx.sidecarPath, "utf8")).toBe("ENCODE");
     expect(ctx.store.getReview("rev-1")?.status).toBe("pending");
     ctx.close();
@@ -529,6 +561,7 @@ describe("interrupted Keep recovery", () => {
     await vi.waitFor(() => expect(ctx.store.getReview("rev-1")).toBeUndefined());
     expect(readFileSync(ctx.sourcePath, "utf8")).toBe("SIDECAR!!!");
     expect(ctx.store.getJob("job-1")?.promoteError).toMatch(/HTTP 500/);
+    expect(ctx.store.historyPage(0, 1).items[0]?.comparison?.warning).toMatch(/HTTP 500/);
     jobs.stop();
     ctx.close();
   });

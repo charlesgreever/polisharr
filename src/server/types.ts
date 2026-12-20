@@ -432,6 +432,7 @@ export type ReviewItem = {
 export type HistoryComparison = Pick<ReviewItem, "nodeName" | "encodeMs" | "stageMs" | "intentOrigin" | "flagReason"> & {
   before: ReviewCompareFrame;
   after: ReviewCompareFrame;
+  warning?: string | null;
 };
 
 export type RecoveredSizes = {

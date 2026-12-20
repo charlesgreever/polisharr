@@ -839,30 +839,26 @@ export class JobService {
       const originalRemains = changedExtension && await fileExists(review.sourcePath);
       const copy = this.opts.store.keepCopyRevision(review.id);
       const copyFinished = copy && copy.sizeBytes === review.sidecar.sizeBytes && revisionsMatch(copy, dest);
-      const copyInProgress = originalRemains || (sidecarExists && await fileExists(stagedBackupPath(destPath)));
-      if (placedByIdentity || copyFinished || (!copy && kind === "complete" && !copyInProgress)) {
-        if (originalRemains && job) {
-          this.opts.store.updateJob(job.id, { promoteError: "Polisharr recovered the new file. The original file is still in the library." });
-        }
-        if (!changedExtension) await clearStagedBackup(destPath);
-        await this.finalizeCompletedKeep(review, destPath);
+      const legacyMove = !review.sidecarRevision && !copy && kind === "complete" && !originalRemains && !sidecarExists;
+      if (placedByIdentity || copyFinished || legacyMove) {
+        const warning = originalRemains ? "Polisharr recovered the new file. The original file is still in the library." : null;
+        if (!changedExtension) await clearStagedBackup(destPath, review.sourceRevision);
+        await this.finalizeCompletedKeep(review, destPath, warning);
         continue;
       }
       const conflict = `Keep could not verify the file at ${destPath}. Check that path before trying Keep again.`;
-      if (copy && originalRemains && revisionsMatch(review.sourceRevision, readFileRevision(review.sourcePath))
-        && revisionsMatch(review.sidecarRevision, readFileRevision(review.sidecarPath))) {
-        try {
+      try {
+        const original = changedExtension ? review.sourcePath : stagedBackupPath(destPath);
+        if (copy && review.sourceRevision && revisionsMatch({ ...review.sourceRevision, canonicalPath: original }, readFileRevision(original))
+          && revisionsMatch(review.sidecarRevision, readFileRevision(review.sidecarPath))) {
           await removeUnfinishedCopy(destPath, copy);
-        } catch {
-          this.failReplacement(review.id, conflict);
-          continue;
         }
-      }
-      if (changedExtension && await fileExists(destPath)) {
+        if (changedExtension && await fileExists(destPath)) throw new Error(conflict);
+        if (!changedExtension) await recoverStagedReplace(destPath, review.sourceRevision);
+      } catch {
         this.failReplacement(review.id, conflict);
         continue;
       }
-      if (!changedExtension) await recoverStagedReplace(review.sourcePath);
       if (kind === "sidecar_gone") {
         this.failReplacement(review.id, SIDECAR_GONE);
         continue;
@@ -946,10 +942,7 @@ export class JobService {
       this.failReplacement(reviewId, "The library row disappeared.");
       return { error: "The library row disappeared.", status: 409 };
     }
-    const decision = this.fileReplacementDecision(item);
-    if (!decision.allowed || this.preflightStale(decision)) {
-      if (this.preflightStale(decision)) this.opts.playback?.refreshReplacementPreflight?.();
-      this.parkWaiting(reviewId, origin, this.waitReason(decision));
+    if (this.holdForPlayback(reviewId, origin, item)) {
       return { accepted: true, disposition: "waiting" };
     }
     this.opts.store.updateReview(reviewId, { status: "keeping", error: null });
@@ -997,6 +990,15 @@ export class JobService {
       error: null,
     });
     return { ok: true };
+  }
+
+  private holdForPlayback(reviewId: string, origin: ReplacementOrigin, item: LibraryItem): boolean {
+    const decision = this.fileReplacementDecision(item);
+    const stale = this.preflightStale(decision);
+    if (decision.allowed && !stale) return false;
+    if (stale) this.opts.playback?.refreshReplacementPreflight?.();
+    this.parkWaiting(reviewId, origin, this.waitReason(decision));
+    return true;
   }
 
   private parkWaiting(reviewId: string, origin: ReplacementOrigin, reason: string): void {
@@ -1092,12 +1094,7 @@ export class JobService {
       await this.withKeepSlot(async () => {
         const latest = this.opts.store.getReview(reviewId);
         if (!latest || (latest.status !== "keeping" && latest.status !== "waiting")) return;
-        const decision = this.fileReplacementDecision(item);
-        if (!decision.allowed || this.preflightStale(decision)) {
-          if (this.preflightStale(decision)) this.opts.playback?.refreshReplacementPreflight?.();
-          this.parkWaiting(reviewId, latest.intentOrigin ?? "keep", this.waitReason(decision));
-          return;
-        }
+        if (this.holdForPlayback(reviewId, latest.intentOrigin ?? "keep", item)) return;
         if (!isTrustedRevision(latest.sidecarRevision)) {
           try {
             await this.checkLegacyCopy(latest, plan);
@@ -1111,9 +1108,8 @@ export class JobService {
         await this.previews?.withdrawAndWait(reviewId);
         await this.acquireMutation(keys);
         try {
-          if (!this.opts.store.claimReplacementMutation(reviewId)) return;
           const claimed = this.opts.store.getReview(reviewId);
-          if (!claimed) return;
+          if (!claimed || claimed.mutationStarted || (claimed.status !== "keeping" && claimed.status !== "waiting")) return;
           const current = this.opts.store.getItem(claimed.itemId);
           const expected = claimed.sourceRevision ?? job?.sourceRevision;
           if (!current || !filePathsEqual(current.path, item.path) || !filePathsEqual(current.path, claimed.sourcePath)
@@ -1127,6 +1123,9 @@ export class JobService {
             this.failReplacement(reviewId, error instanceof Error ? error.message : CHANGED_COPY);
             return;
           }
+          // Preview readers can outlive the playback check that admitted this Keep.
+          if (this.holdForPlayback(reviewId, claimed.intentOrigin ?? "keep", current)) return;
+          if (!this.opts.store.claimReplacementMutation(reviewId)) return;
           const timer = new StageTimer("replace", claimed.stageMs);
           const outcome = await this.promoteOutput(timer, current, claimed, plan);
           if (!outcome.replaced) {
@@ -1144,11 +1143,11 @@ export class JobService {
           const saved = outcome.savedBytes;
           timer.next("sync");
           const historyId = this.opts.store.recordKeptEvent({ ...claimed, stageMs: timer.times }, saved, this.now());
-          const synced = await this.syncLibraryFile(current, outcome.destPath, claimed.sidecar.sizeBytes ?? current.sizeBytes)
-            .catch(() => ({ warning: "Polisharr saved the file but could not refresh its library details." }));
+          const syncWarning = await this.syncAfterKeep(current, outcome.destPath, claimed);
           timer.next("notify");
-          const warning = appendWarning(appendWarning(outcome.warning, synced.warning), await this.refreshPlayers().catch(() => "Polisharr could not refresh the players."));
-          if (historyId) this.opts.store.finishHistoryTiming(historyId, timer.finish());
+          const playerWarning = await this.refreshPlayers().catch(() => "Polisharr could not refresh the players.");
+          const warning = appendWarning(appendWarning(outcome.warning, syncWarning), playerWarning);
+          if (historyId) this.opts.store.finishKeepHistory(historyId, timer.finish(), warning);
           this.deleteReviewsForSidecar(claimed.sidecarPath);
           if (warning && job) this.opts.store.updateJob(job.id, { promoteError: warning });
           await this.sweepReviewLeftovers();
@@ -1164,22 +1163,31 @@ export class JobService {
     }
   }
 
-  private async finalizeCompletedKeep(review: ReviewItem, destPath: string): Promise<void> {
+  private async syncAfterKeep(item: LibraryItem, destPath: string, review: ReviewItem): Promise<string | null> {
+    try {
+      const result = await this.syncLibraryFile(item, destPath, review.sidecar.sizeBytes ?? item.sizeBytes);
+      return result.warning;
+    } catch {
+      return "Polisharr saved the file but could not refresh its library details.";
+    }
+  }
+
+  private async finalizeCompletedKeep(review: ReviewItem, destPath: string, warning: string | null): Promise<void> {
     try {
       const folder = this.opts.store.jobReviewPath(review.jobId);
       const copy = reviewFileRevision(folder, review.sourcePath, review.sidecarPath);
       if (copy && !revisionsMatch(review.sidecarRevision, copy)) throw new Error(CHANGED_COPY);
       if (copy) await deleteMediaFile(review.sidecarPath);
     } catch {
-      const warning = "Polisharr recovered the new file but could not safely remove the Review copy.";
-      const previous = this.opts.store.getJob(review.jobId)?.promoteError;
-      this.opts.store.updateJob(review.jobId, { promoteError: [previous, warning].filter(Boolean).join(" ") });
+      warning = appendWarning(warning, "Polisharr recovered the new file but could not safely remove the Review copy.");
     }
     const saved = (review.source.sizeBytes ?? 0) - (review.sidecar.sizeBytes ?? 0);
-    this.opts.store.recordKeptEvent(review, saved, this.now());
+    const historyId = this.opts.store.recordKeptEvent(review, saved, this.now());
     const item = this.opts.store.getItem(review.itemId);
-    if (item) await this.syncLibraryFile(item, destPath, review.sidecar.sizeBytes ?? item.sizeBytes);
+    if (item) warning = appendWarning(warning, await this.syncAfterKeep(item, destPath, review));
     else this.opts.store.updateItemFile(review.itemId, destPath, review.sidecar.sizeBytes ?? 0);
+    if (historyId) this.opts.store.finishKeepHistory(historyId, review.stageMs ?? {}, warning);
+    if (warning) this.opts.store.updateJob(review.jobId, { promoteError: warning });
     this.deleteReviewsForSidecar(review.sidecarPath);
     await this.sweepReviewLeftovers();
   }

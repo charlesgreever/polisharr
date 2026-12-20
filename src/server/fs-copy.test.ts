@@ -70,6 +70,20 @@ describe("volume probe", () => {
 });
 
 describe("placeFile ladder", () => {
+  it("keeps a new library import when a cross-volume Keep finds its destination occupied", async () => {
+    const root = mkdtempSync(join(tmpdir(), "opt-import-"));
+    const review = join(root, "review.mkv");
+    const dest = join(root, "movie.mkv");
+    writeFileSync(review, "ENCODE");
+    writeFileSync(dest, "UPGRADE");
+    await expect(placeFile(review, dest, {
+      volumeId: async (path) => path === review ? 1 : 2,
+      recordCopy: () => undefined,
+    })).rejects.toThrow("already exists");
+    expect(readFileSync(dest, "utf8")).toBe("UPGRADE");
+    expect(readFileSync(review, "utf8")).toBe("ENCODE");
+  });
+
   it("renames on the same volume instead of copying bytes", async () => {
     const root = mkdtempSync(join(tmpdir(), "opt-place-"));
     const review = join(root, "review");

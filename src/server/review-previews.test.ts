@@ -443,6 +443,29 @@ describe("preview task lifecycle", () => {
     expect(ctx.store.getReview("rev-1")).toBeUndefined();
   });
 
+  it.each(["playing", "stale"])("holds Keep when playback changes during preview shutdown (%s)", async (state) => {
+    let now = 1_000;
+    const ctx = harness({
+      clock: () => now,
+      sleep: async () => { now += PREVIEW_LEASE_MS + PREVIEW_LEASE_SAFETY_MARGIN_MS; },
+      playback: {
+        nodeAdmission: () => PLAYBACK_ALLOWED,
+        blockedNodeIds: () => [],
+        fileReplacement: () => now > 1_000 && state === "playing"
+          ? { ...blockedPlay, observedAt: now }
+          : { ...PLAYBACK_ALLOWED, observedAt: 1_000 },
+      },
+    });
+    expect(await ctx.previews.request("rev-1")).toMatchObject({ accepted: true });
+    expect(ctx.previews.claimForNode("worker-1", 1)).toHaveLength(1);
+    expect(await ctx.jobs.keep("rev-1")).toMatchObject({ disposition: "started" });
+    await vi.waitFor(() => expect(ctx.store.getReview("rev-1")?.status).not.toBe("keeping"));
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("ORIGINAL!");
+    expect(readFileSync(ctx.sidecarPath, "utf8")).toBe("SIDECAR!!!");
+    expect(ctx.store.getReview("rev-1")).toMatchObject({ status: "waiting", intentOrigin: "keep", cancellable: true });
+    expect(ctx.store.savings().filesOptimized).toBe(0);
+  });
+
   it("waits through the preview lease and safety margin before Keep mutates source bytes", async () => {
     let now = 1_000;
     const ctx = harness({

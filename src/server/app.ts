@@ -803,12 +803,11 @@ export function createApp(opts: AppOptions) {
     }
     const node = store.getNode(id);
     if (!node) return c.json({ error: "That encode node is not registered." }, 404);
-    const jobs = store.listJobs(["queued", "held", "running"]).filter((job) => job.assignedNodeId === id || job.nodeId === id);
-    if (jobs.some((job) => job.status === "running") || store.runningPreviewCountOnNode(id) > 0) {
+    if (store.runningCountOnNode(id) > 0) {
       return c.json({ error: "Stop the running job on this node first." }, 409);
     }
-    if (jobs.some((job) => job.status === "queued" || job.status === "held")) {
-      return c.json({ error: "Move or cancel waiting jobs on this node first." }, 409);
+    if (store.busyCountOnNode(id) > 0) {
+      return c.json({ error: "Move or cancel waiting and paused jobs on this node first." }, 409);
     }
     if (store.getSettings().defaultEncodeNodeId === id) {
       store.saveSettings({ ...store.getSettings(), defaultEncodeNodeId: "" });
@@ -2690,7 +2689,8 @@ export function createApp(opts: AppOptions) {
       const busy = Boolean(assigned && assigned.running >= assigned.concurrency);
       const waiting = (job.status === "queued" || job.status === "held") && Boolean(assigned) && (!online || busy);
       const pending = job.status === "queued" || job.status === "held" || job.status === "paused";
-      const playbackHold = pending
+      const missing = pending && Boolean(job.assignedNodeId) && !assigned;
+      const playbackHold = pending && !missing
         ? publicPlaybackHold(playbackDecision(job.assignedNodeId ?? null))
         : null;
       const playbackReason = playbackHold?.reason === "playing" ? "playback" as const
@@ -2700,8 +2700,8 @@ export function createApp(opts: AppOptions) {
         ...job,
         pendingWriteMode: pending ? (isExecutablePlan(job.plan) ? effectiveWriteMode(job.plan, defaultMode) : defaultMode) : undefined,
         assignedNodeName: node?.name ?? null,
-        waitingForNode: waiting,
-        waitingReason: playbackReason ?? (waiting ? (online ? "busy" as const : "offline" as const) : null),
+        waitingForNode: missing || waiting,
+        waitingReason: missing ? "missing" as const : playbackReason ?? (waiting ? (online ? "busy" as const : "offline" as const) : null),
         playbackHold,
       };
     });

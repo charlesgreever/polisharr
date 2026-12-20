@@ -47,21 +47,23 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
-export async function recoverStagedReplace(destPath: string): Promise<void> {
+export async function recoverStagedReplace(destPath: string, source?: PlaybackFileRevision | null): Promise<void> {
   const backup = stagedBackupPath(destPath);
-  const staged = stagedNewPath(destPath);
-  const destOk = await pathExists(destPath);
-  const backupOk = await pathExists(backup);
-  if (backupOk) {
-    if (destOk) await unlink(destPath).catch(() => undefined);
-    await rename(backup, destPath);
+  if (await pathExists(backup)) {
+    const original = readFileRevision(backup);
+    if (source && !revisionsMatch({ ...source, canonicalPath: backup }, original)) throw new Error(SOURCE_CHANGED);
+    // An import can take the library path while Polisharr is offline or during recovery.
+    await placeNewFile(backup, destPath);
+    if (revisionsMatch(original, readFileRevision(backup))) await unlink(backup);
   }
-  await unlink(staged).catch(() => undefined);
+  await unlink(stagedNewPath(destPath)).catch(() => undefined);
 }
 
-export async function clearStagedBackup(destPath: string): Promise<void> {
+export async function clearStagedBackup(destPath: string, source?: PlaybackFileRevision | null): Promise<void> {
   if (!(await pathExists(destPath))) return;
-  await unlink(stagedBackupPath(destPath)).catch(() => undefined);
+  const backup = stagedBackupPath(destPath);
+  if (source && !revisionsMatch({ ...source, canonicalPath: backup }, readFileRevision(backup))) return;
+  await unlink(backup).catch(() => undefined);
 }
 
 async function cleanupPlacedFile(path: string, expected: PlaybackFileRevision): Promise<string | null> {
@@ -101,9 +103,13 @@ export async function replaceLibraryFile(
   await rename(destPath, backup);
   let method: PlaceMethod = "copy";
   try {
-    method = (await placeFile(outputPath, destPath)).method;
+    method = (await placeFile(outputPath, destPath, { recordCopy })).method;
   } catch (error) {
-    await rename(backup, destPath);
+    try {
+      await recoverStagedReplace(destPath, source);
+    } catch {
+      throw new Error(`Polisharr could not restore the original. Check ${backup} and ${destPath} before trying Keep again.`);
+    }
     throw error;
   }
   const backupWarning = await cleanupPlacedFile(backup, { ...source, canonicalPath: backup });

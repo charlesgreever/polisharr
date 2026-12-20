@@ -117,6 +117,9 @@ function HistoryEvent({ row, utc }: { row: HistoryRow; utc: boolean }) {
           </button>
         )}
       </div>
+      {outcome === "kept" && comparison?.warning && (
+        <p className="job-warning">Polisharr replaced the library file. {comparison.warning}</p>
+      )}
       {comparison && expanded && <Comparison comparison={comparison} outcome={outcome} />}
       {recovered && expanded && <RecoveredComparison recovered={recovered} />}
     </article>

@@ -37,6 +37,19 @@ const comparison: HistoryComparison = {
 };
 
 describe("History comparisons", () => {
+  it("shows a refresh warning on the kept file without opening the comparison", () => {
+    const warning = "Plex returned HTTP 503.";
+    const html = renderToStaticMarkup(createElement(MemoryRouter, null, createElement(HistoryTable, {
+      items: [{
+        id: "1", displayTitle: "Film", createdAt: 1, bytesSaved: 10,
+        outcome: "kept", comparison: { ...comparison, warning },
+      }],
+    })));
+    expect(html).toContain("Polisharr replaced the library file.");
+    expect(html).toContain(warning);
+    expect(html).toContain('aria-expanded="false"');
+  });
+
   it("distinguishes a copied video from a same-codec encode", () => {
     expect(changeSummary({ ...comparison, before, after: { ...before, videoEncoded: false } })).toBe("Copied video");
     expect(changeSummary({ ...comparison, before, after: { ...before, videoEncoded: true } })).toBe("Re-encoded H264");

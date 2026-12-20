@@ -245,6 +245,7 @@ export class AlertService {
   }
 
   private timer: ReturnType<typeof setInterval> | undefined;
+  private delivery: Promise<void> | undefined;
 
   replacePrefs(prefs: AlertPrefs): void {
     const state = this.gateway.load();
@@ -307,26 +308,33 @@ export class AlertService {
     this.noteSingle("replace-waiting", input.title, null, null, at, (prefs) => prefs.replaceWaiting, undefined, REPLACE_WAITING_DETAIL);
   }
 
-  async flush(httpFetch: typeof fetch): Promise<void> {
+  flush(httpFetch: typeof fetch): Promise<void> {
+    this.delivery ??= this.deliverDue(httpFetch).finally(() => { this.delivery = undefined; });
+    return this.delivery;
+  }
+
+  private async deliverDue(httpFetch: typeof fetch): Promise<void> {
     const state = this.gateway.load();
-    this.queueReminder(state, this.now());
+    const now = this.now();
+    const { quietEnabled, quietStart, quietEnd } = state.prefs;
+    if (quietEnabled && inQuiet(zonedClock(now, this.zone).minutes, quietStart, quietEnd)) return;
+    const before = state.outbox.length;
+    this.queueReminder(state, now);
+    if (state.outbox.length !== before) this.gateway.save(state);
     const hook = this.gateway.webhook();
     const account = this.gateway.smtp?.() ?? null;
     const discord = this.gateway.discord?.() ?? null;
-    if (!hook && !account && !discord) {
-      this.gateway.save(state);
-      return;
-    }
-    const now = this.now();
+    if (!hook && !account && !discord) return;
     let error: string | null = null;
     let attempted = false;
-    const remain: StoredBatch[] = [];
-    for (const item of state.outbox) {
-      if (!eventEnabled(state.prefs, item.event)) continue;
-      if (item.sendAfter > now) {
-        remain.push(item);
+    const results = new Map<string, { count: number; retry?: StoredBatch }>();
+    let reminderDay: string | undefined;
+    for (const item of structuredClone(state.outbox)) {
+      if (!eventEnabled(state.prefs, item.event)) {
+        results.set(item.id, { count: item.count });
         continue;
       }
+      if (item.sendAfter > now) continue;
       let held = false;
       let tried = false;
       if (hook && !item.sentWebhook) {
@@ -357,70 +365,68 @@ export class AlertService {
         }
       }
       if (tried) attempted = true;
-      if (held) {
-        item.attempts += 1;
-        if (item.attempts < DELIVERY_ATTEMPTS) remain.push(item);
-      } else if (item.event === "still-waiting") state.lastReminderDay = zonedClock(now, this.zone).day;
+      if (held) item.attempts += 1;
+      else if (item.event === "still-waiting") reminderDay = zonedClock(now, this.zone).day;
+      results.set(item.id, { count: item.count, retry: held && item.attempts < DELIVERY_ATTEMPTS ? item : undefined });
     }
-    state.outbox = remain;
-    if (attempted) state.lastError = error;
-    this.gateway.save(state);
+    if (!results.size) return;
+    // A finish during delivery extends the same digest. Its next send must include every title.
+    const latest = this.gateway.load();
+    latest.outbox = latest.outbox.flatMap((batch) => {
+      const result = results.get(batch.id);
+      if (!result || result.count !== batch.count) return [batch];
+      return result.retry ? [result.retry] : [];
+    });
+    if (reminderDay) latest.lastReminderDay = reminderDay;
+    if (attempted) latest.lastError = error;
+    this.gateway.save(latest);
   }
 
   async sendTest(httpFetch: typeof fetch): Promise<{ ok: true } | { ok: false; error: string }> {
     const hook = this.gateway.webhook();
     if (!hook) return { ok: false, error: "Add a webhook URL first." };
-    const state = this.gateway.load();
-    const result = await postAlert(hook, {
-      event: "review-ready",
-      title: "Polisharr test",
-      count: 1,
-      flagged: 0,
-      reviewUrl: state.prefs.reviewUrl,
-      error: null,
-      detail: null,
-      titles: ["Polisharr test"],
-      files: [],
-      nodeName: null,
-    }, httpFetch);
-    state.lastError = result.ok ? null : result.error;
-    this.gateway.save(state);
+    const result = await postAlert(hook, this.testPayload(), httpFetch);
+    this.saveTestResult(result);
     return result;
   }
 
   async sendTestDiscord(httpFetch: typeof fetch): Promise<{ ok: true } | { ok: false; error: string }> {
     const discord = this.gateway.discord?.() ?? null;
     if (!discord) return { ok: false, error: "Add a Discord webhook first." };
-    const state = this.gateway.load();
-    const result = await postDiscord(discord, {
-      event: "review-ready",
-      title: "Polisharr test",
-      count: 1,
-      flagged: 0,
-      reviewUrl: state.prefs.reviewUrl,
-      error: null,
-      detail: null,
-      titles: ["Polisharr test"],
-      files: [],
-      nodeName: null,
-    }, httpFetch);
-    state.lastError = result.ok ? null : result.error;
-    this.gateway.save(state);
+    const result = await postDiscord(discord, this.testPayload(), httpFetch);
+    this.saveTestResult(result);
     return result;
   }
 
   async sendTestEmail(): Promise<{ ok: true } | { ok: false; error: string }> {
     const account = this.gateway.smtp?.() ?? null;
     if (!account) return { ok: false, error: "Finish the mail server settings first." };
-    const state = this.gateway.load();
     const result = await this.mailer(account, {
       subject: "Polisharr test",
       text: "Polisharr test\n",
       html: "<p>Polisharr test</p>",
     });
-    state.lastError = result.ok ? null : result.error;
-    this.gateway.save(state);
+    this.saveTestResult(result);
     return result;
+  }
+
+  private saveTestResult(result: { ok: true } | { ok: false; error: string }): void {
+    this.gateway.save({ ...this.gateway.load(), lastError: result.ok ? null : result.error });
+  }
+
+  private testPayload(): AlertPayload {
+    return {
+      event: "review-ready",
+      title: "Polisharr test",
+      count: 1,
+      flagged: 0,
+      reviewUrl: this.gateway.load().prefs.reviewUrl,
+      error: null,
+      detail: null,
+      titles: ["Polisharr test"],
+      files: [],
+      nodeName: null,
+    };
   }
 
   private noteSingle(
@@ -456,7 +462,6 @@ export class AlertService {
     const clock = zonedClock(now, this.zone);
     if (state.lastReminderDay === clock.day) return;
     if (clock.minutes < clockMinutes(state.prefs.reminderTime)) return;
-    if (state.prefs.quietEnabled && inQuiet(clock.minutes, state.prefs.quietStart, state.prefs.quietEnd)) return;
     const pending = this.gateway.pendingReviews();
     if (pending.count <= 0) return;
     const row = batch("still-waiting", now, {

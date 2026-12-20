@@ -84,6 +84,61 @@ function posted(calls: Array<{ url: string; init?: RequestInit }>): unknown[] {
 }
 
 describe("alert delivery", () => {
+  it.each(["webhook", "email", "Discord"])("keeps queued notices while testing %s", async (channel) => {
+    const store = new Store(":memory:");
+    try {
+      const port = { ...persisted(store), smtp: mailbox, discord: () => "https://hooks.test/discord" };
+      const alerts = new AlertService(port, () => 0, ZONE, async () => ({ ok: true }));
+      const send = async () => new Response("ok");
+      const testing = channel === "webhook" ? alerts.sendTest(send)
+        : channel === "Discord" ? alerts.sendTestDiscord(send) : alerts.sendTestEmail();
+      alerts.noteFailure({ title: "Heat", error: "Encoder unavailable.", nodeName: null }, 0);
+      await testing;
+      const notices: string[] = [];
+      await alerts.flush(async (url, init) => {
+        if (String(url).endsWith("/notify")) notices.push(JSON.parse(String(init?.body)).title);
+        return new Response("ok");
+      });
+      expect(notices).toEqual(["Heat"]);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("preserves new notices and settings when a Review digest changes during delivery", async () => {
+    const store = new Store(":memory:");
+    try {
+      let now = Date.UTC(2026, 0, 2, 15);
+      const alerts = new AlertService(persisted(store), () => now, ZONE);
+      const calls: string[][] = [];
+      let release!: () => void;
+      const delay = new Promise<void>((resolve) => { release = resolve; });
+      const send: typeof fetch = async (_url, init) => {
+        calls.push(JSON.parse(String(init?.body)).titles);
+        await delay;
+        return new Response("ok");
+      };
+      alerts.noteReview(review("Arrival"), now);
+      now += 15 * MINUTE;
+      const sending = alerts.flush(send);
+      const overlapping = alerts.flush(send);
+      alerts.replacePrefs({ ...DEFAULT_ALERT_PREFS, digestMinutes: 37 });
+      alerts.noteReview(review("Dune"), now);
+      alerts.noteFailure({ title: "Heat", error: "Encoder unavailable.", nodeName: null }, now);
+      release();
+      await Promise.all([sending, overlapping]);
+      expect(alerts.publicView().digestMinutes).toBe(37);
+      await alerts.flush(send);
+      expect(calls).toEqual([["Arrival"], ["Heat"]]);
+      now += 37 * MINUTE;
+      await alerts.flush(send);
+      await alerts.flush(send);
+      expect(calls).toEqual([["Arrival"], ["Heat"], ["Arrival", "Dune"]]);
+    } finally {
+      store.close();
+    }
+  });
+
   it("sends one webhook after two Review finishes inside the digest window", async () => {
     let now = Date.UTC(2026, 0, 2, 15, 0, 0);
     const { gateway: port } = gateway();
@@ -139,6 +194,27 @@ describe("alert delivery", () => {
     now = Date.UTC(2026, 0, 3, 7, 0, 0);
     await alerts.flush(fetchImpl);
     expect(calls).toHaveLength(1);
+  });
+
+  it("respects quiet hours saved during a failed delivery when retrying the notice", async () => {
+    let now = Date.UTC(2026, 0, 2, 22, 59);
+    const { gateway: port } = gateway();
+    const alerts = new AlertService(port, () => now, ZONE);
+    alerts.noteFailure({ title: "Heat", error: "Encoder unavailable.", nodeName: null }, now);
+    const delivery = alerts.flush(async () => new Response(null, { status: 503 }));
+    alerts.replacePrefs({ ...DEFAULT_ALERT_PREFS, quietEnabled: true });
+    await delivery;
+    const calls: number[] = [];
+    const retry = async () => {
+      calls.push(now);
+      return new Response("ok");
+    };
+    now += MINUTE;
+    await alerts.flush(retry);
+    expect(calls).toEqual([]);
+    now = Date.UTC(2026, 0, 3, 7);
+    await alerts.flush(retry);
+    expect(calls).toEqual([now]);
   });
 
   it("keeps the notice when the webhook refuses it", async () => {

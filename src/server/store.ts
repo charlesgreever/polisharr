@@ -2050,9 +2050,9 @@ export class Store {
     this.db.prepare("DELETE FROM reviews WHERE id = ?").run(id);
   }
 
-  finishHistoryTiming(id: string, times: StageTimes): void {
-    this.db.prepare("UPDATE history SET comparison=json_set(comparison, '$.stageMs', json(?)) WHERE id=?")
-      .run(JSON.stringify(times), id);
+  finishKeepHistory(id: string, times: StageTimes, warning: string | null): void {
+    this.db.prepare("UPDATE history SET comparison=json_set(comparison, '$.stageMs', json(?), '$.warning', ?) WHERE id=?")
+      .run(JSON.stringify(times), warning, id);
   }
 
   recordKeptEvent(review: ReviewItem, bytesSaved: number, now: number): string | undefined {

@@ -1056,6 +1056,24 @@ it("keeps the automatic suggestion if the selected node cannot encode the custom
   expect(store.openSuggestionForItem(item.id)?.id).toBe(saved.id);
 });
 
+it("keeps player refresh warnings in History after the finished job leaves Queue", async () => {
+  const ctx = harness({
+    fetch: async (url) => String(url).startsWith("http://plex/")
+      ? new Response(null, { status: 503 })
+      : Response.json({}),
+  });
+  ctx.store.upsertInstance({ kind: "plex", name: "Plex", url: "http://plex", secret: "enc", enabled: true });
+  insertPending(ctx);
+  expect(ctx.jobs.clearFinished()).toEqual({ removed: 1 });
+  expect(await ctx.jobs.keep("rev-1")).toMatchObject({ accepted: true });
+  await vi.waitFor(() => expect(ctx.store.getReview("rev-1")).toBeUndefined());
+  expect(readFileSync(ctx.sourcePath, "utf8")).toBe("SIDECAR!!!");
+  expect(ctx.store.jobPage(0, 10).total).toBe(0);
+  expect(ctx.store.historyPage(0, 10).items).toMatchObject([{
+    outcome: "kept", comparison: { warning: expect.stringMatching(/Plex.*HTTP 503/), stageMs: expect.any(Object) },
+  }]);
+});
+
 it("finishes recording a direct write when the profile connection drops after replacement", async () => {
   const ctx = harness({
     fetch: async (url) => {

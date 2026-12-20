@@ -11,14 +11,16 @@ import { PageHead } from "../components/Shell";
 import { Tip } from "../components/ui";
 import { usePagedList } from "../use-paged-list";
 
-export function queueNodeLine(job: {
+type QueueAssignment = {
   assignedNodeName?: string | null;
   assignedNodeId?: string | null;
   waitingForNode?: boolean;
-  waitingReason?: "offline" | "busy" | "playback" | "playback-status" | null;
+  waitingReason?: JobRow["waitingReason"];
   status: string;
   playbackHold?: { sentence?: string | null; detail?: string | null; observedAt?: number | null } | null;
-}): string | null {
+};
+
+export function queueNodeLine(job: QueueAssignment): string | null {
   if (job.playbackHold?.detail) return job.playbackHold.detail;
   if (job.waitingReason === "busy" && job.assignedNodeName) return `Waiting for ${job.assignedNodeName} (busy)`;
   if (job.waitingForNode && job.assignedNodeName) return `Waiting for ${job.assignedNodeName}`;
@@ -29,16 +31,10 @@ export function queueNodeLine(job: {
   return `On ${job.assignedNodeName}`;
 }
 
-export function queueWaitingStatus(job: {
-  assignedNodeName?: string | null;
-  assignedNodeId?: string | null;
-  waitingForNode?: boolean;
-  waitingReason?: "offline" | "busy" | "playback" | "playback-status" | null;
-  status: string;
-  playbackHold?: { sentence?: string | null; detail?: string | null; observedAt?: number | null } | null;
-}): string {
+export function queueWaitingStatus(job: QueueAssignment): string {
   if (job.status === "paused") return "Paused";
   if (job.status === "held") return "Waiting for off-peak hours";
+  if (job.waitingReason === "missing") return "The assigned node is missing";
   if (job.playbackHold?.sentence) return job.playbackHold.sentence;
   if (job.waitingReason === "offline" && job.assignedNodeName) return `${job.assignedNodeName} is offline`;
   if (job.waitingReason === "busy" && job.assignedNodeName) return `Waiting for ${job.assignedNodeName} (busy)`;
@@ -384,6 +380,9 @@ function WaitingStatus({ job }: { job: JobRow }) {
     <div>
       <StateLabel tone={job.status === "queued" && !job.playbackHold && !job.waitingForNode ? "neutral" : "warn"}>{reason}</StateLabel>
       {node && !reason.includes(node) && <small>{node}</small>}
+      {job.waitingReason === "missing" && (
+        <small>{job.status !== "queued" && "The assigned node is missing. "}Choose “Move to an open node” under More actions.</small>
+      )}
       {job.playbackHold?.detail && <small>{job.playbackHold.detail}</small>}
       {job.playbackHold && <Link className="section-link" to="/playback?view=observations">Check playback {Icons.arrow()}</Link>}
       {job.playbackHold?.observedAt != null && <small>Last check {new Date(job.playbackHold.observedAt).toLocaleString()}</small>}
@@ -415,7 +414,7 @@ function WaitingActions({ job, actions, logButton, cancel }: {
       </button>
       {cancel}
       <ActionMenu label={`More actions for ${job.displayTitle}`}>
-        {actions.nodes.length > 1 && (
+        {(actions.nodes.length > 1 || job.waitingReason === "missing") && (
           <div role="group" aria-label="Machine assignment">
             <EncodeNodeSelect nodes={actions.nodes}
               value={job.assignedNodeId === null ? ANY_OPEN_NODE_ID : job.assignedNodeId ?? actions.defaultNodeId}

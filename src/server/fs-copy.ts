@@ -11,6 +11,7 @@ export type PlaceResult = {
 };
 
 export type PlaceDeps = {
+  recordCopy?: (revision: PlaybackFileRevision) => void;
   volumeId?: (path: string) => Promise<number | null>;
   rename?: (source: string, dest: string) => Promise<void>;
   clone?: (source: string, dest: string) => Promise<void>;
@@ -150,6 +151,7 @@ export async function placeFile(source: string, dest: string, deps: PlaceDeps = 
       if (!isExdev(error)) throw error;
     }
   }
+  if (deps.recordCopy) return { method: await placeNewFile(source, dest, deps.recordCopy) };
   try {
     await clone(source, dest);
     return { method: "clone" };

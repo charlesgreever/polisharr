@@ -44,6 +44,35 @@ function job(id: string, status: JobRow["status"]): JobRow {
 }
 
 describe("Queue views", () => {
+  it("lets a paused job move off a missing worker even with only one computer left", async () => {
+    const counts = { active: 0, queued: 1, paused: 1, held: 0, finished: 0, failed: 0 };
+    const local = {
+      id: "local", name: "Media server", role: "master" as const, roleLabel: "Master", thisNode: true,
+      online: true, enabled: true, lastSeen: 1, concurrency: 1, currentJobId: null, version: "1",
+      hardware: { backend: "cuda" as const, cuda: true, vaapi: false, av1: false, reason: null }, hardwareLabel: "CUDA",
+    };
+    vi.spyOn(api, "nodes").mockResolvedValue({ nodes: [local], defaultEncodeNodeId: local.id, thisNodeId: local.id });
+    let moved = false;
+    vi.spyOn(api, "jobs").mockImplementation(async () => ({
+      items: [{
+        ...job("Film", "paused"),
+        assignedNodeId: moved ? local.id : "removed",
+        assignedNodeName: moved ? local.name : null,
+        waitingReason: moved ? null : "missing",
+      }],
+      nextOffset: null, total: 1, queue: { view: "queued", counts },
+    }));
+    vi.spyOn(api, "moveJobToOpenNode").mockImplementation(async (id) => {
+      moved = id === "Film";
+      return { ok: true, nodeId: local.id, nodeName: local.name };
+    });
+    const host = await renderPage(QueuePage, "/queue");
+    expect(host.textContent).toContain("The assigned node is missing");
+    await click("Move to an open node");
+    expect(host.textContent).not.toContain("The assigned node is missing");
+    expect(host.textContent).toContain("Resume");
+  });
+
   it("shows one group, reorders only waiting jobs and keeps failed results separate from clearing all results", async () => {
     const counts = { active: 1, queued: 2, paused: 1, held: 1, finished: 82, failed: 1 };
     const groups = {

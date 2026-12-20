@@ -507,7 +507,7 @@ export type JobRow = {
   assignedNodeId?: string | null;
   assignedNodeName?: string | null;
   waitingForNode?: boolean;
-  waitingReason?: "offline" | "busy" | "playback" | "playback-status" | null;
+  waitingReason?: "missing" | "offline" | "busy" | "playback" | "playback-status" | null;
   playbackHold?: PlaybackHold | null;
   finishedAt?: number | null;
 };

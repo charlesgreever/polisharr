@@ -786,6 +786,68 @@ describe("store schema migration", () => {
     expect(upgraded?.fileChangedAt).toBeGreaterThan(created?.fileChangedAt ?? 0);
   });
 
+  it("invalidates inspection and advances fileChangedAt when Sonarr replaces an episode file with the same path and size", async () => {
+    const store = new Store(join(mkdtempSync(join(tmpdir(), "opt-epfile-replace-")), "polisharr.db"));
+    stores.push(store);
+    const instanceId = store.upsertInstance({
+      kind: "sonarr",
+      name: "Sonarr",
+      url: "http://sonarr",
+      secret: null,
+      enabled: true,
+    });
+    const itemId = `${instanceId}:episode:7377`;
+    const base = {
+      id: itemId,
+      instanceId,
+      arrId: 7377,
+      arrSeriesId: 95,
+      arrEpisodeFileId: 15590,
+      type: "episode" as const,
+      title: "The Legend of Korra",
+      showTitle: "The Legend of Korra",
+      season: 4,
+      episode: 7,
+      episodeTitle: "Reunion",
+      path: "/mnt/nas/Kids TV/Korra S04E07.mkv",
+      sizeBytes: 6_120_267_219,
+      quality: "Bluray-1080p Remux",
+      resolution: "1080",
+      profile: "HD",
+      tags: [] as string[],
+      posterRemoteUrl: null,
+      sizeExempt: false,
+    };
+    store.upsertItem(base);
+    store.saveInspection(itemId, {
+      sourceSig: `${base.path}|${base.sizeBytes}`,
+      sourceMethod: "ffprobe",
+      listingState: "complete",
+      durationSec: 1440,
+      isoPlaylist: null,
+      sizeBytes: base.sizeBytes,
+      sizePerHourGb: 15,
+      videoCodec: "h264",
+      width: 1920,
+      height: 1080,
+      bitDepth: 8,
+      hdr: "none",
+      audio: [],
+      subtitles: [],
+      hasChapters: false,
+      hasAttachments: false,
+    });
+    const before = store.getItem(itemId);
+    expect(store.getInspection(itemId)).toBeDefined();
+
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    store.upsertItem({ ...base, arrEpisodeFileId: 15592 });
+    const after = store.getItem(itemId);
+    expect(after?.arrEpisodeFileId).toBe(15592);
+    expect(after?.fileChangedAt).toBeGreaterThan(before?.fileChangedAt ?? 0);
+    expect(store.getInspection(itemId)).toBeUndefined();
+  });
+
   it("remembers the kept size so an Arr upgrade can still look like a new file", () => {
     const store = new Store(join(mkdtempSync(join(tmpdir(), "opt-kept-size-")), "polisharr.db"));
     stores.push(store);

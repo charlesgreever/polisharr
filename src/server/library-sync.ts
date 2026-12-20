@@ -186,7 +186,11 @@ export class LibrarySync {
 
   private storeItem(item: Omit<Parameters<Store["upsertItem"]>[0], "sizeExempt">): void {
     const previous = this.options.store.getItem(item.id);
-    const sameFile = previous && previous.path === item.path && previous.sizeBytes === item.sizeBytes;
+    const episodeFileReplaced =
+      previous?.arrEpisodeFileId != null &&
+      item.arrEpisodeFileId != null &&
+      previous.arrEpisodeFileId !== item.arrEpisodeFileId;
+    const sameFile = previous && previous.path === item.path && previous.sizeBytes === item.sizeBytes && !episodeFileReplaced;
     const changed = !previous || previous.title !== item.title || previous.showTitle !== item.showTitle
       || previous.quality !== item.quality || previous.resolution !== item.resolution
       || previous.profile !== item.profile || previous.arrSeriesId !== item.arrSeriesId

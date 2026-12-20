@@ -687,7 +687,7 @@ export class Store {
            tmdb_id=COALESCE(excluded.tmdb_id, library_items.tmdb_id),
            tvdb_id=COALESCE(excluded.tvdb_id, library_items.tvdb_id),
            title_slug=COALESCE(excluded.title_slug, library_items.title_slug),
-           file_changed_at=CASE WHEN library_items.path != excluded.path OR library_items.size_bytes != excluded.size_bytes THEN excluded.file_changed_at ELSE library_items.file_changed_at END`,
+           file_changed_at=CASE WHEN library_items.path != excluded.path OR library_items.size_bytes != excluded.size_bytes OR (library_items.arr_episode_file_id IS NOT NULL AND excluded.arr_episode_file_id IS NOT NULL AND library_items.arr_episode_file_id != excluded.arr_episode_file_id) THEN excluded.file_changed_at ELSE library_items.file_changed_at END`,
       )
       .run({
         ...item,
@@ -702,7 +702,11 @@ export class Store {
         now,
       });
     if (!previous) this.forgetSearchRetry(item.id);
-    if (previous && (previous.path !== item.path || previous.sizeBytes !== item.sizeBytes)) {
+    const episodeFileReplaced =
+      previous?.arrEpisodeFileId != null &&
+      item.arrEpisodeFileId != null &&
+      previous.arrEpisodeFileId !== item.arrEpisodeFileId;
+    if (previous && (previous.path !== item.path || previous.sizeBytes !== item.sizeBytes || episodeFileReplaced)) {
       this.deleteInspection(item.id);
       this.saveSuggestion(item.id, null);
       this.clearFileError(previous.path);

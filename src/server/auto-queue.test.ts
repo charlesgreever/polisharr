@@ -85,25 +85,38 @@ describe("auto-queue new Arr imports", () => {
     })).toBe(false);
   });
 
-  it("waits five minutes after the file last changed", () => {
+  it("queues immediately by default and still honors an explicit delay override", () => {
     const changedAt = 10_000;
-    const fiveMinutes = 5 * 60 * 1000;
+    expect(msUntilNewImportQueue({
+      settings: settings(),
+      item: item({ fileChangedAt: changedAt }),
+      suggestion,
+      now: changedAt,
+    })).toBe(0);
+    expect(shouldQueueNewImport({
+      settings: settings(),
+      item: item({ fileChangedAt: changedAt }),
+      suggestion,
+      now: changedAt,
+    })).toBe(true);
+    const delayMs = 5 * 60 * 1000;
     const waiting = {
       settings: settings(),
       item: item({ fileChangedAt: changedAt }),
       suggestion,
-      now: changedAt + fiveMinutes - 1,
+      now: changedAt + delayMs - 1,
+      delayMs,
     };
     expect(msUntilNewImportQueue(waiting)).toBe(1);
     expect(shouldQueueNewImport(waiting)).toBe(false);
-    const ready = { ...waiting, now: changedAt + fiveMinutes };
+    const ready = { ...waiting, now: changedAt + delayMs };
     expect(msUntilNewImportQueue(ready)).toBe(0);
     expect(shouldQueueNewImport(ready)).toBe(true);
     expect(msUntilNewImportQueue({
       settings: settings({ queueNewImports: false }),
       item: item({ fileChangedAt: changedAt }),
       suggestion,
-      now: changedAt + fiveMinutes,
+      now: changedAt,
     })).toBeNull();
   });
 

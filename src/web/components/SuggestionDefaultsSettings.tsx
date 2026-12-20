@@ -92,8 +92,8 @@ export function SuggestionDefaultsSettings({
         <details className="setting-more">
           <summary>When will an import start?</summary>
           <p>
-            Polisharr waits five minutes after the path or size last changes. A later path or size change starts those five minutes
-            again.
+            Polisharr queues a new or upgraded import as soon as inspection finishes. It checks the file&apos;s content hash so a
+            post-import timestamp update does not cancel the job.
           </p>
           <p>
             Keep replaces the original. It does not queue that file again. A later upgrade from Radarr or Sonarr can still queue that

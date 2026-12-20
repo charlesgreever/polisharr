@@ -5,8 +5,8 @@ import { isArrSearchOnly } from "./arr-search.ts";
 import { isTrustedRevision, readFileRevision, revisionsMatch, revisionsMatchContent } from "./file-revision.ts";
 import type { ReinspectionResult } from "./inspection-runner.ts";
 
-// The NAS can update the modification time after Polisharr first inspects an import.
-export const NEW_IMPORT_QUEUE_DELAY_MS = 5 * 60 * 1000;
+// Queue new imports right after inspection finishes; content hashing handles post-import timestamp drift.
+export const NEW_IMPORT_QUEUE_DELAY_MS = 0;
 
 type ImportQueueInput = {
   settings: Settings;

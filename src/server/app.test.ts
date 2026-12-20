@@ -147,7 +147,10 @@ async function setup(options: Pick<AppOptions, "importQueueDelayMs" | "readable"
 
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
 
-async function importQueueReady(ctx: Awaited<ReturnType<typeof setup>>): Promise<{ cookie: string; "content-type": string }> {
+async function importQueueReady(
+  ctx: Awaited<ReturnType<typeof setup>>,
+  queueNewImports = true,
+): Promise<{ cookie: string; "content-type": string }> {
   const setupRes = await ctx.app.app.request("/api/auth/setup", {
     method: "POST",
     body: JSON.stringify({ username: "ada", password: "secret12" }),
@@ -171,7 +174,7 @@ async function importQueueReady(ctx: Awaited<ReturnType<typeof setup>>): Promise
       languageConfirmed: true,
       preferredLanguage: "eng",
       reviewPath: join(ctx.dir, "review"),
-      suggestionDefaults: { queueNewImports: true },
+      suggestionDefaults: { queueNewImports },
     }),
   });
   return headers;
@@ -1373,7 +1376,7 @@ describe("public HTTP behavior", () => {
   });
 
   it("keeps a delayed import out of Queue after the last library connection is disabled", async () => {
-    const ctx = await setup();
+    const ctx = await setup({ importQueueDelayMs: FIVE_MINUTES_MS });
     apps.push(ctx);
     const headers = await startMovieImport(ctx);
     expect(await queuedItemIds(ctx, headers)).toEqual([]);
@@ -1388,19 +1391,15 @@ describe("public HTTP behavior", () => {
     expect(await queuedItemIds(ctx, headers)).toEqual([]);
   });
 
-  it("waits five minutes after a new import before queueing it", async () => {
+  it("queues a new import immediately after inspection finishes", async () => {
     const ctx = await setup();
     apps.push(ctx);
     await startMovieImport(ctx);
-    expect(ctx.store.listJobs()).toHaveLength(0);
-    await vi.advanceTimersByTimeAsync(FIVE_MINUTES_MS - 1_000);
-    expect(ctx.store.listJobs()).toHaveLength(0);
-    await vi.advanceTimersByTimeAsync(1_000);
     expect(ctx.store.listJobs()).toHaveLength(1);
     expect(ctx.probeCalls()).toBe(1);
   });
 
-  it("finishes an automatic encode when the file timestamp settles during the five-minute wait", async () => {
+  it("finishes an automatic encode when the file timestamp changes after queueing", async () => {
     const ctx = await setup({
       optimizer: async ({ reviewDir, report }) => {
         mkdirSync(reviewDir, { recursive: true });
@@ -1413,14 +1412,12 @@ describe("public HTTP behavior", () => {
     });
     apps.push(ctx);
     const headers = await startMovieImport(ctx);
+    expect(await queuedItemIds(ctx, headers)).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1_000);
     utimesSync(ctx.movie.path, new Date(), new Date());
-    await vi.advanceTimersByTimeAsync(FIVE_MINUTES_MS - 1_001);
-    expect(await queuedItemIds(ctx, headers)).toEqual([]);
     await ctx.app.app.request(`/api/nodes/${ctx.store.localNodeId()}`, {
       method: "PUT", headers, body: JSON.stringify({ enabled: true }),
     });
-    await vi.advanceTimersByTimeAsync(1);
     await vi.waitFor(() => expect(ctx.store.listJobs()[0]?.status).toMatch(/succeeded|failed/));
     expect(ctx.store.listJobs()).toMatchObject([{ status: "succeeded", error: null }]);
   });
@@ -1428,6 +1425,7 @@ describe("public HTTP behavior", () => {
   it("checks a changed shared episode file once and queues one plan using its new audio track", async () => {
     let audioIndex = 1;
     const ctx = await setup({
+      importQueueDelayMs: FIVE_MINUTES_MS,
       probe: async () => {
         if (audioIndex === 3) await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
         return importWithAudio(audioIndex, 6);
@@ -1448,6 +1446,7 @@ describe("public HTTP behavior", () => {
   it("limits simultaneous rechecks when several import timers expire together", async () => {
     let slow = false;
     const ctx = await setup({
+      importQueueDelayMs: FIVE_MINUTES_MS,
       probe: async () => {
         if (slow) await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
         return importWithAudio(1, 6);
@@ -1465,7 +1464,7 @@ describe("public HTTP behavior", () => {
   });
 
   it("leaves a manually queued plan alone when the automatic import timer expires", async () => {
-    const ctx = await setup();
+    const ctx = await setup({ importQueueDelayMs: FIVE_MINUTES_MS });
     apps.push(ctx);
     const headers = await startMovieImport(ctx);
     const queued = await ctx.app.app.request("/api/suggestions/queue-filtered", {
@@ -1481,7 +1480,7 @@ describe("public HTTP behavior", () => {
 
   it("reports a failed import recheck and leaves the file out of Queue", async () => {
     let readable = true;
-    const ctx = await setup({ readable: async () => readable });
+    const ctx = await setup({ importQueueDelayMs: FIVE_MINUTES_MS, readable: async () => readable });
     apps.push(ctx);
     ctx.movie.movieFile.size = 5;
     const headers = await startMovieImport(ctx);
@@ -1497,7 +1496,7 @@ describe("public HTTP behavior", () => {
   });
 
   it("lists a missing import in Errors when the file disappears during the wait", async () => {
-    const ctx = await setup();
+    const ctx = await setup({ importQueueDelayMs: FIVE_MINUTES_MS });
     apps.push(ctx);
     const headers = await startMovieImport(ctx);
     renameSync(ctx.movie.path, join(ctx.dir, "moved.mkv"));
@@ -1510,7 +1509,7 @@ describe("public HTTP behavior", () => {
 
   it("drops the automatic suggestion when a replacement already has stereo audio", async () => {
     let channels = 6;
-    const ctx = await setup({ probe: async () => importWithAudio(1, channels) });
+    const ctx = await setup({ importQueueDelayMs: FIVE_MINUTES_MS, probe: async () => importWithAudio(1, channels) });
     apps.push(ctx);
     ctx.movie.movieFile.size = 5;
     const headers = await startMovieImport(ctx);
@@ -1526,7 +1525,7 @@ describe("public HTTP behavior", () => {
   });
 
   it("starts the five minutes again when the imported file path changes", async () => {
-    const ctx = await setup();
+    const ctx = await setup({ importQueueDelayMs: FIVE_MINUTES_MS });
     apps.push(ctx);
     const headers = await startMovieImport(ctx);
     await vi.advanceTimersByTimeAsync(60_000);
@@ -1545,7 +1544,7 @@ describe("public HTTP behavior", () => {
   });
 
   it("waits another five minutes after the library catches up with a size change", async () => {
-    const ctx = await setup();
+    const ctx = await setup({ importQueueDelayMs: FIVE_MINUTES_MS });
     apps.push(ctx);
     const headers = await startMovieImport(ctx);
     const size = ctx.movie.movieFile.size + 1_000;
@@ -1562,7 +1561,7 @@ describe("public HTTP behavior", () => {
   });
 
   it("queues a waited import after restart once the five minutes have passed", async () => {
-    const ctx = await setup();
+    const ctx = await setup({ importQueueDelayMs: FIVE_MINUTES_MS });
     apps.push(ctx);
     await startMovieImport(ctx);
     expect(ctx.store.listJobs()).toHaveLength(0);
@@ -2553,7 +2552,7 @@ describe("public HTTP behavior", () => {
   it("remembers dismissed work across rebuilds but offers new work and file upgrades", async () => {
     const ctx = await setup();
     apps.push(ctx);
-    const headers = await importQueueReady(ctx);
+    const headers = await importQueueReady(ctx, false);
     const refresh = async () => {
       await ctx.app.app.request("/api/library/refresh", { method: "POST", headers });
       await ctx.app.inspectPending();
@@ -2585,7 +2584,7 @@ describe("public HTTP behavior", () => {
   it("keeps an unchanged suggestion selected across refresh and updates its quality without probing again", async () => {
     const ctx = await setup();
     apps.push(ctx);
-    const headers = await importQueueReady(ctx);
+    const headers = await importQueueReady(ctx, false);
     const refresh = async () => {
       const response = await ctx.app.app.request("/api/library/refresh", { method: "POST", headers });
       expect(response.status).toBe(200);

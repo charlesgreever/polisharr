@@ -52,8 +52,8 @@ describe("suggestion defaults settings", () => {
     expect(html).toContain("Queue new imports automatically");
     expect(html).toContain("It does not queue that file again");
     expect(html).toContain("A later upgrade from Radarr or Sonarr can still queue that file");
-    expect(html).toContain("waits five minutes after the path or size last changes");
-    expect(html).toContain("A later path or size change starts those five minutes again");
+    expect(html).toContain("queues a new or upgraded import as soon as inspection finishes");
+    expect(html).toContain("content hash so a post-import timestamp update does not cancel the job");
     expect(html).toContain("This leaves your existing library out of the queue");
     expect(html).toContain("Save suggestion defaults");
   });

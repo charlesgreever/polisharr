@@ -9,7 +9,6 @@ import "./lists.css";
 import "./decisions.css";
 import "./home.css";
 import "./operations.css";
-import "./settings.css";
 
 applyTheme(resolveTheme());
 

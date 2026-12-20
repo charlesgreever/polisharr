@@ -45,7 +45,7 @@ import { suggestionWorkKey } from "./suggest.ts";
 import { isTrustedRevision, parseFileRevision, readFileRevision } from "./file-revision.ts";
 import { parseAudioMix, parseVideoTarget, type AudioMix } from "./types.ts";
 import { normalizeInspection } from "./inspect.ts";
-import { displayTitle, displayTitleForFile, titleSearchText, tokenize } from "./titles.ts";
+import { displayTitle, displayTitleForFile, foldSearchText, titleSearchKey, titleSearchText, tokenize } from "./titles.ts";
 import { parseStoredSettings } from "./settings.ts";
 import type { SuggestionFilters } from "./suggestion-filters.ts";
 import { suggestionTrackComparison } from "./tracks.ts";
@@ -115,7 +115,7 @@ export class Store {
   constructor(path: string) {
     this.db = new Database(path);
     this.db.pragma("journal_mode = WAL");
-    this.db.function("unicode_lower", { deterministic: true }, (text) => String(text).toLowerCase());
+    this.db.function("search_fold", { deterministic: true }, (text) => text == null ? null : foldSearchText(String(text)));
     this.migrate();
   }
 
@@ -421,11 +421,18 @@ export class Store {
     this.ensureColumn("library_items", "title_slug", "TEXT");
     this.ensureColumn("series_preferences", "audio_mix", "TEXT");
     this.ensureColumn("library_items", "search_text", "TEXT");
+    this.ensureColumn("library_items", "search_title", "TEXT");
     this.backfillSearchText();
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS suggestions_dismissals ON suggestions(item_id, dismissal_key) WHERE dismissed = 1;
       CREATE INDEX IF NOT EXISTS suggestions_open_item ON suggestions(item_id) WHERE dismissed = 0;
+      CREATE INDEX IF NOT EXISTS library_search_title ON library_items(search_title, season, episode, id);
+      CREATE INDEX IF NOT EXISTS movies_title ON library_items(LOWER(title), id) WHERE type = 'movie';
+      CREATE INDEX IF NOT EXISTS movies_size ON library_items(size_bytes DESC, LOWER(title), id) WHERE type = 'movie';
+      CREATE INDEX IF NOT EXISTS movies_quality ON library_items(LOWER(quality), LOWER(title), id) WHERE type = 'movie';
       CREATE INDEX IF NOT EXISTS library_file ON library_items(path, instance_id, season, episode, id);
+      CREATE INDEX IF NOT EXISTS series_groups ON library_items(instance_id, arr_series_id, show_title)
+        WHERE type = 'episode' AND arr_series_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS library_series ON library_items(instance_id, arr_series_id, season, episode, id)
         WHERE type = 'episode';
       CREATE INDEX IF NOT EXISTS jobs_active_item ON jobs(item_id)
@@ -459,15 +466,15 @@ export class Store {
   private backfillSearchText(): void {
     const next = this.db.prepare(
       `SELECT rowid, id, type, title, show_title AS showTitle, episode_title AS episodeTitle, season, episode, quality
-       FROM library_items WHERE rowid > ? AND search_text IS NULL ORDER BY rowid LIMIT 500`,
+       FROM library_items WHERE rowid > ? AND (search_text IS NULL OR search_title IS NULL) ORDER BY rowid LIMIT 500`,
     );
-    const save = this.db.prepare("UPDATE library_items SET search_text = ? WHERE id = ?");
+    const save = this.db.prepare("UPDATE library_items SET search_text = ?, search_title = ? WHERE id = ?");
     this.db.transaction(() => {
       let after = 0;
       for (;;) {
         const rows = next.all(after) as Array<FileTitle & { quality: string; rowid: number }>;
         if (!rows.length) break;
-        for (const row of rows) save.run(titleSearchText(row), row.id);
+        for (const row of rows) save.run(titleSearchText(row), titleSearchKey(row), row.id);
         after = rows[rows.length - 1].rowid;
       }
     })();
@@ -633,10 +640,10 @@ export class Store {
     const now = Date.now();
     this.db
       .prepare(
-        `INSERT INTO library_items (id, instance_id, arr_id, arr_series_id, arr_episode_file_id, type, title, show_title, season, episode, episode_title, path, size_bytes, quality, resolution, profile, tags, poster_remote, poster_bytes, size_exempt, first_seen_at, file_changed_at, tmdb_id, tvdb_id, title_slug, search_text)
-         VALUES (@id, @instanceId, @arrId, @arrSeriesId, @arrEpisodeFileId, @type, @title, @showTitle, @season, @episode, @episodeTitle, @path, @sizeBytes, @quality, @resolution, @profile, @tags, @posterRemoteUrl, @posterBytes, @sizeExempt, @now, @now, @tmdbId, @tvdbId, @titleSlug, @searchText)
+        `INSERT INTO library_items (id, instance_id, arr_id, arr_series_id, arr_episode_file_id, type, title, show_title, season, episode, episode_title, path, size_bytes, quality, resolution, profile, tags, poster_remote, poster_bytes, size_exempt, first_seen_at, file_changed_at, tmdb_id, tvdb_id, title_slug, search_text, search_title)
+         VALUES (@id, @instanceId, @arrId, @arrSeriesId, @arrEpisodeFileId, @type, @title, @showTitle, @season, @episode, @episodeTitle, @path, @sizeBytes, @quality, @resolution, @profile, @tags, @posterRemoteUrl, @posterBytes, @sizeExempt, @now, @now, @tmdbId, @tvdbId, @titleSlug, @searchText, @searchTitle)
          ON CONFLICT(instance_id, type, arr_id) DO UPDATE SET
-           search_text=excluded.search_text, title=excluded.title, show_title=excluded.show_title, season=excluded.season, episode=excluded.episode,
+           search_text=excluded.search_text, search_title=excluded.search_title, title=excluded.title, show_title=excluded.show_title, season=excluded.season, episode=excluded.episode,
            episode_title=excluded.episode_title, path=excluded.path, size_bytes=excluded.size_bytes, quality=excluded.quality,
            resolution=excluded.resolution, profile=excluded.profile, tags=excluded.tags, poster_remote=excluded.poster_remote,
            poster_bytes=COALESCE(excluded.poster_bytes, poster_bytes),
@@ -650,6 +657,7 @@ export class Store {
         ...item,
         tags: JSON.stringify(item.tags),
         searchText: titleSearchText(item),
+        searchTitle: titleSearchKey(item),
         sizeExempt: item.sizeExempt ? 1 : 0,
         posterBytes: item.posterBytes ?? null,
         tmdbId: item.tmdbId ?? null,
@@ -820,23 +828,28 @@ export class Store {
   }
 
   searchTitles(query: string, limit: number) {
-    const rows = this.db.prepare(
-      `WITH sources AS MATERIALIZED (
-         SELECT id, name, unicode_lower(name) AS search_name FROM instances
-       ), terms AS MATERIALIZED (SELECT value FROM json_each(?))
-       SELECT i.id, i.type, i.title, i.show_title AS showTitle, i.season, i.episode,
+    const tokens = tokenize(query);
+    if (!tokens.length) return [];
+    const prefix = foldSearchText(query).trim().replace(/\s+/g, " ");
+    const select = `SELECT i.id, i.type, i.title, i.show_title AS showTitle, i.season, i.episode,
               i.episode_title AS episodeTitle, i.quality, n.name AS instanceName,
               COALESCE(json_extract(ins.report, '$.sizeBytes'), i.size_bytes) AS sizeBytes,
               json_extract(ins.report, '$.videoCodec') AS codec
-       FROM library_items i JOIN sources n ON n.id = i.instance_id
-       LEFT JOIN inspections ins ON ins.item_id = i.id
-       WHERE NOT EXISTS (
-         SELECT 1 FROM terms WHERE instr(i.search_text, value) = 0 AND instr(n.search_name, value) = 0
-       )
-       ORDER BY i.rowid LIMIT ?`,
-    ).all(JSON.stringify(tokenize(query)), limit) as Array<FileTitle & {
-      quality: string; instanceName: string; sizeBytes: number; codec: string | null;
-    }>;
+       FROM library_items i JOIN instances n ON n.id = i.instance_id
+       LEFT JOIN inspections ins ON ins.item_id = i.id`;
+    type Hit = FileTitle & { quality: string; instanceName: string; sizeBytes: number; codec: string | null };
+    // The index puts an exact title before longer titles with the same prefix.
+    const rows = this.db.prepare(`${select}
+       WHERE i.search_title >= ? AND i.search_title < ? AND instr(i.search_title, ?) = 1
+       ORDER BY i.search_title, i.season, i.episode, i.id LIMIT ?`,
+    ).all(prefix, prefix + "\u{10ffff}", prefix, limit) as Hit[];
+    if (rows.length < limit) {
+      const match = titleMatch(tokens);
+      const others = this.db.prepare(`${select}
+         WHERE ${match.where} AND instr(i.search_title, ?) <> 1
+         ORDER BY i.rowid LIMIT ?`).all(...match.params, prefix, limit - rows.length) as Hit[];
+      rows.push(...others);
+    }
     return rows.map((row) => ({
       itemId: row.id, type: row.type, displayTitle: displayTitle(row), instanceName: row.instanceName,
       quality: row.quality, sizeBytes: row.sizeBytes, codec: row.codec,
@@ -851,13 +864,15 @@ export class Store {
     instanceId?: string;
     arrSeriesId?: number;
     work?: boolean;
+    query?: string;
   }): { rows: LibrarySnapshot[]; total: number } {
-    const where = ["i.type = @type"];
+    const where = [opts.type === "movie" ? "i.type = 'movie'" : "i.type = 'episode'"];
+    const match = titleMatch(tokenize(opts.query ?? ""));
+    if (match.where) where.push(match.where);
     if (opts.instanceId !== undefined) where.push("i.instance_id = @instanceId");
     if (opts.arrSeriesId !== undefined) where.push("i.arr_series_id = @arrSeriesId");
     if (opts.work) where.push(NEEDS_WORK_SQL);
     const params = {
-      type: opts.type,
       offset: opts.offset,
       limit: opts.limit,
       instanceId: opts.instanceId ?? "",
@@ -881,9 +896,9 @@ export class Store {
        WHERE ${clause}
        ORDER BY ${order}
        LIMIT @limit OFFSET @offset`,
-    ).all(params) as Record<string, unknown>[];
+    ).all(params, ...match.params) as Record<string, unknown>[];
     const total = Number(
-      (this.db.prepare(`SELECT COUNT(*) AS n FROM library_items i WHERE ${clause}`).get(params) as { n: number }).n,
+      (this.db.prepare(`SELECT COUNT(*) AS n FROM library_items i WHERE ${clause}`).get(params, ...match.params) as { n: number }).n,
     );
     return { rows: rows.map(mapLibrarySnapshot), total };
   }
@@ -943,11 +958,22 @@ export class Store {
     return row ? mapLibrarySnapshot(row) : undefined;
   }
 
-  seriesPage(offset: number, limit: number, sort: SeriesSort = "title", work = false): { rows: SeriesSummaryRecord[]; total: number } {
+  seriesPage(offset: number, limit: number, sort: SeriesSort = "title", work = false, query = ""): { rows: SeriesSummaryRecord[]; total: number } {
     const order = sort === "suggestions" ? "suggestion_count DESC," : sort === "episodes" ? "episode_count DESC," : "";
     const filter = work ? `HAVING MAX(${NEEDS_WORK_SQL})` : "";
+    const match = titleMatch(tokenize(query), "i.search_title");
+    const shows = `i.type = 'episode' AND i.arr_series_id IS NOT NULL
+       AND i.instance_id IN (SELECT id FROM instances) ${match.where ? "AND " + match.where : ""}
+       GROUP BY i.instance_id, i.arr_series_id, i.show_title ${filter}`;
     const rows = this.db.prepare(
-      `SELECT i.instance_id, inst.name AS instance_name, inst.url AS instance_url, i.arr_series_id, i.show_title,
+      `WITH selected AS MATERIALIZED (
+         SELECT i.instance_id, i.arr_series_id, i.show_title, COUNT(*) AS episode_count
+                ${sort === "suggestions" ? ", SUM(EXISTS (SELECT 1 FROM suggestions s WHERE s.item_id = i.id AND s.dismissed = 0)) AS suggestion_count" : ""}
+         FROM library_items i WHERE ${shows}
+         ORDER BY ${order} LOWER(i.show_title), i.instance_id, i.arr_series_id
+         LIMIT ? OFFSET ?
+       )
+       SELECT i.instance_id, inst.name AS instance_name, inst.url AS instance_url, i.arr_series_id, i.show_title,
               MAX(i.tvdb_id) AS tvdb_id, MAX(i.title_slug) AS title_slug,
               MIN(CASE WHEN i.poster_remote IS NOT NULL OR i.poster_bytes IS NOT NULL THEN i.id END) AS poster_item_id,
               COUNT(*) AS episode_count,
@@ -960,23 +986,19 @@ export class Store {
                   THEN 1 ELSE 0 END) AS healthy_count,
               svt.video_target AS video_target,
               svt.audio_mix AS audio_mix
-       FROM library_items i
+       FROM selected g
+       JOIN library_items i ON i.instance_id = g.instance_id AND i.arr_series_id = g.arr_series_id
+         AND i.show_title IS g.show_title AND i.type = 'episode'
        JOIN instances inst ON inst.id = i.instance_id
        LEFT JOIN series_preferences svt ON svt.instance_id = i.instance_id AND svt.arr_series_id = i.arr_series_id
-       WHERE i.type = 'episode' AND i.arr_series_id IS NOT NULL
-       GROUP BY i.instance_id, inst.name, inst.url, i.arr_series_id, i.show_title, svt.video_target, svt.audio_mix
-       ${filter}
-       ORDER BY ${order} LOWER(i.show_title), i.instance_id, i.arr_series_id
-       LIMIT ? OFFSET ?`,
-    ).all(limit, offset) as Record<string, unknown>[];
+       GROUP BY i.instance_id, i.arr_series_id, i.show_title
+       ORDER BY ${order} LOWER(i.show_title), i.instance_id, i.arr_series_id`,
+    ).all(...match.params, limit, offset) as Record<string, unknown>[];
     const total = Number((this.db.prepare(
       `SELECT COUNT(*) AS n FROM (
-         SELECT 1 FROM library_items i
-         WHERE type = 'episode' AND arr_series_id IS NOT NULL
-         GROUP BY instance_id, arr_series_id, show_title
-         ${filter}
+         SELECT 1 FROM library_items i WHERE ${shows}
        )`,
-    ).get() as { n: number }).n);
+    ).get(...match.params) as { n: number }).n);
     return {
       rows: rows.map((row) => ({
         instanceId: String(row.instance_id),
@@ -1185,25 +1207,32 @@ export class Store {
   ): Page<SuggestionListing> {
     const settings = this.getSettings();
     const filtered = suggestionWhere(query, filters, settings);
-    const joins = "FROM suggestions s LEFT JOIN library_items i ON i.id = s.item_id LEFT JOIN instances n ON n.id = i.instance_id LEFT JOIN inspections ins ON ins.item_id = i.id";
-    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n ${joins} WHERE ${filtered.where}`).get(...filtered.params) as { n: number }).n);
+    const total = Number((this.db.prepare(
+      `SELECT COUNT(*) AS n ${filtered.countSource} WHERE ${filtered.where}`,
+    ).get(...filtered.params) as { n: number }).n);
+    if (offset >= total) return page([], total, offset, limit);
     const order = suggestionOrder(sort);
     // Queue and Review lock every episode stored in the same library file.
     const fileItems = `SELECT f.id FROM library_items f WHERE f.path = i.path AND f.instance_id = i.instance_id
                        AND (i.path <> '' OR f.id = i.id)`;
     const rows = this.db.prepare(
-      `SELECT s.payload, i.type AS item_type, i.title AS item_title, i.path AS item_path,
+      `WITH selected AS MATERIALIZED (
+         SELECT s.rowid AS suggestion_row ${filtered.source} WHERE ${filtered.where}
+         ORDER BY ${order} LIMIT ? OFFSET ?
+       )
+       SELECT s.payload, i.type AS item_type, i.title AS item_title, i.path AS item_path,
               EXISTS(SELECT 1 FROM reviews WHERE item_id IN (${fileItems})) AS in_review,
               EXISTS(SELECT 1 FROM jobs WHERE item_id IN (${fileItems}) AND status IN ('queued','held','paused','running')) AS in_queue,
               (${fileItems} ORDER BY f.season, f.episode, f.id LIMIT 1) AS file_item_id,
               i.show_title AS item_show_title,
               i.season AS item_season, i.episode AS item_episode, i.episode_title AS item_episode_title,
-              i.quality AS item_quality, i.poster_bytes AS item_poster_bytes, i.poster_remote AS item_poster_remote,
+              i.quality AS item_quality, i.poster_bytes IS NOT NULL AS item_poster_bytes, i.poster_remote AS item_poster_remote,
               n.name AS item_instance_name, ins.report AS inspection_report
-       ${joins}
-       WHERE ${filtered.where}
-       ORDER BY ${order}
-       LIMIT ? OFFSET ?`,
+       FROM selected JOIN suggestions s ON s.rowid = selected.suggestion_row
+       LEFT JOIN library_items i ON i.id = s.item_id
+       LEFT JOIN instances n ON n.id = i.instance_id
+       LEFT JOIN inspections ins ON ins.item_id = i.id
+       ORDER BY ${order}`,
     ).all(...filtered.params, limit, offset) as Record<string, unknown>[];
     return page(rows.map((row): SuggestionListing => {
       const suggestion = JSON.parse(String(row.payload)) as Suggestion;
@@ -1236,11 +1265,7 @@ export class Store {
   suggestionIds(query = "", filters: SuggestionFilters = {}, sort: "title" | "savings" = "title"): string[] {
     const filtered = suggestionWhere(query, filters, this.getSettings());
     const rows = this.db.prepare(
-      `SELECT s.id FROM suggestions s
-       LEFT JOIN library_items i ON i.id = s.item_id
-       LEFT JOIN instances n ON n.id = i.instance_id
-       LEFT JOIN inspections ins ON ins.item_id = i.id
-       WHERE ${filtered.where}
+      `SELECT s.id ${filtered.source} WHERE ${filtered.where}
        ORDER BY ${suggestionOrder(sort)}`,
     ).all(...filtered.params) as Array<{ id: string }>;
     return rows.map((row) => row.id);
@@ -1291,10 +1316,10 @@ export class Store {
 
   errorPage(offset: number, limit: number, query = ""): Page<FileError> {
     const source = `FROM file_errors e LEFT JOIN library_items i ON i.id = e.item_id
-       WHERE ${currentFileErrorSql("e")}${query ? ` AND instr(lower(
-         e.path || char(10) || e.reason || char(10) || coalesce(i.title, '') || char(10) ||
-         coalesce(i.show_title, '') || char(10) || coalesce(i.episode_title, '')), lower(?)) > 0` : ""}`;
-    const params = query ? [query] : [];
+       WHERE ${currentFileErrorSql("e")}${query ? ` AND NOT EXISTS (SELECT 1 FROM json_each(?) t
+         WHERE instr(coalesce(i.search_text, ''), t.value) = 0
+           AND instr(search_fold(e.path || char(10) || e.reason), t.value) = 0)` : ""}`;
+    const params = query ? [JSON.stringify(tokenize(query))] : [];
     const total = (this.db.prepare(`SELECT COUNT(*) AS n ${source}`).get(...params) as { n: number }).n;
     const rows = this.db.prepare(
       `SELECT e.path, e.item_id, e.reason, i.type AS item_type, i.title AS item_title,
@@ -2115,9 +2140,9 @@ export class Store {
       params.push(filters.outcome);
     }
     if (filters.query) {
-      conditions.push(`instr(unicode_lower(COALESCE(h.event_title,
-        i.show_title || ' ' || i.title, i.title, h.item_id)), unicode_lower(?)) > 0`);
-      params.push(filters.query);
+      conditions.push(`NOT EXISTS (SELECT 1 FROM json_each(?) t WHERE instr(
+        COALESCE(search_fold(h.event_title), i.search_text, search_fold(h.item_id)), t.value) = 0)`);
+      params.push(JSON.stringify(tokenize(filters.query)));
     }
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const join = "LEFT JOIN library_items i ON i.id = h.item_id";
@@ -3438,13 +3463,26 @@ function suggestionOrder(sort: "title" | "savings"): string {
          ${title}`;
 }
 
-function suggestionWhere(query: string, filters: SuggestionFilters, settings: Settings): { where: string; params: unknown[] } {
+function titleMatch(tokens: string[], column: "i.search_text" | "i.search_title" = "i.search_text") {
+  // Keep the SQL expression bounded even when someone pastes a long list of words.
+  if (tokens.length > 16) {
+    return {
+      where: `NOT EXISTS (SELECT 1 FROM json_each(?) t WHERE instr(COALESCE(${column}, ''), t.value) = 0
+              AND NOT EXISTS (SELECT 1 FROM instances WHERE id = i.instance_id AND instr(search_fold(name), t.value)))`,
+      params: [JSON.stringify(tokens)],
+    };
+  }
+  const predicate = `(instr(${column}, ?) > 0 OR i.instance_id IN (
+    SELECT id FROM instances WHERE instr(search_fold(name), ?) > 0))`;
+  return { where: tokens.map(() => predicate).join(" AND "), params: tokens.flatMap((word) => [word, word]) };
+}
+
+function suggestionWhere(query: string, filters: SuggestionFilters, settings: Settings) {
   const conditions = ["s.dismissed = 0"];
   const params: unknown[] = [];
-  for (const token of tokenize(query)) {
-    conditions.push(`LOWER(COALESCE(i.title, '') || ' ' || COALESCE(i.show_title, '') || ' ' || COALESCE(i.episode_title, '') || ' ' || COALESCE(i.quality, '') || ' ' || COALESCE(n.name, '') || ' ' || CASE WHEN i.type = 'episode' THEN printf('s%02de%02d %dx%d', i.season, i.episode, i.season, i.episode) ELSE '' END) LIKE ?`);
-    params.push(`%${token}%`);
-  }
+  const match = titleMatch(tokenize(query));
+  if (match.where) conditions.push(match.where);
+  params.push(...match.params);
   if (filters.type) {
     conditions.push("i.type = ?");
     params.push(filters.type);
@@ -3484,5 +3522,12 @@ function suggestionWhere(query: string, filters: SuggestionFilters, settings: Se
   if (filters.hardwareWarning !== undefined) {
     conditions.push(`${filters.hardwareWarning ? "" : "NOT "}COALESCE(json_extract(s.payload, '$.warning'), '') LIKE 'Hardware encode is unavailable.%'`);
   }
-  return { where: conditions.join(" AND "), params };
+  let source = match.where
+    ? "FROM library_items i CROSS JOIN suggestions s ON s.item_id = i.id"
+    : "FROM suggestions s LEFT JOIN library_items i ON i.id = s.item_id";
+  if (filters.resolution || filters.hdr || filters.codec || filters.overCap !== undefined) {
+    source += " LEFT JOIN inspections ins ON ins.item_id = i.id";
+  }
+  const countSource = conditions.length === 1 ? "FROM suggestions s" : source;
+  return { source, countSource, where: conditions.join(" AND "), params };
 }

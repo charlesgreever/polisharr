@@ -40,7 +40,7 @@ describe("progressive library pages", () => {
       offsets.push(offset);
       const items = pages[offset] ?? [];
       return { items, nextOffset: offset + 50 < 200 ? offset + 50 : null };
-    }, 150);
+    }, 150, (row) => row.id);
     expect(offsets).toEqual([0, 50, 100]);
     expect(result.items).toHaveLength(150);
     expect(result.items[0]?.id).toBe("e1");
@@ -54,7 +54,7 @@ describe("progressive library pages", () => {
     const result = await loadRetainedPages(async (offset) => {
       offsets.push(offset);
       return { items: [{ id: "only" }], nextOffset: null };
-    }, 50);
+    }, 50, (row) => row.id);
     expect(offsets).toEqual([0]);
     expect(result).toEqual({ items: [{ id: "only" }], nextOffset: null });
   });

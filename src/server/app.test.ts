@@ -2401,6 +2401,90 @@ describe("public HTTP behavior", () => {
     expect(search.items[0]?.href).toMatch(/^\/movies\//);
   });
 
+  it("puts exact titles and prefixes ahead of older substring matches and distinguishes copies", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    for (let n = 1; n <= 22; n++) {
+      seedSuggestion(ctx, { id: `old-${n}`, arrId: n, title: `Before Amélie ${n}`, savings: null });
+    }
+    seedSuggestion(ctx, { id: "next", arrId: 23, title: "Amélie Returns", savings: null });
+    seedSuggestion(ctx, { id: "exact", arrId: 24, title: "Amélie", savings: null });
+    const search = async (q: string) => (await ctx.app.app.request(`/api/search?q=${encodeURIComponent(q)}`, { headers })).json();
+    const result = await search("amelie");
+    expect(result.items).toHaveLength(20);
+    expect(result.items.slice(0, 2)).toMatchObject([
+      { itemId: "exact", displayTitle: "Amélie", quality: "HD", sizeBytes: 1000 },
+      { itemId: "next" },
+    ]);
+    expect(await search("   ")).toEqual({ items: [] });
+    expect((await search("radarr returns")).items).toMatchObject([{ itemId: "next" }]);
+    seedSuggestion(ctx, { id: "exact", arrId: 24, title: "The Film", savings: null });
+    expect((await search("amelie")).items[0].itemId).toBe("next");
+    seedSuggestion(ctx, { id: "short", arrId: 25, title: "La Land", savings: null });
+    seedSuggestion(ctx, { id: "repeat", arrId: 26, title: "La La Land", savings: null });
+    expect((await search("la la land")).items[0].itemId).toBe("repeat");
+  });
+
+  it("searches every movie and episode page while preserving library and show totals", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    const read = async (url: string) => (await ctx.app.app.request(`/api/library/${url}`, { headers })).json();
+    seedSuggestion(ctx, { id: "one", arrId: 1, title: "Ocean’s One", savings: null });
+    seedSuggestion(ctx, { id: "two", arrId: 2, title: "Ocean’s Two", savings: null });
+    seedSuggestion(ctx, { id: "three", arrId: 3, title: "The Sea", savings: null });
+    expect(await read("movies?limit=1&work=1&q=ocean's")).toMatchObject({
+      items: [{ id: "one" }], nextOffset: 1, total: 2, libraryTotal: 3, suggestionCount: 3,
+    });
+    expect(await read("movies?limit=1&offset=1&q=ocean")).toMatchObject({
+      items: [{ id: "two" }], nextOffset: null, total: 2,
+    });
+    for (const episode of [1, 2]) {
+      seedSuggestion(ctx, { id: `ep${episode}`, arrId: episode, type: "episode", title: "Voyáge", season: 2, episode, savings: null });
+    }
+    expect(await read("series?q=voyage+radarr&work=1")).toMatchObject({
+      items: [{ showTitle: "Voyáge", episodeCount: 2, suggestionCount: 2 }], total: 1,
+    });
+    expect(await read("series?q=absent")).toMatchObject({ items: [], total: 0 });
+    const longTitle = Array.from({ length: 20 }, (_, i) => `word${i}`).join(" ");
+    seedSuggestion(ctx, { id: "long", arrId: 4, title: longTitle, savings: null });
+    expect(await read(`movies?q=${encodeURIComponent(longTitle)}+radarr`)).toMatchObject({ items: [{ id: "long" }] });
+    expect(await read(`movies?q=${encodeURIComponent(longTitle)}+missing`)).toMatchObject({ total: 0 });
+    expect(await read("series/radarr-a/1/episodes?q=part+2x2")).toMatchObject({ items: [{ id: "ep2" }], total: 1 });
+  });
+
+  it("matches literal punctuation and accents identically in suggestions and filtered queueing", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    seedSuggestion(ctx, { id: "yes", arrId: 1, title: "Été 100%_HD", savings: null });
+    seedSuggestion(ctx, { id: "no", arrId: 2, title: "Été 1001HD", savings: null });
+    const q = "100%_ ete radarr";
+    const suggestions = await ctx.app.app.request(`/api/suggestions?q=${encodeURIComponent(q)}`, { headers });
+    expect(await suggestions.json()).toMatchObject({ items: [{ itemId: "yes" }], total: 1 });
+    const queued = await ctx.app.app.request("/api/suggestions/queue-filtered", {
+      method: "POST", headers, body: JSON.stringify({ q }),
+    });
+    expect(queued.status).toBe(200);
+    expect(await queuedItemIds(ctx, headers)).toEqual(["yes"]);
+  });
+
+  it("finds a file error by reason and episode and a historical title by words in any order", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await readyToQueue(ctx);
+    seedSuggestion(ctx, { id: "ep", arrId: 1, title: "Été", type: "episode", season: 4, episode: 3, savings: null });
+    ctx.store.setFileError("/movies/ep.mkv", "ep", "Permission denied");
+    ctx.store.addHistory("ep", "failed", 0, 10);
+    ctx.store.addHistory("removed", "removed", 0, 20, { title: "The Last Café S02E05" });
+    const get = async (url: string) => (await ctx.app.app.request(`/api/${url}`, { headers })).json();
+    expect(await get("errors?q=denied+4x3+ETE")).toMatchObject({ items: [{ itemId: "ep" }], total: 1 });
+    expect(await get("errors?q=denied+missing")).toMatchObject({ items: [], total: 0 });
+    expect(await get("history?q=4x3+ete&outcome=failed")).toMatchObject({ items: [{ itemId: "ep" }], total: 1 });
+    expect(await get("history?q=cafe+the+2x5")).toMatchObject({ items: [{ itemId: "removed" }], total: 1 });
+  });
+
   it("searches by episode, source and literal punctuation and returns at most twenty titles", async () => {
     const ctx = await setup();
     apps.push(ctx);

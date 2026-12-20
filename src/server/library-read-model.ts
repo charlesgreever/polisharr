@@ -15,8 +15,8 @@ export type Page<T> = {
 
 export function createLibraryReadModel(store: Store) {
   return {
-    movies(offset: number, limit: number, sort: "title" | "size" | "quality" = "title", work = false) {
-      const page = store.libraryPage({ type: "movie", offset, limit, sort, work });
+    movies(offset: number, limit: number, sort: "title" | "size" | "quality" = "title", work = false, query = "") {
+      const page = store.libraryPage({ type: "movie", offset, limit, sort, work, query });
       const health = store.movieHealth();
       return {
         ...presentPage(store, page, offset, limit),
@@ -25,8 +25,8 @@ export function createLibraryReadModel(store: Store) {
         libraryTotal: health.total,
       };
     },
-    series(offset: number, limit: number, sort: SeriesSort = "title", work = false) {
-      const page = store.seriesPage(offset, limit, sort, work);
+    series(offset: number, limit: number, sort: SeriesSort = "title", work = false, query = "") {
+      const page = store.seriesPage(offset, limit, sort, work, query);
       return {
         items: page.rows.map((row) => {
           const sonarr = arrLinkForLibraryItem({
@@ -56,8 +56,8 @@ export function createLibraryReadModel(store: Store) {
         total: page.total,
       };
     },
-    episodes(instanceId: string, arrSeriesId: number, offset: number, limit: number, work = false) {
-      const page = store.libraryPage({ type: "episode", instanceId, arrSeriesId, offset, limit, work });
+    episodes(instanceId: string, arrSeriesId: number, offset: number, limit: number, work = false, query = "") {
+      const page = store.libraryPage({ type: "episode", instanceId, arrSeriesId, offset, limit, work, query });
       return presentPage(store, page, offset, limit);
     },
     item(id: string, detail = false) {

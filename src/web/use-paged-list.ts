@@ -1,189 +1,119 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { LibraryPage } from "./api";
-import { refreshFirstPageByKey, retainedNextOffset } from "./library-pages";
+import { loadRetainedPages, mergeByKey, refreshFirstPageByKey, retainedNextOffset } from "./library-pages";
+import { pollWhileVisible } from "./poll";
 
-type LoadMode = "reset" | "append" | "poll";
+type LoadMode = "reset" | "append" | "poll" | "refresh";
 
 export function usePagedList<T>(options: {
-  loadPage: (offset: number, limit: number) => Promise<LibraryPage<T>>;
+  loadPage: (offset: number, limit: number, signal: AbortSignal) => Promise<LibraryPage<T>>;
   keyOf: (row: T) => string;
   queryKey?: string;
   pageSize?: number;
   pollMs?: number;
+  enabled?: boolean;
   onPage?: (page: LibraryPage<T>) => void;
 }) {
   const pageSize = options.pageSize ?? 50;
-  const [items, setItems] = useState<T[]>([]);
-  const [nextOffset, setNextOffset] = useState<number | null>(null);
-  const [total, setTotal] = useState(0);
-  const [pendingCount, setPendingCount] = useState(0);
-  const [finishedCount, setFinishedCount] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [loaded, setLoaded] = useState(false);
+  const enabled = options.enabled ?? true;
+  const [page, setPage] = useState<LibraryPage<T>>();
+  const [loading, setLoading] = useState(enabled);
   const [error, setError] = useState("");
-  const itemsRef = useRef<T[]>([]);
-  const totalRef = useRef(0);
-  const loaderRef = useRef(options.loadPage);
-  const keyRef = useRef(options.keyOf);
-  const onPageRef = useRef(options.onPage);
-  onPageRef.current = options.onPage;
-  const inFlightRef = useRef(false);
-  const pendingRef = useRef<"reset" | "refresh" | null>(null);
-  const mountedRef = useRef(true);
-  const generationRef = useRef(0);
-  const runRef = useRef<(offset: number, mode: LoadMode) => Promise<void>>(async () => undefined);
-  const refreshRef = useRef<() => Promise<void>>(async () => undefined);
-  loaderRef.current = options.loadPage;
-  keyRef.current = options.keyOf;
+  const latest = useRef(options);
+  latest.current = options;
+  const current = useRef<LibraryPage<T> | undefined>(undefined);
+  const active = useRef<AbortController | null>(null);
+  const pending = useRef<"refresh" | "reset" | null>(null);
+  const mounted = useRef(false);
 
-  const finishLoad = useCallback(() => {
-    inFlightRef.current = false;
-    if (!mountedRef.current) return;
-    const pending = pendingRef.current;
-    pendingRef.current = null;
-    if (pending === "reset") void runRef.current(0, "reset");
-    else if (pending === "refresh") void refreshRef.current();
-    else setLoading(false);
-  }, []);
-
-  const run = useCallback(async (offset: number, mode: LoadMode) => {
-    if (inFlightRef.current) {
-      if (mode === "reset") pendingRef.current = "reset";
+  const run = useCallback(async function load(mode: LoadMode): Promise<void> {
+    if (!mounted.current) return;
+    if (active.current) {
+      if (mode === "reset") pending.current = mode;
+      if (mode === "refresh") pending.current ??= mode;
       return;
     }
-    inFlightRef.current = true;
-    const generation = generationRef.current;
+    const previous = current.current;
+    const offset = mode === "append" ? previous?.nextOffset : 0;
+    if (offset == null) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    active.current = controller;
+    const { loadPage, keyOf } = latest.current;
+    const read = (start: number) => loadPage(start, pageSize, signal);
     setLoading(true);
     setError("");
     try {
-      const result = await loaderRef.current(offset, pageSize);
-      if (!mountedRef.current || generation !== generationRef.current) return;
-      const current = itemsRef.current;
-      const changed = mode === "poll" && current.length > pageSize && (
-        result.total !== totalRef.current ||
-        result.items.some((row, i) => keyRef.current(row) !== keyRef.current(current[i]))
+      const first = await read(offset);
+      if (signal.aborted) return;
+      const rows = previous?.items ?? [];
+      const shifted = mode === "poll" && rows.length > pageSize && (
+        first.total !== previous?.total || first.items.some((row, i) => keyOf(row) !== keyOf(rows[i]))
       );
-      if (changed) {
-        pendingRef.current ??= "refresh";
-        return;
+      let next = first;
+      if (mode === "refresh" || shifted) {
+        // Reuse the poll result and keep rows displaced by up to one page of new arrivals.
+        const added = rows.length > pageSize ? Math.max(0, first.total - (previous?.total ?? 0)) : 0;
+        const wanted = Math.max(pageSize, rows.length + Math.min(pageSize, added));
+        const retained = await loadRetainedPages(async (start) => {
+          const result = start === 0 ? first : await read(start);
+          signal.throwIfAborted();
+          return result;
+        }, wanted, keyOf);
+        next = { ...first, ...retained };
+      } else if (mode === "append") {
+        next = { ...first, items: mergeByKey(rows, first.items, keyOf) };
+      } else if (mode === "poll") {
+        const items = refreshFirstPageByKey(rows, first.items, pageSize, first.total, keyOf);
+        next = { ...first, items, nextOffset: retainedNextOffset(items.length, first.total) };
       }
-      onPageRef.current?.(result);
-      totalRef.current = result.total;
-      const nextItems =
-        mode === "reset"
-          ? result.items
-          : mode === "append"
-            ? mergeByKey(current, result.items, keyRef.current)
-            : refreshFirstPageByKey(current, result.items, pageSize, result.total, keyRef.current);
-      itemsRef.current = nextItems;
-      setItems(nextItems);
-      setLoaded(true);
-      setNextOffset(mode === "poll" ? retainedNextOffset(nextItems.length, result.total) : result.nextOffset);
-      setTotal(result.total);
-      if (typeof result.pendingCount === "number") setPendingCount(result.pendingCount);
-      if (typeof result.finishedCount === "number") setFinishedCount(result.finishedCount);
+      if (signal.aborted) return;
+      latest.current.onPage?.(first);
+      current.current = next;
+      setPage(next);
     } catch (cause) {
-      if (mountedRef.current && generation === generationRef.current) {
-        setError(cause instanceof Error ? cause.message : "This list could not be loaded.");
-      }
+      if (!signal.aborted) setError(cause instanceof Error ? cause.message : "This list could not be loaded.");
     } finally {
-      finishLoad();
+      if (active.current === controller) {
+        active.current = null;
+        const queued = pending.current;
+        pending.current = null;
+        if (queued) void load(queued);
+        else setLoading(false);
+      }
     }
-  }, [finishLoad, pageSize]);
-  runRef.current = run;
+  }, [pageSize]);
 
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    generationRef.current += 1;
-    itemsRef.current = [];
-    setItems([]);
-    setLoaded(false);
-    setNextOffset(null);
-    setTotal(0);
-    setPendingCount(0);
-    setFinishedCount(0);
-    void run(0, "reset");
-  }, [options.queryKey, run]);
-
-  useEffect(() => {
-    if (!options.pollMs) return;
-    const interval = window.setInterval(() => void run(0, "poll"), options.pollMs);
-    return () => window.clearInterval(interval);
-  }, [options.pollMs, run]);
-
-  const refresh = useCallback(async () => {
-    if (inFlightRef.current) {
-      pendingRef.current ??= "refresh";
-      return;
-    }
-    inFlightRef.current = true;
-    const generation = generationRef.current;
-    setLoading(true);
+    mounted.current = enabled;
+    current.current = undefined;
+    setPage(undefined);
     setError("");
-    try {
-      let want = Math.max(itemsRef.current.length, pageSize);
-      let collected: T[] = [];
-      let next: number | null = 0;
-      let total = 0;
-      let pendingCount = 0;
-      let finishedCount = 0;
-      while (next != null && collected.length < want) {
-        const result = await loaderRef.current(next, pageSize);
-        if (!mountedRef.current || generation !== generationRef.current) return;
-        if (next === 0) onPageRef.current?.(result);
-        if (next === 0 && itemsRef.current.length > pageSize && result.total > totalRef.current) {
-          // Keep displaced rows visible without fetching an entire new library after a bulk import.
-          want += Math.min(pageSize, result.total - totalRef.current);
-        }
-        const previous: number | null = next;
-        collected = mergeByKey(collected, result.items, keyRef.current);
-        next = result.nextOffset;
-        total = result.total;
-        if (typeof result.pendingCount === "number") pendingCount = result.pendingCount;
-        if (typeof result.finishedCount === "number") finishedCount = result.finishedCount;
-        if (result.items.length === 0 || next === previous) break;
-      }
-      itemsRef.current = collected;
-      setItems(collected);
-      setLoaded(true);
-      setNextOffset(next);
-      totalRef.current = total;
-      setTotal(total);
-      setPendingCount(pendingCount);
-      setFinishedCount(finishedCount);
-    } catch (cause) {
-      if (mountedRef.current && generation === generationRef.current) {
-        setError(cause instanceof Error ? cause.message : "This list could not be loaded.");
-      }
-    } finally {
-      finishLoad();
-    }
-  }, [finishLoad, pageSize]);
-  refreshRef.current = refresh;
+    setLoading(enabled);
+    if (enabled) void run("reset");
+    return () => {
+      mounted.current = false;
+      active.current?.abort();
+      active.current = null;
+      pending.current = null;
+    };
+  }, [enabled, options.queryKey, run]);
+
+  useEffect(() => {
+    if (enabled && options.pollMs) return pollWhileVisible(options.pollMs, () => run("poll"), false);
+  }, [enabled, options.pollMs, run]);
 
   return {
-    items,
-    nextOffset,
-    total,
-    pendingCount,
-    finishedCount,
+    items: page?.items ?? [],
+    nextOffset: page?.nextOffset ?? null,
+    total: page?.total ?? 0,
+    pendingCount: page?.pendingCount ?? 0,
+    finishedCount: page?.finishedCount ?? 0,
     loading,
-    loaded,
+    loaded: !!page,
     error,
-    loadMore: () => (nextOffset == null ? Promise.resolve() : run(nextOffset, "append")),
-    reload: () => run(0, "reset"),
-    refresh,
+    loadMore: useCallback(() => run("append"), [run]),
+    reload: useCallback(() => run("reset"), [run]),
+    refresh: useCallback(() => run("refresh"), [run]),
   };
-}
-
-function mergeByKey<T>(current: T[], incoming: T[], keyOf: (row: T) => string): T[] {
-  const rows = new Map(current.map((row) => [keyOf(row), row]));
-  for (const row of incoming) rows.set(keyOf(row), row);
-  return [...rows.values()];
 }

@@ -17,13 +17,17 @@ describe("usePagedList", () => {
     const container = document.createElement("div");
     const root = createRoot(container);
     let rows = ["b", "c", "d", "e"];
+    const offsets: number[] = [];
     function List() {
       const list = usePagedList({
-        loadPage: async (offset, limit) => ({
-          items: rows.slice(offset, offset + limit),
-          total: rows.length,
-          nextOffset: offset + limit < rows.length ? offset + limit : null,
-        }),
+        loadPage: async (offset, limit) => {
+          offsets.push(offset);
+          return {
+            items: rows.slice(offset, offset + limit),
+            total: rows.length,
+            nextOffset: offset + limit < rows.length ? offset + limit : null,
+          };
+        },
         keyOf: (row) => row,
         pageSize: 2,
         pollMs: 100,
@@ -34,9 +38,11 @@ describe("usePagedList", () => {
       await act(async () => root.render(createElement(List)));
       await act(async () => container.querySelector("button")?.click());
       expect(container.textContent).toBe("b,c,d,e");
+      offsets.length = 0;
       rows.unshift("a");
       await act(async () => { await vi.advanceTimersByTimeAsync(100); });
       expect(container.textContent).toBe("a,b,c,d,e");
+      expect(offsets).toEqual([0, 2, 4]);
       rows = ["a", "c", "d", "e"];
       await act(async () => { await vi.advanceTimersByTimeAsync(100); });
       expect(container.textContent).toBe("a,c,d,e");
@@ -50,10 +56,12 @@ describe("usePagedList", () => {
     let finishRefresh!: () => void;
     const refreshing = new Promise<void>((resolve) => { finishRefresh = resolve; });
     let requests = 0;
+    const signals: AbortSignal[] = [];
     function List({ filter }: { filter: string }) {
       const list = usePagedList({
         queryKey: filter,
-        loadPage: async () => {
+        loadPage: async (_offset, _limit, signal) => {
+          signals.push(signal);
           if (++requests === 2) await refreshing;
           return { items: [filter], nextOffset: null, total: 1 };
         },
@@ -68,6 +76,8 @@ describe("usePagedList", () => {
     expect(container.textContent).toBe("all");
     await act(async () => container.querySelector("button")?.click());
     await act(async () => root.render(createElement(List, { filter: "kept" })));
+    expect(signals[1].aborted).toBe(true);
+    expect(container.textContent).toBe("kept");
     await act(async () => finishRefresh());
     expect(container.textContent).toBe("kept");
     act(() => root.unmount());

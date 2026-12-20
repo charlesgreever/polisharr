@@ -1,3 +1,4 @@
+import { pollWhileVisible } from "../poll";
 import { useEffect, useState } from "react";
 import { api, type WorkerStatus } from "../api";
 import { ThemeToggle } from "../components/ThemeToggle";
@@ -6,25 +7,16 @@ export function WorkerPage() {
   const [data, setData] = useState<WorkerStatus | null>(null);
   const [error, setError] = useState("");
 
-  useEffect(() => {
-    let stop = false;
-    const load = () => {
-      void api.worker().then((payload) => {
-        if (stop) return;
-        setData(payload);
-        setError("");
-      }).catch((caught: Error) => {
-        if (stop) return;
-        setError(caught.message || "The worker status page could not load.");
-      });
-    };
-    load();
-    const id = setInterval(load, 4000);
-    return () => {
-      stop = true;
-      clearInterval(id);
-    };
-  }, []);
+  useEffect(() => pollWhileVisible(4000, async (signal) => {
+    try {
+      const payload = await api.worker(signal);
+      if (signal.aborted) return;
+      setData(payload);
+      setError("");
+    } catch (cause) {
+      if (!signal.aborted) setError(cause instanceof Error ? cause.message : "The worker status page could not load.");
+    }
+  }), []);
 
   const masterHref = data?.masterUrl ? safeHttpUrl(data.masterUrl) : null;
 

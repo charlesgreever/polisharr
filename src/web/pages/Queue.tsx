@@ -1,3 +1,4 @@
+import { pollWhileVisible } from "../poll";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { isQueueFilter, queueViews, type QueueCounts, type QueueFilter, type QueueSummary, type QueueView } from "../../queue-view";
@@ -56,7 +57,7 @@ function useQueueJobs() {
   const [summary, setSummary] = useState<QueueSummary>();
   const list = usePagedList({
     queryKey: requested ?? "auto",
-    loadPage: (offset, limit) => api.jobs(offset, limit, requested ?? initialView ?? "auto"),
+    loadPage: (offset, limit, signal) => api.jobs(offset, limit, requested ?? initialView ?? "auto", signal),
     onPage: ({ queue }) => {
       if (!queue) return;
       // A job finishing during a poll should never switch the list under the operator.
@@ -84,25 +85,17 @@ export function QueuePage() {
   const [nodeError, setNodeError] = useState(false);
   const [mutationError, setMutationError] = useState("");
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    let stopped = false;
-    let timer: number;
-    async function updateNodes() {
-      try {
-        const payload = await api.nodes();
-        if (stopped) return;
-        setNodes(payload.nodes);
-        setDefaultNodeId(payload.defaultEncodeNodeId);
-        setNodeError(false);
-      } catch {
-        if (!stopped) setNodeError(true);
-      } finally {
-        if (!stopped) timer = window.setTimeout(updateNodes, 8000);
-      }
+  useEffect(() => pollWhileVisible(8000, async (signal) => {
+    try {
+      const payload = await api.nodes(signal);
+      if (signal.aborted) return;
+      setNodes(payload.nodes);
+      setDefaultNodeId(payload.defaultEncodeNodeId);
+      setNodeError(false);
+    } catch {
+      if (!signal.aborted) setNodeError(true);
     }
-    void updateNodes();
-    return () => { stopped = true; clearTimeout(timer); };
-  }, []);
+  }), []);
   const waitingIds = view === "queued" ? items.map((job) => job.id) : [];
   const activeCount = counts ? counts.active + counts.queued : 0;
   const finishedCount = counts?.finished ?? 0;

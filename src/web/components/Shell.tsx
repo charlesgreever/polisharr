@@ -1,3 +1,4 @@
+import { pollWhileVisible } from "../poll";
 import { Link, NavLink, useLocation } from "react-router-dom";
 import { useEffect, useRef, useState } from "react";
 import { api, type InspectState } from "../api";
@@ -23,7 +24,9 @@ const NAV = [
   { to: "/settings", label: "Settings", icon: Icons.settings },
 ];
 
-export function Shell({ children, version }: { children: React.ReactNode; version?: string }) {
+export function Shell({ children, version, onIntent }: {
+  children: React.ReactNode; version?: string; onIntent?: (path: string) => void;
+}) {
   const [inspect, setInspect] = useState<InspectState | null>(null);
   const [work, setWork] = useState(emptyWorkSnapshot());
   const [dismissedFailed, setDismissedFailed] = useState(false);
@@ -33,39 +36,12 @@ export function Shell({ children, version }: { children: React.ReactNode; versio
     void api.refresh().catch(() => undefined);
   }, []);
 
-  useEffect(() => {
-    let stop = false;
-    const poll = async () => {
-      if (stop) return;
-      try {
-        const [inspectState, workState] = await Promise.all([
-          api.inspect(),
-          api.work().catch(() => null),
-        ]);
-        setInspect(inspectState);
-        if (workState) {
-          setWork({
-            queueActive: workState.queueActive,
-            review: workState.review,
-            suggestions: workState.suggestions,
-            movieSuggestions: workState.movieSuggestions,
-            seriesSuggestions: workState.seriesSuggestions,
-            errors: workState.errors,
-            runningTitle: workState.runningTitle,
-            nodes: workState.nodes ?? [],
-          });
-        }
-      } catch {
-        /* still signed in later */
-      }
-    };
-    void poll();
-    const id = setInterval(() => void poll(), 4000);
-    return () => {
-      stop = true;
-      clearInterval(id);
-    };
-  }, []);
+  useEffect(() => pollWhileVisible(4000, async (signal) => {
+    const [inspection, snapshot] = await Promise.allSettled([api.inspect(signal), api.work(signal)]);
+    if (signal.aborted) return;
+    if (inspection.status === "fulfilled") setInspect(inspection.value);
+    if (snapshot.status === "fulfilled") setWork(snapshot.value);
+  }), []);
 
   useEffect(() => {
     if (!sidebarOpen) return;
@@ -113,6 +89,8 @@ export function Shell({ children, version }: { children: React.ReactNode; versio
             <NavLink
               key={item.to}
               to={item.to}
+              onMouseEnter={() => onIntent?.(item.to)}
+              onFocus={() => onIntent?.(item.to)}
               end={item.to === "/"}
               onClick={() => setSidebarOpen(false)}
               className={({ isActive }) =>

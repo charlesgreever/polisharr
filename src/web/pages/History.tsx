@@ -1,7 +1,7 @@
 import { stageLabels } from "../../server/stage-timing";
 import { useState } from "react";
 import { rangeLabel, readHistoryRange } from "../activity-dates";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { api, formatSize, type HistoryComparison, type HistoryRow } from "../api";
 import { Icons } from "../components/icons";
 import { StateLabel } from "../components/ListControls";
@@ -9,6 +9,7 @@ import { PagedListControls } from "../components/PagedListControls";
 import { ListSearch } from "../components/Search";
 import { PageHead } from "../components/Shell";
 import { audioLabels, clock, comparisonRows, ComparisonTable } from "../components/FileComparison";
+import { useListParams } from "../use-list-params";
 import { usePagedList } from "../use-paged-list";
 
 type Outcome = HistoryRow["outcome"];
@@ -18,7 +19,7 @@ const outcomes: Record<Outcome, string> = {
 };
 
 export function HistoryPage() {
-  const [params, setParams] = useSearchParams();
+  const { params, setParams, query, setQuery } = useListParams();
   const range = readHistoryRange(params);
   const outcome = (Object.keys(outcomes) as Outcome[]).find((key) => key === params.get("outcome")) ?? "";
   function changeFilter(key: "outcome" | "range", value?: string) {
@@ -30,9 +31,8 @@ export function HistoryPage() {
     else next.delete("outcome");
     setParams(next);
   }
-  const [query, setQuery] = useState("");
   const list = usePagedList({
-    loadPage: (offset, limit) => api.history(offset, limit, outcome, query.trim(), range),
+    loadPage: (offset, limit, signal) => api.history(offset, limit, outcome, query.trim(), range, signal),
     keyOf: (row: HistoryRow) => row.id,
     queryKey: JSON.stringify([outcome, query, range]),
   });

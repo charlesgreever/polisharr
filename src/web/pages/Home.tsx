@@ -1,3 +1,4 @@
+import { pollWhileVisible } from "../poll";
 import { useEffect, useId, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, type HistoryRow, type HomePayload } from "../api";
@@ -15,24 +16,16 @@ export function HomePage() {
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
   const reload = () => setRefresh((version) => version + 1);
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: number;
-    async function load() {
-      try {
-        const next = await api.home(controller.signal);
-        if (controller.signal.aborted) return;
-        setData(next);
-        setError("");
-      } catch {
-        if (!controller.signal.aborted) setError("Polisharr could not refresh Home.");
-      } finally {
-        if (!controller.signal.aborted) timer = window.setTimeout(load, 20000);
-      }
+  useEffect(() => pollWhileVisible(20000, async (signal) => {
+    try {
+      const next = await api.home(signal);
+      if (signal.aborted) return;
+      setData(next);
+      setError("");
+    } catch {
+      if (!signal.aborted) setError("Polisharr could not refresh Home.");
     }
-    void load();
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [refresh]);
+  }), [refresh]);
   return (
     <>
       {error && <div className="form-error" role="alert">{error} <button type="button" className="underline" onClick={reload}>Retry</button></div>}

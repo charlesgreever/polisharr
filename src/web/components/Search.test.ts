@@ -50,9 +50,41 @@ async function settle() {
 }
 
 const movie: SearchHit = { itemId: "a", type: "movie", displayTitle: "Arrival", instanceName: "Movies", href: "/movies/a" };
-const episode: SearchHit = { itemId: "b", type: "episode", displayTitle: "The Arrival S01E02", instanceName: "TV", href: "/series/show?focus=b" };
+const episode: SearchHit = { itemId: "b", type: "episode", displayTitle: "The Arrival S01E02", instanceName: "TV", href: "/series/episodes/b" };
 
 describe("library search", () => {
+  it("focuses library search with a shortcut without stealing keys from editors or dialogs", () => {
+    const editor = document.createElement("textarea");
+    document.body.append(editor);
+    act(() => editor.focus());
+    act(() => { editor.dispatchEvent(new KeyboardEvent("keydown", { key: "/", bubbles: true })); });
+    expect(document.activeElement).toBe(editor);
+    act(() => editor.blur());
+    const shortcut = () => act(() => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true })); });
+    editor.setAttribute("aria-modal", "true");
+    shortcut();
+    expect(document.activeElement).not.toBe(input);
+    editor.remove();
+    shortcut();
+    expect(document.activeElement).toBe(input);
+    act(() => input.blur());
+    act(() => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "/" })); });
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("waits for composition to finish and shows details that distinguish two copies", async () => {
+    const search = vi.spyOn(api, "search").mockResolvedValue({ items: [{
+      ...movie, quality: "2160p", sizeBytes: 8 * 1024 ** 3, codec: "hevc",
+    }] });
+    act(() => { input.dispatchEvent(new Event("compositionstart", { bubbles: true })); });
+    type("arr");
+    await settle();
+    expect(search).not.toHaveBeenCalled();
+    act(() => { input.dispatchEvent(new Event("compositionend", { bubbles: true })); });
+    await settle();
+    expect(document.querySelector('[role="option"]')?.textContent).toContain("Movies · 2160p · HEVC · 8.00 GB");
+  });
+
   it("shows each keystroke, runs one lookup, and opens the selected episode", async () => {
     const search = vi.spyOn(api, "search").mockResolvedValue({ items: [movie, episode] });
     type("a");

@@ -31,9 +31,9 @@ export class RemovedFileError extends Error {}
 
 export const api = {
   health: () => req<{ ok: boolean; service?: string; version?: string }>("/api/health"),
-  work: () => req<WorkSnapshot>("/api/work"),
+  work: (signal?: AbortSignal) => req<WorkSnapshot>("/api/work", { signal }),
   status: () => req<{ authenticated: boolean; firstRun: FirstRun; version?: string; role?: "standalone" | "master" | "worker" }>("/api/auth/status"),
-  worker: () => req<WorkerStatus>("/api/worker"),
+  worker: (signal?: AbortSignal) => req<WorkerStatus>("/api/worker", { signal }),
   setup: (username: string, password: string) => req("/api/auth/setup", { method: "POST", body: JSON.stringify({ username, password }) }),
   login: (username: string, password: string) => req("/api/auth/login", { method: "POST", body: JSON.stringify({ username, password }) }),
   logout: () => req("/api/auth/logout", { method: "POST" }),
@@ -46,7 +46,7 @@ export const api = {
   mintWidgetKey: () => req<{ key: string }>("/api/settings/widget-key", { method: "POST" }),
   mintClusterToken: () => req<{ token: string }>("/api/settings/cluster-token", { method: "POST" }),
   mintMcpToken: () => req<{ token: string }>("/api/settings/mcp-token", { method: "POST" }),
-  nodes: () => req<NodesPayload>("/api/nodes"),
+  nodes: (signal?: AbortSignal) => req<NodesPayload>("/api/nodes", { signal }),
   changePassword: (username: string, password: string) =>
     req("/api/auth/password", { method: "POST", body: JSON.stringify({ username, password }) }),
   hardware: () => req<Hardware>("/api/hardware"),
@@ -54,12 +54,12 @@ export const api = {
   testInstance: (id: string) => connectionTest(`/api/integrations/${id}/test`),
   deleteInstance: (id: string) => req(`/api/integrations/${id}`, { method: "DELETE" }),
   refresh: () => req<{ errors: string[] }>("/api/library/refresh", { method: "POST" }),
-  movies: (offset = 0, limit = 50, sort: "title" | "size" | "quality" = "title", work = false) =>
-    req<LibraryPage<LibraryRow>>(`/api/library/movies?offset=${offset}&limit=${limit}&sort=${sort}${work ? "&work=1" : ""}`),
-  series: (offset = 0, limit = 50, sort: SeriesSort = "title", work = false) =>
-    req<LibraryPage<SeriesSummary>>(`/api/library/series?offset=${offset}&limit=${limit}&sort=${sort}${work ? "&work=1" : ""}`),
-  seriesEpisodes: (instanceId: string, seriesId: number, offset = 0, limit = 50, work = false) =>
-    req<LibraryPage<LibraryRow>>(`/api/library/series/${encodeURIComponent(instanceId)}/${seriesId}/episodes?offset=${offset}&limit=${limit}${work ? "&work=1" : ""}`),
+  movies: (offset = 0, limit = 50, sort: "title" | "size" | "quality" = "title", work = false, query = "", signal?: AbortSignal) =>
+    req<LibraryPage<LibraryRow>>(`/api/library/movies?offset=${offset}&limit=${limit}&sort=${sort}${work ? "&work=1" : ""}${query ? `&q=${encodeURIComponent(query)}` : ""}`, { signal }),
+  series: (offset = 0, limit = 50, sort: SeriesSort = "title", work = false, query = "", signal?: AbortSignal) =>
+    req<LibraryPage<SeriesSummary>>(`/api/library/series?offset=${offset}&limit=${limit}&sort=${sort}${work ? "&work=1" : ""}${query ? `&q=${encodeURIComponent(query)}` : ""}`, { signal }),
+  seriesEpisodes: (instanceId: string, seriesId: number, offset = 0, limit = 50, work = false, query = "", signal?: AbortSignal) =>
+    req<LibraryPage<LibraryRow>>(`/api/library/series/${encodeURIComponent(instanceId)}/${seriesId}/episodes?offset=${offset}&limit=${limit}${work ? "&work=1" : ""}${query ? `&q=${encodeURIComponent(query)}` : ""}`, { signal }),
   title: (id: string) => req<{
     item: LibraryRow;
     hardware: Hardware;
@@ -128,14 +128,14 @@ export const api = {
       { method: "POST", body: JSON.stringify({ trackIndex, language, probability }) },
     ),
   syncProfiles: () => req<{ results: Array<{ instanceId: string; created: string[]; updated: string[]; failed: string[] }> }>("/api/settings/profiles/sync", { method: "POST" }),
-  inspect: () => req<InspectState>("/api/inspect/status"),
+  inspect: (signal?: AbortSignal) => req<InspectState>("/api/inspect/status", { signal }),
   recheckFile: (id: string) => req<{ ok: true }>(`/api/library/items/${encodeURIComponent(id)}/recheck`, { method: "POST" }),
-  errors: (offset = 0, limit = 50, query = "") =>
-    req<LibraryPage<FileError>>(`/api/errors?offset=${offset}&limit=${limit}${query ? `&q=${encodeURIComponent(query)}` : ""}`),
-  suggestions: (q = "", filters: SuggestionFilters = {}, offset = 0, limit = 50, sort: "title" | "savings" = "title") => {
+  errors: (offset = 0, limit = 50, query = "", signal?: AbortSignal) =>
+    req<LibraryPage<FileError>>(`/api/errors?offset=${offset}&limit=${limit}${query ? `&q=${encodeURIComponent(query)}` : ""}`, { signal }),
+  suggestions: (q = "", filters: SuggestionFilters = {}, offset = 0, limit = 50, sort: "title" | "savings" = "title", signal?: AbortSignal) => {
     const params = new URLSearchParams({ q, offset: String(offset), limit: String(limit), sort });
     for (const [key, value] of Object.entries(filters)) if (value !== undefined) params.set(key, String(value));
-    return req<LibraryPage<SuggestionRow>>(`/api/suggestions?${params}`);
+    return req<LibraryPage<SuggestionRow>>(`/api/suggestions?${params}`, { signal });
   },
   queueFiltered: (
     q: string,
@@ -153,8 +153,8 @@ export const api = {
     }),
   dismiss: (id: string) => req(`/api/suggestions/${id}/dismiss`, { method: "POST" }),
   queue: (body: Record<string, unknown>) => req("/api/queue", { method: "POST", body: JSON.stringify(body) }),
-  jobs: (offset = 0, limit = 50, view?: QueueRequest) =>
-    req<LibraryPage<JobRow>>(`/api/jobs?offset=${offset}&limit=${limit}${view ? `&view=${view}` : ""}`),
+  jobs: (offset = 0, limit = 50, view?: QueueRequest, signal?: AbortSignal) =>
+    req<LibraryPage<JobRow>>(`/api/jobs?offset=${offset}&limit=${limit}${view ? `&view=${view}` : ""}`, { signal }),
   cancel: (id: string) => req(`/api/jobs/${id}/cancel`, { method: "POST" }),
   cancelAll: () => req<{ ok: true; cancelled: number }>("/api/jobs/cancel-all", { method: "POST" }),
   removeJob: (id: string) => req(`/api/jobs/${id}`, { method: "DELETE" }),
@@ -164,7 +164,7 @@ export const api = {
   resumeJob: (id: string) => req(`/api/jobs/${id}/resume`, { method: "POST" }),
   reorderJobs: (ids: string[]) => req("/api/jobs/reorder", { method: "POST", body: JSON.stringify({ ids }) }),
   jobLogs: (id: string) => req<{ log: string }>(`/api/jobs/${id}/logs`),
-  review: (offset = 0, limit = 50) => req<LibraryPage<ReviewRow>>(`/api/review?offset=${offset}&limit=${limit}`),
+  review: (offset = 0, limit = 50, signal?: AbortSignal) => req<LibraryPage<ReviewRow>>(`/api/review?offset=${offset}&limit=${limit}`, { signal }),
   keep: (id: string) => req<{ ok: true; accepted: true; disposition: "started" | "waiting" }>(`/api/review/${id}/keep`, { method: "POST" }),
   cancelKeep: (id: string) => req(`/api/review/${id}/cancel-keep`, { method: "POST" }),
   keepSelected: (ids: string[]) => req<{ accepted: number; skipped: number; started?: number; waiting?: number }>("/api/review/keep-selected", { method: "POST", body: JSON.stringify({ ids }) }),
@@ -178,9 +178,9 @@ export const api = {
     req<PreviewStatus>(`/api/review/${encodeURIComponent(reviewId)}/previews/${encodeURIComponent(taskId)}`, init),
   cancelReviewPreview: (reviewId: string, taskId: string) =>
     req<{ ok: true }>(`/api/review/${encodeURIComponent(reviewId)}/previews/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }),
-  history: (offset = 0, limit = 50, outcome: HistoryRow["outcome"] | "" = "", q = "", range?: { from: number; until: number }) => {
+  history: (offset = 0, limit = 50, outcome: HistoryRow["outcome"] | "" = "", q = "", range?: { from: number; until: number }, signal?: AbortSignal) => {
     const dates = range ? `&from=${range.from}&until=${range.until}` : "";
-    return req<LibraryPage<HistoryRow>>(`/api/history?offset=${offset}&limit=${limit}&outcome=${outcome}&q=${encodeURIComponent(q)}${dates}`);
+    return req<LibraryPage<HistoryRow>>(`/api/history?offset=${offset}&limit=${limit}&outcome=${outcome}&q=${encodeURIComponent(q)}${dates}`, { signal });
   },
   home: (signal?: AbortSignal) => req<HomePayload>("/api/home", { signal }),
   search: (q: string, signal?: AbortSignal) => req<{ items: SearchHit[] }>(`/api/search?q=${encodeURIComponent(q)}`, { signal }),
@@ -217,7 +217,7 @@ export const api = {
   addExclusion: (kind: Exclusion["kind"], value: string) =>
     req<{ exclusions: Exclusion[] }>("/api/exclusions", { method: "POST", body: JSON.stringify({ kind, value }) }),
   deleteExclusion: (id: string) => req<{ exclusions: Exclusion[] }>(`/api/exclusions/${id}`, { method: "DELETE" }),
-  playbackSettings: () => req<PlaybackSettingsPayload>("/api/playback/settings"),
+  playbackSettings: (signal?: AbortSignal) => req<PlaybackSettingsPayload>("/api/playback/settings", { signal }),
   savePlaybackSettings: (body: { connections: PlaybackConnectionUpdate[] }) =>
     req<PlaybackSettingsPayload>("/api/playback/settings", { method: "PUT", body: JSON.stringify(body) }),
   testPlaybackAccess: (id: string) =>
@@ -225,10 +225,10 @@ export const api = {
       `/api/playback/connections/${encodeURIComponent(id)}/test`,
       { method: "POST" },
     ),
-  playbackDiagnostics: (query: PlaybackListParams = {}) =>
-    req<PlaybackListPage<PlaybackDiagnostic>>(`/api/playback/diagnostics?${playbackQuery(query)}`),
-  playbackObservations: (query: PlaybackListParams = {}) =>
-    req<PlaybackListPage<PlaybackObservation>>(`/api/playback/observations?${playbackQuery(query)}`),
+  playbackDiagnostics: (query: PlaybackListParams = {}, signal?: AbortSignal) =>
+    req<PlaybackListPage<PlaybackDiagnostic>>(`/api/playback/diagnostics?${playbackQuery(query)}`, { signal }),
+  playbackObservations: (query: PlaybackListParams = {}, signal?: AbortSignal) =>
+    req<PlaybackListPage<PlaybackObservation>>(`/api/playback/observations?${playbackQuery(query)}`, { signal }),
   dismissPlaybackDiagnostic: (id: string) =>
     req<{ ok: true }>(`/api/playback/diagnostics/${encodeURIComponent(id)}/dismiss`, { method: "POST" }),
   playbackRepairDraft: (id: string) =>
@@ -629,7 +629,7 @@ export type FileError = {
   href?: string;
 };
 export type InspectState = { walking: boolean; pending: number; inspected: number; failed: number };
-export type SearchHit = { itemId: string; type: "movie" | "episode"; displayTitle: string; instanceName: string; href: string };
+export type SearchHit = { itemId: string; type: "movie" | "episode"; displayTitle: string; instanceName: string; href: string; quality?: string; codec?: string | null; sizeBytes?: number };
 export type InspectionReport = {
   listingState: ListingState | string;
   sourceMethod: SourceMethod | string;

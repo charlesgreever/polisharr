@@ -88,6 +88,14 @@
 }
 .list-toolbar { margin-bottom: 16px; gap: 10px 20px; }
 .list-toolbar > strong { font-size: 15px; font-variant-numeric: tabular-nums; }
+@container (min-width: 641px) {
+  .movie-tools { column-gap: 14px; }
+  .movie-tools .history-search { margin-left: 0; flex: 0 1 185px; }
+  .movie-tools .history-search input { width: 100%; }
+}
+@container (min-width: 641px) and (max-width: 940px) {
+  .movie-tools .library-health { order: 1; flex-basis: 100%; }
+}
 .library-health { flex: 1 1 auto; justify-content: space-between; }
 .list-sort { margin-left: auto; font-size: 13px; gap: 8px; color: var(--quiet); }
 .list-footer { justify-content: center; color: var(--quiet); padding: 14px; font-size: 13px; }

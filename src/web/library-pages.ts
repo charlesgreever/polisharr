@@ -1,6 +1,10 @@
 export function mergePage<T extends { id: string }>(current: T[], incoming: T[]): T[] {
-  const rows = new Map(current.map((row) => [row.id, row]));
-  for (const row of incoming) rows.set(row.id, row);
+  return mergeByKey(current, incoming, (row) => row.id);
+}
+
+export function mergeByKey<T>(current: T[], incoming: T[], keyOf: (row: T) => string): T[] {
+  const rows = new Map(current.map((row) => [keyOf(row), row]));
+  for (const row of incoming) rows.set(keyOf(row), row);
   return [...rows.values()];
 }
 
@@ -42,18 +46,23 @@ export function retainedNextOffset(loaded: number, total: number): number | null
   return loaded < total ? loaded : null;
 }
 
-export async function loadRetainedPages<T extends { id: string }>(
-  loadPage: (offset: number) => Promise<{ items: T[]; nextOffset: number | null }>,
+type Rows<T> = { items: T[]; nextOffset: number | null };
+
+export async function loadRetainedPages<T>(
+  loadPage: (offset: number) => Promise<Rows<T>>,
   loadedCount: number,
-): Promise<{ items: T[]; nextOffset: number | null }> {
-  let items: T[] = [];
+  keyOf: (row: T) => string,
+): Promise<Rows<T>> {
+  const rows = new Map<string, T>();
   let nextOffset: number | null = 0;
-  const want = Math.max(loadedCount, 1);
-  while (nextOffset != null && items.length < want) {
+  while (nextOffset != null && rows.size < Math.max(1, loadedCount)) {
     const page = await loadPage(nextOffset);
-    items = mergePage(items, page.items);
+    for (const row of page.items) rows.set(keyOf(row), row);
+    if (!page.items.length || (page.nextOffset != null && page.nextOffset <= nextOffset)) {
+      nextOffset = null;
+      break;
+    }
     nextOffset = page.nextOffset;
-    if (page.items.length === 0) break;
   }
-  return { items, nextOffset };
+  return { items: [...rows.values()], nextOffset };
 }

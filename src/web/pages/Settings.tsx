@@ -1,3 +1,5 @@
+import "../settings.css";
+import { pollWhileVisible } from "../poll";
 import { Fragment, useCallback, useEffect, useState } from "react";
 import { api, type ClusterNode, type FirstRun, type Hardware, type PlaybackSettingsPayload } from "../api";
 import { Link } from "react-router-dom";
@@ -50,18 +52,16 @@ export function SettingsPage({ firstRun, onChange }: { firstRun: FirstRun; onCha
       .hardware()
       .then(setHw)
       .catch(() => setHardwareError("Hardware check failed."));
-    function updateNodes() {
-      void api
-        .nodes()
-        .then((payload) => {
-          setNodes(payload.nodes);
-          setNodeError("");
-        })
-        .catch((cause: Error) => setNodeError(cause.message));
-    }
-    updateNodes();
-    const id = setInterval(updateNodes, 10_000);
-    return () => clearInterval(id);
+    return pollWhileVisible(10000, async (signal) => {
+      try {
+        const payload = await api.nodes(signal);
+        if (signal.aborted) return;
+        setNodes(payload.nodes);
+        setNodeError("");
+      } catch (cause) {
+        if (!signal.aborted) setNodeError(cause instanceof Error ? cause.message : "Could not load encode nodes.");
+      }
+    });
   }, [loadPlayback]);
 
   async function syncQualityProfiles() {

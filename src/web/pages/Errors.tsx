@@ -37,7 +37,7 @@ export function ErrorsPage() {
   const [query, setQuery] = useState("");
   const [resolved, setResolved] = useState("");
   const list = usePagedList({
-    loadPage: (offset, limit) => api.errors(offset, limit, query.trim()),
+    loadPage: (offset, limit, signal) => api.errors(offset, limit, query.trim(), signal),
     queryKey: query, keyOf: (row: FileError) => row.path,
   });
   function reset() {

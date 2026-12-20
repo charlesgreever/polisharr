@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { api, formatGbHour, formatSize, type ClusterNode, type SuggestionFilters, type SuggestionRow } from "../api";
 import { ConfirmAll, DetailToggle, LoadedSelection, SizeComparison } from "../components/DecisionControls";
 import { EncodeNodeSelect } from "../components/EncodeNodeSelect";
@@ -12,18 +12,18 @@ import { PlanSummary, SuggestionPlan } from "../components/SuggestionPlan";
 import { FilterChip, Tip } from "../components/ui";
 import { ANY_OPEN_NODE_ID, bulkEncodeNeed, capableEncodeNodes } from "../encode-node";
 import { queueAllConfirmCopy, queueBatchCopy, selectLoaded, suggestionViewIsFiltered, toggleRange } from "../suggestion-selection";
+import { useListParams } from "../use-list-params";
 import { usePagedList } from "../use-paged-list";
 
 type RowAction = "queue" | "dismiss";
 
 export function SuggestionsPage() {
-  const [params, setParams] = useSearchParams();
-  const query = params.get("q") ?? "";
+  const { params, query, setQuery, setSort, update } = useListParams();
   const sort = params.get("sort") === "savings" ? "savings" : "title";
   const [typing, setTyping] = useState(false);
   const [searchKey, setSearchKey] = useState(0);
-  const [filters, setFilters] = useState<SuggestionFilters>({});
-  const [showFilters, setShowFilters] = useState(false);
+  const filters = useMemo(() => readFilters(params), [params]);
+  const [showFilters, setShowFilters] = useState(() => Object.keys(filters).length > 0);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [anchorId, setAnchorId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -35,13 +35,6 @@ export function SuggestionsPage() {
   const [defaultNodeId, setDefaultNodeId] = useState("");
   const [node, setNode] = useState("");
 
-  function changeQuery(text: string) {
-    const next = new URLSearchParams(params);
-    if (text) next.set("q", text);
-    else next.delete("q");
-    setParams(next, { replace: true });
-  }
-
   useEffect(() => {
     void api.nodes().then((payload) => {
       setNodes(payload.nodes);
@@ -52,7 +45,7 @@ export function SuggestionsPage() {
 
   const list = usePagedList({
     queryKey: JSON.stringify([query, filters, sort]),
-    loadPage: (offset, limit) => api.suggestions(query, filters, offset, limit, sort),
+    loadPage: (offset, limit, signal) => api.suggestions(query, filters, offset, limit, sort, signal),
     keyOf: (row: SuggestionRow) => row.id,
   });
   const { items, total } = list;
@@ -77,18 +70,14 @@ export function SuggestionsPage() {
   }
 
   function clearFilters() {
-    setFilters({});
     setSearchKey((key) => key + 1);
-    changeQuery("");
+    update({ ...filterParams({}), q: undefined });
     resetSelection();
   }
 
   function changeSort(value: string) {
-    const next = new URLSearchParams(params);
-    if (value === "savings") next.set("sort", value);
-    else next.delete("sort");
     resetSelection();
-    setParams(next, { replace: true });
+    setSort(value);
   }
 
   async function run(action: () => Promise<string>, item?: SuggestionRow) {
@@ -161,7 +150,7 @@ export function SuggestionsPage() {
         </PageHead>
         <div className="list-toolbar suggestion-tools">
           <strong>{total.toLocaleString()} {total === 1 ? "suggestion" : "suggestions"}</strong>
-          <ListSearch key={searchKey} label="Search suggestions" value={query} onQuery={changeQuery}
+          <ListSearch key={searchKey} label="Search suggestions" value={query} onQuery={setQuery}
             onPending={(pending) => { if (pending) resetSelection(); setTyping(pending); }} />
           <button className="btn-secondary" type="button" aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)}>
             {Icons.sliders()} Filters{filterCount ? ` (${filterCount})` : ""}
@@ -171,7 +160,7 @@ export function SuggestionsPage() {
           </select>
           {filtered && <button type="button" className="section-link" onClick={clearFilters}>{Icons.close()} Clear</button>}
         </div>
-        {showFilters && <Filters filters={filters} onChange={(next) => { resetSelection(); setFilters(next); }} />}
+        {showFilters && <Filters filters={filters} onChange={(next) => { resetSelection(); update(filterParams(next)); }} />}
         {nodeError && <p className="job-warning" role="alert">{nodeError}</p>}
         {message && <p className="decision-message" role="status">{message}</p>}
         {error && !error.id && <p className="form-error" role="alert">{error.text}</p>}
@@ -309,6 +298,23 @@ const filterOptions = [
   ["codec", "Codec", [["", "Any codec"], ["h264", "H.264"], ["hevc", "HEVC"], ["av1", "AV1"]]],
 ] as const;
 const flags = [["overCap", "Over cap"], ["extraTracks", "Extra tracks"], ["exempt", "Exempt"], ["hardwareWarning", "Hardware warnings"]] as const;
+
+function readFilters(params: URLSearchParams): SuggestionFilters {
+  const filters: SuggestionFilters = {};
+  for (const [key, , options] of filterOptions) {
+    const option = options.find(([value]) => value === params.get(key));
+    if (option?.[0]) Object.assign(filters, { [key]: option[0] });
+  }
+  for (const [key] of flags) if (params.get(key) === "true") filters[key] = true;
+  return filters;
+}
+
+function filterParams(filters: SuggestionFilters) {
+  const params: Record<string, string | undefined> = {};
+  for (const [key] of filterOptions) params[key] = filters[key];
+  for (const [key] of flags) params[key] = filters[key] ? "true" : undefined;
+  return params;
+}
 
 function Filters({ filters, onChange }: { filters: SuggestionFilters; onChange: (value: SuggestionFilters) => void }) {
   return (

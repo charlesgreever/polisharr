@@ -43,9 +43,9 @@ export function PlaybackPage() {
   const list = usePagedList<PlaybackEntry>({
     queryKey: JSON.stringify([observations, query]),
     pollMs: 10_000,
-    loadPage: (offset, limit) => observations
-      ? api.playbackObservations({ ...query, offset, limit })
-      : api.playbackDiagnostics({ ...query, offset, limit }),
+    loadPage: (offset, limit, signal) => observations
+      ? api.playbackObservations({ ...query, offset, limit }, signal)
+      : api.playbackDiagnostics({ ...query, offset, limit }, signal),
     keyOf: (row) => row.id,
   });
   const problems = list.items.filter((row): row is PlaybackDiagnostic => "recommendation" in row);

@@ -1,3 +1,4 @@
+import { pollWhileVisible } from "../poll";
 import { useEffect, useState } from "react";
 import { api, type PlaybackSettingsPayload } from "../api";
 import { playbackHealthLabel } from "../settings-copy";
@@ -9,24 +10,16 @@ export type PlaybackConnection = PlaybackSettingsPayload["connections"][number];
 export function usePlaybackStatus() {
   const [connections, setConnections] = useState<PlaybackConnection[]>();
   const [error, setError] = useState(false);
-  useEffect(() => {
-    let stopped = false;
-    let timer: number;
-    async function refresh() {
-      try {
-        const payload = await api.playbackSettings();
-        if (stopped) return;
-        setConnections(payload.connections);
-        setError(false);
-      } catch {
-        if (!stopped) setError(true);
-      } finally {
-        if (!stopped) timer = window.setTimeout(refresh, 10_000);
-      }
+  useEffect(() => pollWhileVisible(10000, async (signal) => {
+    try {
+      const payload = await api.playbackSettings(signal);
+      if (signal.aborted) return;
+      setConnections(payload.connections);
+      setError(false);
+    } catch {
+      if (!signal.aborted) setError(true);
     }
-    void refresh();
-    return () => { stopped = true; clearTimeout(timer); };
-  }, []);
+  }), []);
   return { connections, error };
 }
 

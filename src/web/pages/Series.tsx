@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
-import { api, type ClusterNode, type LibraryRow, type SeriesSummary, type SeriesSort } from "../api";
+import { useEffect, useState } from "react";
+import { ListSearch } from "../components/Search";
+import { useListParams } from "../use-list-params";
+import { api, type ClusterNode, type LibraryRow, type SeriesSummary } from "../api";
 import { EncodeNodeSelect } from "../components/EncodeNodeSelect";
 import { Poster } from "../components/ListControls";
 import { Icons } from "../components/icons";
@@ -14,16 +15,18 @@ import { EncodeTargetSelect } from "../components/EncodeTargetSelect";
 import { LibraryHealthCounts, LibraryWorkFilter } from "../components/LibraryHealthPills";
 import { LibraryMediaRow, LibraryMediaHeaders } from "../components/LibraryMediaCells";
 import { ActionNote, Tip } from "../components/ui";
-import { loadRetainedPages, mergePage, needsFocusedPage } from "../library-pages";
+import { needsFocusedPage } from "../library-pages";
 import { untrackConfirm } from "../library-replace";
 
 export function SeriesPage() {
-  const [sort, setSort] = useState<SeriesSort>("title");
-  const [work, setWork] = useState(false);
+  const { params, query, setQuery, work, setWork, setSort } = useListParams();
+  const requested = params.get("sort");
+  const sort = requested === "episodes" || requested === "suggestions" ? requested : "title";
+  const focus = query || work ? null : params.get("focus");
   const list = usePagedList({
-    loadPage: (offset, limit) => api.series(offset, limit, sort, work),
+    loadPage: (offset, limit, signal) => api.series(offset, limit, sort, work, query, signal),
     keyOf: (row: SeriesSummary) => row.key,
-    queryKey: `${sort}-${work}`,
+    queryKey: JSON.stringify([sort, work, query]),
   });
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [focusKey, setFocusKey] = useState<string | null>(null);
@@ -31,8 +34,6 @@ export function SeriesPage() {
   const [av1Available, setAv1Available] = useState(false);
   const [nodes, setNodes] = useState<ClusterNode[]>([]);
   const [defaultNodeId, setDefaultNodeId] = useState("");
-  const [searchParams] = useSearchParams();
-  const focus = searchParams.get("focus");
 
   useEffect(() => {
     void api.settings().then((settings) => {
@@ -50,12 +51,14 @@ export function SeriesPage() {
       setFocusKey(null);
       return;
     }
-    setWork(false);
+    let current = true;
     void api.title(focus).then(({ item }) => {
+      if (!current) return;
       if (item.type === "episode" && item.arrSeriesId != null) {
         setFocusKey(`${item.instanceId}:${item.arrSeriesId}`);
       }
-    }).catch(() => setFocusKey(null));
+    }).catch(() => { if (current) setFocusKey(null); });
+    return () => { current = false; };
   }, [focus]);
 
   useEffect(() => {
@@ -76,6 +79,7 @@ export function SeriesPage() {
       </PageHead>
       <div className="list-toolbar">
         <strong>{list.total.toLocaleString()} {list.total === 1 ? "show" : "shows"}</strong>
+        <ListSearch label="Search series" value={query} onQuery={setQuery} />
         <LibraryWorkFilter noun="series" work={work} onWorkChange={setWork} />
         <label className="list-sort">Sort by
           <select value={sort} onChange={(event) => {
@@ -89,7 +93,7 @@ export function SeriesPage() {
         </label>
       </div>
       {list.items.length === 0 && !list.error && (
-        <div className="empty">{list.loading ? "Loading series…" : work ? "Every episode is healthy."
+        <div className="empty">{list.loading ? "Loading series…" : query ? "No shows match this search." : work ? "Every episode is healthy."
           : "Refresh the library to load shows from Sonarr."}</div>
       )}
       {list.items.length > 0 && (
@@ -152,8 +156,7 @@ function SeriesGroup({
     setBusy(true);
     try {
       onMsg(await action());
-      await onRefresh();
-      if (open) await refreshLoaded();
+      await Promise.all([onRefresh(), open && episodes.refresh()]);
     } catch (error) {
       setNote({ tone: "bad", text: error instanceof Error ? error.message : "Could not update the show." });
     } finally {
@@ -162,117 +165,33 @@ function SeriesGroup({
   }
 
   const [open, setOpen] = useState(Boolean(focusId));
+  const [openedAt, setOpenedAt] = useState<number>();
   const [work, setWork] = useState(false);
-  const [episodes, setEpisodes] = useState<LibraryRow[]>([]);
-  const [nextOffset, setNextOffset] = useState<number | null>(0);
-  const [error, setError] = useState("");
-  const loadingRef = useRef(false);
-  const loadedRefreshRef = useRef(refreshVersion);
-  const pendingRefreshResetRef = useRef(false);
-  const pendingRetainRef = useRef(false);
-  const episodesRef = useRef<LibraryRow[]>([]);
-  const workRef = useRef(work);
-  episodesRef.current = episodes;
-  workRef.current = work;
-
-  async function loadEpisodes(reset = false) {
-    if (loadingRef.current) {
-      if (reset) pendingRefreshResetRef.current = true;
-      return;
-    }
-    const offset = reset ? 0 : nextOffset;
-    if (offset == null) return;
-    loadingRef.current = true;
-    const requestedRefresh = loadedRefreshRef.current;
-    setError("");
-    try {
-      const page = await api.seriesEpisodes(summary.instanceId, summary.arrSeriesId, offset, 50, workRef.current);
-      if (requestedRefresh === loadedRefreshRef.current) {
-        setEpisodes((current) => {
-          const next = reset ? page.items : mergePage(current, page.items);
-          episodesRef.current = next;
-          return next;
-        });
-        setNextOffset(page.nextOffset);
-      }
-    } catch (cause) {
-      if (requestedRefresh === loadedRefreshRef.current) {
-        setError(cause instanceof Error ? cause.message : "Episodes could not be loaded.");
-      }
-    } finally {
-      loadingRef.current = false;
-      if (pendingRefreshResetRef.current) {
-        pendingRefreshResetRef.current = false;
-        pendingRetainRef.current = false;
-        void loadEpisodes(true);
-      } else if (pendingRetainRef.current) {
-        pendingRetainRef.current = false;
-        void refreshLoaded();
-      }
-    }
-  }
-
-  async function refreshLoaded() {
-    if (loadingRef.current) {
-      pendingRetainRef.current = true;
-      return;
-    }
-    const loadedCount = Math.max(episodesRef.current.length, 1);
-    loadingRef.current = true;
-    const requestedRefresh = loadedRefreshRef.current;
-    setError("");
-    try {
-      const page = await loadRetainedPages(
-        (offset) => api.seriesEpisodes(summary.instanceId, summary.arrSeriesId, offset, 50, workRef.current),
-        loadedCount,
-      );
-      if (requestedRefresh === loadedRefreshRef.current) {
-        episodesRef.current = page.items;
-        setEpisodes(page.items);
-        setNextOffset(page.nextOffset);
-      }
-    } catch (cause) {
-      if (requestedRefresh === loadedRefreshRef.current) {
-        setError(cause instanceof Error ? cause.message : "Episodes could not be loaded.");
-      }
-    } finally {
-      loadingRef.current = false;
-      if (pendingRefreshResetRef.current) {
-        pendingRefreshResetRef.current = false;
-        pendingRetainRef.current = false;
-        void loadEpisodes(true);
-      } else if (pendingRetainRef.current) {
-        pendingRetainRef.current = false;
-        void refreshLoaded();
-      }
-    }
-  }
+  const [query, setQuery] = useState("");
+  const episodes = usePagedList({
+    enabled: open || openedAt === refreshVersion,
+    queryKey: JSON.stringify([refreshVersion, work, query]),
+    loadPage: (offset, limit, signal) =>
+      api.seriesEpisodes(summary.instanceId, summary.arrSeriesId, offset, limit, work, query, signal),
+    keyOf: (item: LibraryRow) => item.id,
+  });
 
   useEffect(() => {
     if (!focusId) return;
     setOpen(true);
-    void loadEpisodes(true);
+    setWork(false);
+    setQuery("");
   }, [focusId]);
 
   useEffect(() => {
-    if (open && needsFocusedPage(focusId, episodes, nextOffset)) void loadEpisodes();
-  }, [focusId, open, episodes, nextOffset]);
-
-  useEffect(() => {
-    if (loadedRefreshRef.current === refreshVersion) return;
-    loadedRefreshRef.current = refreshVersion;
-    setEpisodes([]);
-    setNextOffset(0);
-    setError("");
-    if (!open) return;
-    if (loadingRef.current) pendingRefreshResetRef.current = true;
-    else void loadEpisodes(true);
-  }, [refreshVersion]);
+    if (open && !work && !query && needsFocusedPage(focusId, episodes.items, episodes.nextOffset)) {
+      void episodes.loadMore();
+    }
+  }, [focusId, open, work, query, episodes.items, episodes.nextOffset, episodes.loadMore]);
 
   function toggle() {
-    const next = !open;
-    setOpen(next);
-    if (next && episodes.length === 0) void loadEpisodes(true);
+    setOpenedAt(refreshVersion);
+    setOpen(!open);
   }
 
   return (
@@ -329,7 +248,7 @@ function SeriesGroup({
         </div>
       </div>
       {note && <div className="show-note"><ActionNote tone={note.tone}>{note.text}</ActionNote></div>}
-      <div className="show-options" hidden={!optionsOpen}>
+      {optionsOpen && <div className="show-options">
         <div className="option-row">
           <EncodeNodeSelect nodes={nodes} value={encodeNodeId} defaultNodeId={defaultNodeId}
             need={need} onChange={setNodeId} disabled={busy} />
@@ -348,27 +267,15 @@ function SeriesGroup({
             {Icons.trash()} Remove this series from Sonarr
           </button>
         </div>
-      </div>
+      </div>}
       {open && (
         <div className="episode-list">
-          <div className="episode-toolbar">
-            <LibraryWorkFilter
-              work={work}
-              noun="episodes"
-              onWorkChange={(next) => {
-                setWork(next);
-                setEpisodes([]);
-                setNextOffset(0);
-                workRef.current = next;
-                void loadEpisodes(true);
-              }}
-            />
+          <div className="episode-toolbar list-toolbar">
+            <LibraryWorkFilter work={work} noun="episodes" onWorkChange={setWork} />
+            <ListSearch label={`Search episodes of ${summary.showTitle}`} placeholder="Episode title or S01E02"
+              value={query} onQuery={setQuery} />
+            {query && episodes.loaded && <span role="status">{episodes.total.toLocaleString()} matching</span>}
           </div>
-          {error && (
-            <div className="p-3 text-sm text-rose-400">
-              {error} <button className="btn-secondary ml-2" type="button" onClick={() => void loadEpisodes(true)}>Retry</button>
-            </div>
-          )}
           <table className="library-table">
             <thead>
               <tr>
@@ -377,25 +284,23 @@ function SeriesGroup({
               </tr>
             </thead>
             <tbody>
-              {episodes.map((item) => (
+              {episodes.items.map((item) => (
                 <LibraryMediaRow
                   key={item.id}
                   item={item}
-                  onDone={() => { void refreshLoaded(); void onRefresh(); }}
+                  onDone={() => { void episodes.refresh(); void onRefresh(); }}
                 />
               ))}
             </tbody>
           </table>
-          {episodes.length === 0 && !error && (
+          {episodes.items.length === 0 && !episodes.error && (
             <div className="p-3 text-sm text-muted">
-              {nextOffset === 0 ? "Loading episodes…" : work ? "Every episode is healthy." : "No episodes in this show."}
+              {episodes.loading ? "Loading episodes…" : query ? "No episodes match this search."
+                : work ? "Every episode is healthy." : "No episodes in this show."}
             </div>
           )}
-          {nextOffset != null && episodes.length > 0 && (
-            <div className="p-3 text-center">
-              <button className="btn-secondary" type="button" onClick={() => void loadEpisodes()}>Load more episodes</button>
-            </div>
-          )}
+          <PagedListControls loading={episodes.loading} error={episodes.error} nextOffset={episodes.nextOffset}
+            noun="episodes" onLoadMore={episodes.loadMore} onRetry={episodes.refresh} />
         </div>
       )}
     </article>

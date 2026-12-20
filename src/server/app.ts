@@ -1531,12 +1531,12 @@ export function createApp(opts: AppOptions) {
     const { offset, limit } = pageRequest(c.req.query("offset"), c.req.query("limit"));
     const requestedSort = c.req.query("sort");
     const sort = requestedSort === "size" || requestedSort === "quality" ? requestedSort : "title";
-    return c.json(library.movies(offset, limit, sort, c.req.query("work") === "1"));
+    return c.json(library.movies(offset, limit, sort, c.req.query("work") === "1", c.req.query("q")));
   });
   app.get("/api/library/series", (c) => {
     const { offset, limit } = pageRequest(c.req.query("offset"), c.req.query("limit"));
     const sort = c.req.query("sort");
-    return c.json(library.series(offset, limit, sort === "episodes" || sort === "suggestions" ? sort : "title", c.req.query("work") === "1"));
+    return c.json(library.series(offset, limit, sort === "episodes" || sort === "suggestions" ? sort : "title", c.req.query("work") === "1", c.req.query("q")));
   });
   app.get("/api/library/series/:instanceId/:seriesId/episodes", (c) => {
     const seriesId = Number(c.req.param("seriesId"));
@@ -1544,7 +1544,7 @@ export function createApp(opts: AppOptions) {
       return c.json({ error: "That series id is invalid." }, 400);
     }
     const { offset, limit } = pageRequest(c.req.query("offset"), c.req.query("limit"));
-    return c.json(library.episodes(c.req.param("instanceId"), seriesId, offset, limit, c.req.query("work") === "1"));
+    return c.json(library.episodes(c.req.param("instanceId"), seriesId, offset, limit, c.req.query("work") === "1", c.req.query("q")));
   });
   app.get("/api/inspect/status", (c) => {
     if (inspections.leftoverCount() > 0) void inspections.inspectPending();
@@ -2433,9 +2433,9 @@ export function createApp(opts: AppOptions) {
 
   app.get("/api/search", (c) => {
     const q = c.req.query("q") ?? "";
-    const hits = store.searchTitles(q, 20).map(({ itemId, type, displayTitle, instanceName }) => ({
-      itemId, type, displayTitle, instanceName,
-      href: type === "movie" ? `/movies/${itemId}` : `/series/episodes/${itemId}`,
+    const hits = store.searchTitles(q, 20).map((hit) => ({
+      ...hit,
+      href: `${hit.type === "movie" ? "/movies" : "/series/episodes"}/${encodeURIComponent(hit.itemId)}`,
     }));
     return c.json({ items: hits });
   });

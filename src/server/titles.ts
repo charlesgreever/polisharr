@@ -63,25 +63,32 @@ export function seriesGroupKey(item: Pick<LibraryItem, "instanceId" | "arrSeries
   return `${item.instanceId}::${item.showTitle || item.title}`;
 }
 
+export function foldSearchText(text: string): string {
+  const lower = text.toLowerCase();
+  if (/^[\x00-\x7f]*$/.test(lower)) return lower;
+  // Accent marks can change the meaning of a word in other scripts.
+  return lower.normalize("NFD").replace(/(\p{Script=Latin})\p{M}+/gu, "$1").normalize("NFC").replace(/[‘’]/g, "'");
+}
+
+export function titleSearchKey(item: TitleFields): string {
+  return foldSearchText(item.showTitle || item.title).trim();
+}
+
 export function titleSearchText(item: TitleFields & { quality: string }): string {
-  return [
+  return foldSearchText([
     item.title, item.showTitle, item.episodeTitle, displayTitle(item), item.quality, seasonEpisodeTokens(item),
-  ].join(" ").toLowerCase();
+  ].join(" "));
 }
 
 export function matchesTitleSearch(query: string, item: LibraryItem): boolean {
   const text = titleSearchText(item);
-  const instance = item.instanceName.toLowerCase();
+  const instance = foldSearchText(item.instanceName);
   return tokenize(query).every((token) => text.includes(token) || instance.includes(token));
 }
 
 export function tokenize(query: string): string[] {
-  return query
-    .toLowerCase()
-    .split(/\s+/)
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .map(normalizeEpisodeToken);
+  const words = foldSearchText(query).split(/\s+/).filter(Boolean);
+  return [...new Set(words.map(normalizeEpisodeToken))];
 }
 
 export function normalizeEpisodeToken(token: string): string {

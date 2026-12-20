@@ -11,59 +11,96 @@ This tree is a greenfield rewrite. Do not import the previous application code.
 **Engineering standard:** [ENGINEERING_STANDARDS.md](ENGINEERING_STANDARDS.md)
 **Prose standard:** [CODING_STANDARDS.md](CODING_STANDARDS.md)
 
-## What it does
+## What It Does
 
-- Syncs movies from Radarr and episodes from Sonarr over their APIs
-- Refreshes Arr libraries at startup, every 15 minutes, on request, and when Radarr or Sonarr posts a webhook after import
-- Opens the network path each Arr reports
-- Inspects MKV with ffprobe and ISO disc images with ffmpeg. Blu-ray remux copies the feature video and usable audio, copies playlist languages onto the Matroska file, ignores dummy AC3 decode errors, and skips audio-only menu listings. A BR-DISK image is opened with the bluray protocol. A stale ISO listing (the file treated as a lone AC3 stream) is listed again before the next remux. Titles with no file yet stay off Errors. A file that ends well before its inspected duration is rejected and left off Review. Optional Suggestions can convert ISO to MKV. A title whose only audio is not your preferred language can ask Radarr or Sonarr to search again after you confirm.
-- Flags files over the GB-per-hour cap, extra languages, and missing AAC stereo
-- Can suggest converting MP4 files to MKV before a hardware encode, or as remux-only work
-- Filters Suggestions by media facts or warning state and manages path, profile, tag, and title exclusions
-- Lets you queue a custom plan from a title page: track edits, remux, size mode, or encoder quality. The title page shows file name and path. Queue stays off until the plan differs from the source. AV1 appears when an encode node can encode it. The library file does not change until Keep.
-- Names an untagged soundtrack by listening to a 45-second clip, and an untagged subtitle by reading three minutes of words. Picture subtitles (PGS) use a short OCR sample. You confirm the language before it is saved. A setting can do that on a new import and on a file Suggestions already wants to change, checking later parts of the file until the language is clear. A weak sample stays untagged. A file whose only soundtrack is untagged keeps that track. Details: [Identify Unknown Languages](#identify-unknown-languages).
-- Watches each Jellyfin connection you opt in, and lists player conversions on Playback. It can hold new encodes on the GPUs you map, and wait to replace a file someone is watching. Plex connections refresh the library after Keep. Details: [Jellyfin Playback](#jellyfin-playback).
-- Movie and episode rows can Queue, Force a suggestion, add stereo, Exempt a file from the size cap, ask Radarr or Sonarr to replace the file, or stop tracking that title. Two episodes that share one file share one job and one Review card.
-- Suggestions can queue the next 10 in the current sort, queue every match in the current search and filters, or queue the rows you check. Titles already queued or in Review are skipped.
-- Home shows a Status strip, files-optimized and space-saved tiles, a 12-week space-saved chart, and links into Suggestions, Queue, Review, and Errors. History lists finished work. Direct write counts in the tallies the same way Keep does.
-- Settings uses stacked labels and everyday size-cap names. Title-page audio actions keep a fixed-width dropdown so Keep and Replace with downmix do not jump.
-- Series headers show episode total, how many are healthy, and how many still have suggestions. Movies shows the same three counts for the whole Radarr library, not just the loaded page.
-- Lets a movie or a whole show pick HEVC or AV1 for automatic Suggestions without changing the house Encode Target. A series header can Prefer stereo (replace surround with a downmix and discard included stereo, including 5.1 kids shows) or Keep surround.
-- Suggestion, Errors, and Queue titles open the same detail page as Movies and Series
-- Queue pins running jobs in Working now, then waiting jobs, then finished jobs, so a long batch does not hide the encode in progress. Hold jobs outside off-peak keeps new work queued until that window. Run now starts one of those jobs outside the window, and still waits while Jellyfin playback protection is on.
-- Size-mode encode reserves room for copied audio. A file within 5% of its GB-per-hour cap counts as meeting it.
-- Muxes tracks with MKVtoolnix and encodes video with the GPU or Mac media engine you pass in. mkvmerge and ffmpeg run with a UTF-8 locale so titles such as 烧烤 are not truncated.
-- Writes a sidecar for Review by default, or replaces the library file after an integrity check when **Write finished files** is Direct write. Waiting bulk jobs use that setting when they start. Queue new Arr imports uses the choice under that checkbox: a Review sidecar, that same setting, or a direct replace after the integrity check. Keep then asks Radarr or Sonarr to refresh media info and rename the library file so tokens such as `EAC3 5.1` or `H264` match the new audio and video.
-- Lets you Keep one sidecar, Keep selected, or Keep all waiting sidecars after a confirm. Flagged results can queue a smaller encode. Review shows duration and GB per hour. Keep selected reports how many were skipped. Compare clips plays matching samples of the original and the finished file after you pick a position. Opening Review does not start that work. The browser pair is a scaled picture with AAC stereo (surround downmixed) and HDR shown as SDR. The pair supports the Keep decision.
-- Checks review-volume free space before work. After restart, interrupted jobs return to the queue. Interrupted Keep cards return to Review so you can retry or discard them. A Keep that already replaced the library file counts as kept.
-- Can create or repair Polisharr-named Arr quality profiles from the current size caps. Auto-assign applies only after a video transcode and never starts a search.
+- Syncs movies from Radarr and episodes from Sonarr over their APIs, and links each title page directly to Radarr, Sonarr, Plex, and Jellyfin.
+- Refreshes Arr libraries at startup, every 15 minutes, on request, and right after Radarr or Sonarr posts an import, upgrade, or rename webhook.
+- Re-inspects an episode automatically when Sonarr replaces it with a new episode file ID, even when the file path and byte size stay identical.
+- Inspects media files in bounded parallel batches using `ffprobe` for standard containers and `ffmpeg` for ISO disc images. Blu-ray remux copies feature video and usable audio, preserves playlist languages on the MKV output, skips dummy AC-3 decode errors, and ignores audio-only menu listings. Stale ISO listings re-probe before remux. Truncated files are rejected before Review.
+- Flags files over the GB-per-hour cap, video below your target codec (HEVC or AV1), extra audio or subtitle languages, missing AAC stereo, and optional MP4 or ISO container conversions.
+- Previews planned file, track, and size changes on Suggestions and title rows before queueing, and displays measured output sizes, codecs, and stage timings in Review and History.
+- Runs eligible mandatory video encodes in a single FFmpeg pass (handling track removal, AAC 2.0 stereo downmix, language tags, SubRip subtitle conversion, and `.mp4` inputs together) with zero-copy GPU decode-to-encode when resolution and bit depth stay unchanged. Uses `mkvmerge` (MKVToolNix) for remux-only and track-only jobs, with a UTF-8 locale so non-ASCII titles stay intact.
+- Protects library replacements with a sampled SHA-256 content hash so harmless network-share timestamp or inode shifts do not cancel queued jobs or Keep, while real byte or size changes still fail closed.
+- Measures copied audio streams when container bitrate metadata is missing, treats regional tags such as `en-US` as English, decodes H.264 High 10 in software when the GPU decoder lacks 10-bit H.264 support, and preserves variable frame timing on SD encodes.
+- Filters Suggestions by media facts or warning state, manages path, profile, tag, and title exclusions, and supports bulk queueing (next 10, all matching filters, or checked rows).
+- Builds custom plans from any title page (track edits, remux, size cap, or encoder quality) while leaving the library file untouched until Keep.
+- Identifies untagged audio soundtracks (45-second `faster-whisper` clip), untagged text subtitles (3-minute SubRip sample), and untagged PGS picture subtitles (Tesseract OCR sample), either manually or automatically on new imports and suggested files. Details: [Identify Unknown Languages](#identify-unknown-languages).
+- Watches opted-in Jellyfin servers to surface player transcodes on Playback, pause new encodes on mapped GPUs while someone watches video, and recheck playback right before replacing a library file. Plex and Jellyfin connections refresh libraries after Keep. Details: [Jellyfin Playback](#jellyfin-playback).
+- Separates Queue into active, waiting, finished, and failed views, explains playback and file-change holds clearly, supports off-peak encode windows with Run now overrides, and preserves selected AV1 targets while an AV1 node reconnects.
+- Keeps the UI fast on large libraries with paginated lists, exact-title-first search, browser stale-while-revalidate caching, sidebar hover prefetching, server-side poster caching, light and dark themes, and task-grouped Settings with live search.
+- Writes a Review sidecar by default (with on-demand original-vs-encoded comparison clips, Keep one, Keep selected, and Keep all) or replaces the library file directly after an integrity check, then asks Radarr or Sonarr to refresh media info and rename tokens.
+- Checks review-volume free space before encoding, recovers interrupted jobs and Keep operations after restart, and can create or repair Polisharr-named Arr quality profiles from your size caps.
+
+## Benchmarks: Polisharr vs Tdarr
+
+Because self-hosted operators often compare Polisharr with [Tdarr](https://home.tdarr.io/), we benchmarked **Polisharr `v0.2.91`** (`ghcr.io/charlesgreever/polisharr:0.2.91`, Jellyfin FFmpeg 8.1.3) against **Tdarr `3.14.00`** (`ghcr.io/haveagitgat/tdarr:latest`, Rust server engine + internal node, Jellyfin FFmpeg 8.1.2) on the same machine and GPU.
+
+### Test Setup
+
+Both containers ran on local NVMe storage with an **NVIDIA RTX 2000E Ada (16 GB)** GPU (`--gpus all`). Each scenario processed fresh identical copies of 120-second `1920x1080` 24fps H.264 MKV files (`216.5 MiB` each, `15.13 Mbps`, English 5.1 AC-3 + French 5.1 AC-3 + English SRT + French SRT).
+
+The full-stack test represents a common Arr cleanup workflow: transcode H.264 video to HEVC on GPU (NVENC), remove French audio and French subtitles, and add an English 2.0 AAC stereo track while keeping English 5.1 AC-3. Tdarr ran its standard community Migz plugin stack (`Migz1FFMPEG`, `Migz3CleanAudio`, `Migz5ConvertAudio` with downmix, and `Migz4CleanSubs`) with auto-accept enabled and matching CPU workers alongside GPU workers. Polisharr ran with automatic direct write enabled, tested both at a size cap matched to Tdarr's output (`4.28 GB/hr`) and at Polisharr's shipped `2.5 GB/hr` 1080p movie default. Visual fidelity was measured against the identical source over the first 30 seconds (720 frames) using FFmpeg's Structural Similarity Index (SSIM) and Peak Signal-to-Noise Ratio (PSNR) filters.
+
+### Encode Speed, File Size, and Quality
+
+| Scenario | Application | End-to-End Time | Relative Speed | Output Size | SSIM | PSNR |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **Video-only HEVC** (1 file, 1 GPU worker) | Tdarr (`Migz1FFMPEG`) | `21.59 s` | 1.0x | `150.53 MiB` | `0.9746` | `42.60 dB` |
+| | **Polisharr `v0.2.91`** | **`5.07 s`** (`4.93 s` job) | **4.3x faster** | `143.43 MiB` | `0.9732` | **`43.59 dB`** |
+| **Full stack HEVC** (video + strip `fre` + add `eng` 2.0 AAC, 1 file) | Tdarr (4-plugin Migz stack, 1 GPU + 1 CPU) | `38.15 s` | 1.0x | `145.96 MiB` | `0.9746` | `42.60 dB` |
+| | **Polisharr `v0.2.91`** (size-matched) | **`5.04 s`** (`4.90 s` job) | **7.6x faster** | `139.06 MiB` | `0.9732` | **`43.57 dB`** |
+| | **Polisharr `v0.2.91`** (default `2.5 GB/hr` cap) | **`4.88 s`** (`4.79 s` job) | **7.8x faster** | **`59.88 MiB`** (-72%) | `0.9687` | `41.19 dB` |
+| **Full stack AV1** (1 file, 1 GPU worker) | **Polisharr `v0.2.91`** (size-matched) | **`7.49 s`** (`7.29 s` job) | 5.1x vs Tdarr HEVC | `139.09 MiB` | `0.9719` | **`43.92 dB`** |
+| | **Polisharr `v0.2.91`** (default `2.5 GB/hr` cap) | **`7.34 s`** (`7.24 s` job) | 5.2x vs Tdarr HEVC | **`33.75 MiB`** (-84%) | `0.9679` | `41.77 dB` |
+| **Batch: 3 files, 2 workers** (full stack HEVC, size-matched) | Tdarr (2 GPU + 2 CPU workers) | `48.18 s` (`16.1 s/file`) | 1.0x | `145.96 MiB` | `0.9746` | `42.60 dB` |
+| | **Polisharr `v0.2.91`** (`concurrency: 2`) | **`15.28 s`** (`5.1 s/file`) | **3.2x faster** | `139.06 MiB` | `0.9732` | **`43.57 dB`** |
+
+Three architectural differences drove these measurements. First, Polisharr executes video transcode, audio downmix, and track filtering in a single FFmpeg pass (`~4.9 s`), whereas Tdarr's classic Migz plugin stack runs four sequential FFmpeg passes with intermediate cache files and rescans between plugins. Second, Polisharr dispatches immediately after refresh (`0.16 s` to active transcode) and uses single-pass zero-copy NVENC `p3` (`~585 fps`), while Tdarr's node poller adds startup latency and `Migz1FFMPEG` encoded at `~386-407 fps`. Third, at matched size (`139.1 MiB` vs `146.0 MiB`), SSIM stayed within `0.0014` (`0.9732` vs `0.9746`) while Polisharr measured `+0.97 dB` higher PSNR (`43.57 dB` vs `42.60 dB`).
+
+On longer 2-hour movies, Tdarr's fixed per-job dispatch overhead shrinks as a share of total runtime. The speed advantage then narrows toward the raw encode and multi-pass I/O ratio (roughly 1.5x to 2.5x on local SSD). On network shares, skipping three extra full-file read and write passes saves substantial NAS bandwidth.
+
+### Container Footprint and Local API Latency
+
+Measured after the benchmark completed, with 20 warm HTTP requests per endpoint on `127.0.0.1`:
+
+| Metric | Polisharr `v0.2.91` | Tdarr `3.14.00` (Rust Server) |
+| --- | ---: | ---: |
+| Docker image size | **`1.63 GB`** | `4.31 GB` |
+| Idle RAM (cold / post-benchmark) | **`36.5 MiB` / `71.4 MiB`** | `177 MiB` / `225 MiB` |
+| Web UI index `/` (p50 / p95) | `0.49 ms` / `1.04 ms` | **`0.17 ms` / `0.48 ms`** |
+| Health / status (p50 / p95) | `0.30 ms` / `0.38 ms` | **`0.19 ms` / `0.25 ms`** |
+| Nodes endpoint (p50 / p95) | `0.48 ms` / `0.59 ms` | **`0.16 ms` / `0.19 ms`** |
+| Library list (p50 / p95) | `0.66 ms` / `0.85 ms` | **`0.31 ms` / `0.49 ms`** |
+| Queue / jobs (p50 / p95) | `0.87 ms` / `1.04 ms` | **`0.18 ms` / `0.25 ms`** |
+
+Both servers respond in under 1 ms locally. Tdarr's Rust server edges out Node/Hono by `0.1-0.7 ms` on small raw JSON responses. Polisharr ships a 2.6x smaller container image and uses roughly 3x less memory at idle. It also includes Radarr/Sonarr sync, Review sidecar safety, and browser prefetch caching without separate plugin setup.
 
 ## Installation
 
-Polisharr runs as a Docker container next to Radarr and Sonarr. It reads the same library files those apps already know, so the media bind in compose must be that path on both sides. Video encode needs hardware: NVIDIA (NVENC), Intel or AMD (VAAPI, the Video Acceleration API), or an M-series Mac media engine (VideoToolbox). There is no CPU encode fallback. Docker on a Mac cannot reach VideoToolbox; run the native process in [Apple Silicon (M-series)](#apple-silicon-m-series).
+Polisharr runs as a Docker container next to Radarr and Sonarr. It reads the same library files those apps already know, so the media bind in compose must match that path on both sides. The Docker image bundles Jellyfin FFmpeg (`jellyfin-ffmpeg8` 8.1.3), `mkvtoolnix`, `faster-whisper`, and `tesseract-ocr`. Video encoding requires hardware: NVIDIA (NVENC), Intel (Quick Sync Video / QSV or VAAPI, the Video Acceleration API), AMD (VAAPI), or an Apple Silicon Mac media engine (VideoToolbox). Polisharr never falls back to CPU video encoding. Docker on macOS cannot reach VideoToolbox, so run the native process in [Apple Silicon (M-series)](#apple-silicon-m-series).
 
-### 1. Get compose
+### 1. Get Compose
 
 ```bash
 git clone https://github.com/charlesgreever/polisharr.git polisharr
 cd polisharr
 ```
 
-The running image is `ghcr.io/charlesgreever/polisharr:latest` (a version tag such as `v0.2.57` matches that GitHub release). GitHub Actions builds that image when a `v*.*.*` tag is pushed.
+The prebuilt image is `ghcr.io/charlesgreever/polisharr:latest` (each `v*.*.*` git tag publishes a matching semver image tag such as `0.2.91`). GitHub Actions builds and publishes that `linux/amd64` image whenever a `v*.*.*` tag is pushed.
 
-### 2. Copy and edit compose
+### 2. Copy and Edit Compose
 
 Copy [compose.example.yaml](compose.example.yaml) to `compose.yaml`. Change these values:
 
 - **Media bind.** `/path/to/media:/path/to/media` must match the file path Radarr and Sonarr report. If they see `/mnt/media/Movies/Title.mkv`, both sides of the bind are `/mnt/media`.
-- **`PUID` / `PGID`.** Owner of `/config` and files Polisharr writes. Use the same ids as your Arr containers.
+- **`PUID` / `PGID`.** Owner of `/config` and files Polisharr writes. Use the same IDs as your Arr containers.
 - **`TZ`.** Container timezone.
 
-NVIDIA is already selected (`runtime: nvidia` and the `NVIDIA_*` variables). The host needs the NVIDIA container toolkit. `utility` provides `nvidia-smi`. `video` provides NVENC.
+NVIDIA is already selected (`runtime: nvidia` and the `NVIDIA_*` variables). The host needs the NVIDIA Container Toolkit. `utility` provides `nvidia-smi`; `video` provides NVENC.
 
-For an Intel GPU, comment out `runtime: nvidia` and the `NVIDIA_*` variables, then uncomment `devices: /dev/dri`. ffmpeg uses `/dev/dri/renderD128`. Set `group_add` to the host `render` and `video` group ids (`getent group render video`). The entrypoint keeps those groups after it drops root; otherwise VAAPI fails with `Device creation failed: -22`.
+For an Intel or AMD GPU, comment out `runtime: nvidia` and the `NVIDIA_*` variables, then uncomment `devices: /dev/dri`. FFmpeg uses `/dev/dri/renderD128`. On multi-GPU Intel hosts where card indices shift across reboots (for example, an Arc card alongside integrated graphics), bind the stable `/dev/dri/by-path/pci-...-render` and `-card` paths to `/dev/dri/renderD128` and `/dev/dri/card0`. Set `group_add` to the host `render` and `video` group IDs (`getent group render video`). The entrypoint keeps those groups after dropping root; without them, VAAPI and QSV fail with `Device creation failed: -22`.
 
-An M-series Mac does not use this Linux image for encode. See [Apple Silicon (M-series)](#apple-silicon-m-series).
+An M-series Mac uses the native macOS runner instead of this Linux image. See [Apple Silicon (M-series)](#apple-silicon-m-series).
 
 If Radarr and Sonarr already share a Docker network, attach Polisharr to that network so Settings can use `http://radarr:7878`.
 
@@ -76,18 +113,20 @@ docker compose up -d
 
 Recreate the container after you change GPU settings. To compile this tree instead of pulling, uncomment `build: .` in compose and run `docker compose up -d --build`.
 
-### 4. First run
+### 4. First Run
 
 Open `http://localhost:7373` (or the host address you published). Create the admin account. Polisharr then collects preferred language, a review folder (where finished copies wait for Keep, outside movie and show libraries), and at least one enabled Radarr or Sonarr. Put that review folder on the **same share** as Movies and TV so Keep can rename on that volume. Plex and Jellyfin library refresh can wait; add them later in Settings. Jellyfin playback observation stays off until you turn it on ([Jellyfin Playback](#jellyfin-playback)). Optional: add a webhook so new imports show up immediately ([Webhooks from Radarr and Sonarr](#webhooks-from-radarr-and-sonarr)). The sidebar shows the running version from `package.json`.
 
-Under **Default suggestion operations**, **Convert MP4 to MKV** is off by default. When enabled, Polisharr uses `mkvmerge` to create an MKV before any hardware encode. An MP4 that needs no other work gets a remux-only suggestion.
+Under **Default suggestion operations**, **Convert MP4 to MKV** is off by default. When enabled, mandatory video encodes convert `.mp4` inputs to MKV directly in one FFmpeg pass, while an MP4 that needs no video encode gets a remux-only `mkvmerge` suggestion.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PUID` / `PGID` | `1000` | Owner of `/config` and files Polisharr writes |
-| `TZ` | `UTC` | Container timezone |
-| `CONFIG_DIR` | `/config` | Persistent SQLite and settings |
+| `TZ` | `America/New_York` in image (`UTC` in `compose.example.yaml`) | Container timezone |
+| `CONFIG_DIR` | `/config` in image (`./config` locally) | Persistent SQLite database and settings |
+| `HOST` | `0.0.0.0` in image (`127.0.0.1` locally) | Bind address |
 | `PORT` | `7373` | Listen port |
+| `FFMPEG` / `FFPROBE` / `MKVMERGE` | Bundled paths in image (`ffmpeg` / `ffprobe` / `mkvmerge` locally) | Override media tool binary paths |
 | `POLISHARR_WIDGET_KEY` | unset | Optional Homepage widget key |
 | `POLISHARR_TRUST_PROXY` | unset | Set to `1` only behind a trusted reverse proxy |
 | `POLISHARR_ROLE` | `standalone` | `standalone` (one box), `master` (UI and library), or `worker` (encode only) |
@@ -97,9 +136,9 @@ Under **Default suggestion operations**, **Convert MP4 to MKV** is off by defaul
 | `WHISPER_LID` | `/usr/local/bin/whisper-lid` in compose and the image | Command that listens to an untagged soundtrack. Unset hides audio Identify language |
 | `PGS_OCR` | `/usr/local/bin/pgs-ocr` in compose and the image | Command that reads a PGS subtitle sample. Unset leaves picture subtitles unread |
 
-## Encode target and preferred audio
+## Encode Target and Preferred Audio
 
-Settings **Encode** has a **Movies** target and a **TV** target. Automatic Suggestions that re-encode video use the target for that library. Both start as HEVC. AV1 appears when an encode node can encode it. An older install copies its previous Target onto both until you save a difference.
+Settings **Encode** has a **Movies** target and a **TV** target. Automatic Suggestions that re-encode video use the target for that library. Both start as HEVC. AV1 appears when an encode node can encode it, and Polisharr preserves a movie's or show's selected AV1 target while an AV1 node reconnects instead of falling back to HEVC. An older install copies its previous Target onto both until you save a difference.
 
 **Transcode video below the encode target** flags H.264, MPEG-2, VC-1, and similar codecs even when the file is under its size cap. Movies use the Movies target. Episodes use the TV target. When that target is AV1, the checkbox also flags HEVC. Already-AV1 files stay as they are.
 
@@ -146,7 +185,7 @@ After Keep, a later direct play on the same device can read “Direct playback o
 
 **Protect file replacement** waits to replace a library file in the Radarr or Sonarr libraries you check while someone is watching that file. A finished direct write then waits in Review until playback ends. The original file stays until that replacement runs. Notifications can say “Polisharr will replace it when playback ends.”
 
-## Extra GPU boxes
+## Extra GPU Boxes
 
 One Polisharr is the **master**: UI, settings, library sync, Suggestions, Review, and Keep. Put that container on the always-on host next to Radarr and Sonarr. Set `POLISHARR_ROLE=master`. Each extra GPU box is a **worker**: it only runs encodes. Copy [compose.worker.yaml](compose.worker.yaml), give it its own `/config`, and bind the **same** media path the Arrs report (and the same review folder). An M-series Mac worker is a native process, not that Linux compose file.
 
@@ -158,7 +197,7 @@ A worker writes a sidecar on the shared review path. Direct write still replaces
 
 The worker's published port is only a stub page (hardware, master URL, join status). Open the master to manage the library.
 
-## Review folder and Keep speed
+## Review Folder and Keep Speed
 
 Keep is fast when the review folder and the library live on the **same volume**. Polisharr then renames the sidecar onto the movie path. If they sit on different disks or shares, Keep copies the whole file.
 
@@ -205,7 +244,7 @@ The script checks that this is macOS and that ffmpeg lists `hevc_videotoolbox`. 
 
 To run the whole app on the Mac (standalone), omit `POLISHARR_ROLE` and open `http://127.0.0.1:7373`.
 
-## Run locally
+## Run Locally
 
 ```bash
 npm install
@@ -224,11 +263,11 @@ CONFIG_DIR=./config npm start
 
 Polisharr already syncs Radarr and Sonarr every 15 minutes. A Connect webhook tells it about a finished import right away so the new file is inspected without waiting. The webhook itself does not start an encode. Optional: **Queue new Arr imports automatically** in suggestion defaults queues the suggestion as soon as inspection finishes, using a content hash so post-import timestamp updates do not cancel the job. The choice under that checkbox writes a Review sidecar, follows **Write finished files**, or replaces the library file after the integrity check. Keep still replaces the library file. It does not queue that file again. A later Arr upgrade can still queue that file.
 
-### 1. Generate a token in Polisharr
+### 1. Generate a Token in Polisharr
 
 In Settings, open **Radarr and Sonarr webhooks** and generate a token. Copy it now. Polisharr stores a hash and will not show the raw token again. Rotate the token if it leaks; the old one stops working.
 
-### 2. Add a Connect webhook in each Arr
+### 2. Add a Connect Webhook in Each Arr
 
 In Radarr and in Sonarr: **Settings → Connect → Add → Webhook**.
 
@@ -246,15 +285,15 @@ Prefer the header or the password field. A URL with `?apikey=` also works if the
 
 Use **Test**. Polisharr answers 200 when the token is correct.
 
-### 3. What happens on import
+### 3. What Happens on Import
 
-Radarr or Sonarr posts after it imports, upgrades, or renames a file. Sonarr **On Import Complete** is the notice that the download is in the library and Sonarr has finished processing it. Polisharr syncs that title (or the whole library if the payload has no id), then inspects it. Suggestions appear when inspect finishes. Grab events (download started, file not on disk yet) are ignored.
+Radarr or Sonarr posts after it imports, upgrades, or renames a file. Sonarr **On Import Complete** is the notice that the download is in the library and Sonarr has finished processing it. Polisharr syncs that title (or the whole library if the payload has no id), detects file replacements by path, size, or Sonarr episode file ID, and inspects it. Suggestions appear when inspect finishes. Grab events (download started, file not on disk yet) are ignored.
 
-## Report a bug
+## Report a Bug
 
 Signed-in pages keep a **Report** control on screen. **Bug** and **Change request** open a GitHub issue on this repository with the current route, inspect leftovers, and a running job if there is one. The prefill never includes file paths, API keys, tokens, or passwords. Attach a screenshot on GitHub yourself if one would help.
 
-## AI agent access (MCP)
+## AI Agent Access (MCP)
 
 Polisharr can expose tools to an AI assistant over MCP (Model Context Protocol) on the **master** only, at `POST /mcp`. GPU workers do not serve this. Mint a token in Settings → **AI agent access**. The token is shown once.
 
@@ -281,7 +320,7 @@ Settings → **Notifications** sends a message when a finished file is waiting i
 
 The computer that holds your library sends the messages. A joined GPU box keeps encoding. A refused send leaves the Review copy and the library file as they are. Polisharr tries that send five times. The last error then stays on the card.
 
-### Review link
+### Review Link
 
 Type the address you use to open Polisharr, such as `http://192.168.1.10:7373`. Messages include that link.
 

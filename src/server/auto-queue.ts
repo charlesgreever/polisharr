@@ -2,8 +2,10 @@ import type { Store } from "./store.ts";
 import type { JobService } from "./jobs.ts";
 import type { LibraryItem, Settings, Suggestion } from "./types.ts";
 import { isArrSearchOnly } from "./arr-search.ts";
+import { isTrustedRevision, readFileRevision, revisionsMatch } from "./file-revision.ts";
+import type { ReinspectionResult } from "./inspection-runner.ts";
 
-// The NAS commits a new file's modification time about a second after Radarr or Sonarr closes the import. Queueing in that second snapshots the earlier time, and replacement refuses the finished copy.
+// The NAS can update the modification time after Polisharr first inspects an import.
 export const NEW_IMPORT_QUEUE_DELAY_MS = 5 * 60 * 1000;
 
 type ImportQueueInput = {
@@ -41,12 +43,16 @@ function importQueueEligible(input: ImportQueueInput): boolean {
 export function createImportScheduler(options: {
   store: Store;
   jobs: Pick<JobService, "enqueue">;
+  inspectOne: (itemId: string) => Promise<ReinspectionResult>;
   isWorker: boolean;
   gateOptimize: () => string | null;
   delayMs?: number;
 }) {
   const { store, jobs, isWorker, gateOptimize, delayMs } = options;
   const importQueueTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const inspections = new Map<string, Promise<ReinspectionResult>>();
+  const waitingForInspection = new Set<string>();
+  let stopped = false;
 
   function clearImportQueueTimer(itemId: string): void {
     const timer = importQueueTimers.get(itemId);
@@ -56,28 +62,12 @@ export function createImportScheduler(options: {
   }
 
   function stopImportQueues(): void {
+    stopped = true;
+    waitingForInspection.clear();
     for (const itemId of importQueueTimers.keys()) clearImportQueueTimer(itemId);
   }
 
-  function scheduleAutomaticImport(itemId: string): void {
-    if (isWorker) return;
-    clearImportQueueTimer(itemId);
-    const item = store.getItem(itemId);
-    const suggestion = store.openSuggestionForItem(itemId) ?? null;
-    const settings = store.getSettings();
-    const wait = item
-      ? msUntilNewImportQueue({ settings, item, suggestion, now: Date.now(), delayMs })
-      : null;
-    if (wait === null || !item || !suggestion || gateOptimize() || !store.getInstance(item.instanceId)?.enabled) {
-      store.deleteImportQueueWait(itemId);
-      return;
-    }
-    if (wait === 0) {
-      const mode = settings.queueNewImportWriteMode;
-      jobs.enqueue(itemId, suggestion, mode === "follow" ? { runNow: false } : { writeMode: mode, runNow: false });
-      store.deleteImportQueueWait(itemId);
-      return;
-    }
+  function startImportTimer(itemId: string, wait: number): void {
     store.saveImportQueueWait(itemId, Date.now() + wait);
     const timer = setTimeout(() => {
       importQueueTimers.delete(itemId);
@@ -91,6 +81,80 @@ export function createImportScheduler(options: {
     }, wait);
     timer.unref?.();
     importQueueTimers.set(itemId, timer);
+  }
+
+  function importFileState(item: LibraryItem): "ready" | "changed" | "blocked" {
+    if (store.activeJobForPath(item.path, item.instanceId) || store.pendingReviewForPath(item.path, item.instanceId)) return "blocked";
+    if (store.fileErrorReason(item.path)) return "blocked";
+    const current = readFileRevision(item.path);
+    if (!isTrustedRevision(current)) {
+      store.setFileError(item.path, item.id, "Polisharr could not read the file details. Check that the file exists and the folder is readable.");
+      return "blocked";
+    }
+    if (current.sizeBytes !== item.sizeBytes) return "blocked";
+    return revisionsMatch(store.getInspection(item.id)?.inspectedRevision, current) ? "ready" : "changed";
+  }
+
+  function skipImport(item: LibraryItem): void {
+    if (store.fileErrorReason(item.path)) store.saveSuggestion(item.id, null);
+    store.deleteImportQueueWait(item.id);
+  }
+
+  function finishInspection(key: string): void {
+    inspections.delete(key);
+    if (stopped || !waitingForInspection.size) return;
+    const limit = store.getSettings().inspectConcurrency;
+    for (const id of waitingForInspection) {
+      if (inspections.size >= limit) break;
+      scheduleAutomaticImport(id);
+    }
+  }
+
+  async function refreshImport(item: LibraryItem, limit: number): Promise<void> {
+    const key = JSON.stringify([item.instanceId, item.path, item.sizeBytes]);
+    let inspection = inspections.get(key);
+    if (!inspection) {
+      if (inspections.size >= limit) {
+        waitingForInspection.add(item.id);
+        return;
+      }
+      inspection = options.inspectOne(item.id).finally(() => finishInspection(key));
+      inspections.set(key, inspection);
+    }
+    const result = await inspection;
+    if (stopped || !store.fileStillCurrent(item)) return;
+    if (!result.ok) return skipImport(item);
+    // Reload the suggestion and settings, but stop if the file changed again during the check.
+    scheduleAutomaticImport(item.id, false);
+  }
+
+  function scheduleAutomaticImport(itemId: string, allowRefresh = true): void {
+    if (isWorker || stopped) return;
+    waitingForInspection.delete(itemId);
+    clearImportQueueTimer(itemId);
+    const item = store.getItem(itemId);
+    const suggestion = store.openSuggestionForItem(itemId) ?? null;
+    const settings = store.getSettings();
+    const wait = item
+      ? msUntilNewImportQueue({ settings, item, suggestion, now: Date.now(), delayMs })
+      : null;
+    if (wait === null || !item || !suggestion || gateOptimize() || !store.getInstance(item.instanceId)?.enabled) {
+      store.deleteImportQueueWait(itemId);
+      return;
+    }
+    if (wait > 0) return startImportTimer(itemId, wait);
+
+    const state = importFileState(item);
+    if (state === "changed" && allowRefresh) {
+      void refreshImport(item, settings.inspectConcurrency).catch((error: unknown) => {
+        if (!stopped) console.error("Polisharr could not check the imported file before queueing it.", error);
+      });
+      return;
+    }
+    if (state !== "ready") return skipImport(item);
+    const mode = settings.queueNewImportWriteMode;
+    jobs.enqueue(itemId, suggestion, mode === "follow" ? { runNow: false } : { writeMode: mode, runNow: false });
+    store.deleteImportQueueWait(itemId);
   }
 
   function resumeImportQueueWaits(): void {

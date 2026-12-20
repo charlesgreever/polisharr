@@ -209,7 +209,7 @@ export function createApp(opts: AppOptions) {
     listIso: opts.listIso,
   };
   const inspections = createInspectionRunner({ ...inspectionOptions, recomputeSuggestion: afterInspect });
-  // Manual checks update the report without starting the automatic import workflow.
+  // Rechecks rebuild suggestions without starting another import timer.
   const rechecks = createInspectionRunner({
     ...inspectionOptions,
     recomputeSuggestion: (id) => recomputeSuggestion(id, suggestionContext(), false),
@@ -316,7 +316,7 @@ export function createApp(opts: AppOptions) {
   jobs.attachPreviews(previews);
   const isWorker = opts.env.role === "worker";
   const { scheduleAutomaticImport, stopImportQueues, resumeImportQueueWaits } = createImportScheduler({
-    store, jobs, isWorker, gateOptimize, delayMs: opts.importQueueDelayMs,
+    store, jobs, inspectOne: rechecks.inspectOne, isWorker, gateOptimize, delayMs: opts.importQueueDelayMs,
   });
   if (!isWorker) {
     jobs.start();

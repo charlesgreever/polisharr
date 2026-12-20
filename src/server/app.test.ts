@@ -1,9 +1,9 @@
 import { cookie } from "./fixtures/http.ts";
-import { mkdirSync, mkdtempSync, readFileSync, truncateSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createApp } from "./app.ts";
+import { createApp, type AppOptions } from "./app.ts";
 import { loadEnv } from "./env.ts";
 import { parseFfprobe } from "./inspect.ts";
 import { isoListedFfmpeg } from "./fixtures/index.ts";
@@ -96,7 +96,7 @@ function mountTestMovie(ctx: Awaited<ReturnType<typeof setup>>): void {
   ctx.movie.movieFile.path = path;
 }
 
-async function setup(options: { importQueueDelayMs?: number; readable?: (path: string) => Promise<boolean> } = {}) {
+async function setup(options: Pick<AppOptions, "importQueueDelayMs" | "readable" | "optimizer" | "probe"> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "opt-"));
   const env = loadEnv({ CONFIG_DIR: dir, PORT: "7373" });
   let probeCalls = 0;
@@ -114,8 +114,9 @@ async function setup(options: { importQueueDelayMs?: number; readable?: (path: s
     importQueueDelayMs: options.importQueueDelayMs,
     hardware: async () => hw,
     readable: options.readable ?? (async () => true),
-    probe: async () => {
+    probe: async (path, size) => {
       probeCalls += 1;
+      if (options.probe) return options.probe(path, size);
       return {
         format: { duration: "3600" },
         streams: [
@@ -131,7 +132,7 @@ async function setup(options: { importQueueDelayMs?: number; readable?: (path: s
       if (String(url).includes("system/status")) return new Response(JSON.stringify({ appName: "Radarr", version: "5" }));
       return new Response("{}", { status: 404 });
     }) as typeof fetch,
-    optimizer: async (req) => ({
+    optimizer: options.optimizer ?? (async (req) => ({
       sidecarPath: join(dir, "sidecar.mkv"),
       output: {
         ...req.report,
@@ -139,7 +140,7 @@ async function setup(options: { importQueueDelayMs?: number; readable?: (path: s
         sizeBytes: 3_000_000_000,
         sizePerHourGb: 3,
       },
-    }),
+    })),
   });
   return { app: created, store: created.store, dir, movie, probeCalls: () => probeCalls };
 }
@@ -178,6 +179,42 @@ async function importQueueReady(ctx: Awaited<ReturnType<typeof setup>>): Promise
 
 function importQueueClock(): void {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+}
+
+async function startMovieImport(ctx: Awaited<ReturnType<typeof setup>>) {
+  mountTestMovie(ctx);
+  const headers = await importQueueReady(ctx);
+  importQueueClock();
+  await ctx.app.app.request("/api/library/refresh", { method: "POST", headers });
+  await ctx.app.inspectPending();
+  return headers;
+}
+
+function importWithAudio(index: number, channels: number) {
+  return {
+    format: { duration: "1200" },
+    streams: [
+      { codec_type: "video", codec_name: "h264", width: 1920, height: 1080 },
+      { codec_type: "audio", codec_name: "eac3", channels, tags: { language: "eng" }, index },
+    ],
+  };
+}
+
+async function importEpisodes(ctx: Awaited<ReturnType<typeof setup>>, episodeFiles: string[]) {
+  const headers = await importQueueReady(ctx);
+  importQueueClock();
+  const instanceId = ctx.store.upsertInstance({ kind: "sonarr", name: "TV", url: "http://sonarr", enabled: true });
+  for (const path of new Set(episodeFiles)) writeFileSync(path, "MEDIA");
+  for (const [index, path] of episodeFiles.entries()) {
+    const episode = index + 4;
+    ctx.store.upsertItem({
+      id: `episode-${episode}`, instanceId, arrId: episode, arrSeriesId: 1, arrEpisodeFileId: episodeFiles.indexOf(path) + 1,
+      type: "episode", title: "Show", showTitle: "Show", season: 18, episode, episodeTitle: `Part ${episode}`,
+      path, sizeBytes: 5, quality: "HD", resolution: "1080", profile: "HD", tags: [], posterRemoteUrl: null, sizeExempt: false,
+    });
+  }
+  await ctx.app.inspectPending();
+  return headers;
 }
 
 describe("public HTTP behavior", () => {
@@ -1149,6 +1186,7 @@ describe("public HTTP behavior", () => {
 
   it("queues an automatic import as a locked direct write when that choice overrides sidecar", async () => {
     const ctx = await setup({ importQueueDelayMs: 0 });
+    mountTestMovie(ctx);
     apps.push(ctx);
     const setupRes = await ctx.app.app.request("/api/auth/setup", { method: "POST", body: JSON.stringify({ username: "ada", password: "secret12" }) });
     const headers = { cookie: cookie(setupRes), "content-type": "application/json" };
@@ -1289,10 +1327,7 @@ describe("public HTTP behavior", () => {
   it("keeps a delayed import out of Queue after the last library connection is disabled", async () => {
     const ctx = await setup();
     apps.push(ctx);
-    const headers = await importQueueReady(ctx);
-    importQueueClock();
-    await ctx.app.app.request("/api/library/refresh", { method: "POST", headers });
-    await ctx.app.inspectPending();
+    const headers = await startMovieImport(ctx);
     expect(await queuedItemIds(ctx, headers)).toEqual([]);
     const { id, kind, name, url } = ctx.store.listInstances()[0]!;
     const disabled = await ctx.app.app.request("/api/integrations", {
@@ -1308,26 +1343,148 @@ describe("public HTTP behavior", () => {
   it("waits five minutes after a new import before queueing it", async () => {
     const ctx = await setup();
     apps.push(ctx);
-    const headers = await importQueueReady(ctx);
-    importQueueClock();
-    await ctx.app.app.request("/api/library/refresh", { method: "POST", headers });
-    await ctx.app.inspectPending();
+    await startMovieImport(ctx);
     expect(ctx.store.listJobs()).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(FIVE_MINUTES_MS - 1_000);
     expect(ctx.store.listJobs()).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(ctx.store.listJobs()).toHaveLength(1);
+    expect(ctx.probeCalls()).toBe(1);
+  });
+
+  it("finishes an automatic encode when the file timestamp settles during the five-minute wait", async () => {
+    const ctx = await setup({
+      optimizer: async ({ reviewDir, report }) => {
+        mkdirSync(reviewDir, { recursive: true });
+        const sizeBytes = 3_000_000_000;
+        return {
+          sidecarPath: sparseMovie(join(reviewDir, "finished.mkv"), sizeBytes),
+          output: { ...report, videoCodec: "hevc", sizeBytes, sizePerHourGb: sizeBytes / 1024 ** 3 },
+        };
+      },
+    });
+    apps.push(ctx);
+    const headers = await startMovieImport(ctx);
+    await vi.advanceTimersByTimeAsync(1_000);
+    utimesSync(ctx.movie.path, new Date(), new Date());
+    await vi.advanceTimersByTimeAsync(FIVE_MINUTES_MS - 1_001);
+    expect(await queuedItemIds(ctx, headers)).toEqual([]);
+    await ctx.app.app.request(`/api/nodes/${ctx.store.localNodeId()}`, {
+      method: "PUT", headers, body: JSON.stringify({ enabled: true }),
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.waitFor(() => expect(ctx.store.listJobs()[0]?.status).toMatch(/succeeded|failed/));
+    expect(ctx.store.listJobs()).toMatchObject([{ status: "succeeded", error: null }]);
+  });
+
+  it("checks a changed shared episode file once and queues one plan using its new audio track", async () => {
+    let audioIndex = 1;
+    const ctx = await setup({
+      probe: async () => {
+        if (audioIndex === 3) await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+        return importWithAudio(audioIndex, 6);
+      },
+    });
+    apps.push(ctx);
+    const path = join(ctx.dir, "S18E04-E05.mkv");
+    const headers = await importEpisodes(ctx, [path, path]);
+    audioIndex = 3;
+    utimesSync(path, 100, 100);
+    await vi.advanceTimersByTimeAsync(FIVE_MINUTES_MS);
+    expect(await queuedItemIds(ctx, headers)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(ctx.store.listJobs()).toMatchObject([{ plan: { audio: [{ op: "keep", index: 3 }, { op: "add_downmix", index: 3 }] } }]);
+    expect(ctx.probeCalls()).toBe(2);
+  });
+
+  it("limits simultaneous rechecks when several import timers expire together", async () => {
+    let slow = false;
+    const ctx = await setup({
+      probe: async () => {
+        if (slow) await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+        return importWithAudio(1, 6);
+      },
+    });
+    apps.push(ctx);
+    const files = ["E04.mkv", "E05.mkv"].map((name) => join(ctx.dir, name));
+    const headers = await importEpisodes(ctx, files);
+    slow = true;
+    for (const path of files) utimesSync(path, 100, 100);
+    await vi.advanceTimersByTimeAsync(FIVE_MINUTES_MS + 1_000);
+    expect(await queuedItemIds(ctx, headers)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await queuedItemIds(ctx, headers)).toHaveLength(2);
+  });
+
+  it("leaves a manually queued plan alone when the automatic import timer expires", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await startMovieImport(ctx);
+    const queued = await ctx.app.app.request("/api/suggestions/queue-filtered", {
+      method: "POST", headers, body: JSON.stringify({ filters: {} }),
+    });
+    expect(await queued.json()).toMatchObject({ queued: 1 });
+    const [manual] = ctx.store.listJobs();
+    utimesSync(ctx.movie.path, 100, 100);
+    await vi.advanceTimersByTimeAsync(FIVE_MINUTES_MS);
+    expect(ctx.store.listJobs()).toMatchObject([{ id: manual.id, plan: manual.plan }]);
+    expect(ctx.probeCalls()).toBe(1);
+  });
+
+  it("reports a failed import recheck and leaves the file out of Queue", async () => {
+    let readable = true;
+    const ctx = await setup({ readable: async () => readable });
+    apps.push(ctx);
+    ctx.movie.movieFile.size = 5;
+    const headers = await startMovieImport(ctx);
+    writeFileSync(ctx.movie.path, "MEDIA");
+    utimesSync(ctx.movie.path, 100, 100);
+    readable = false;
+    await vi.advanceTimersByTimeAsync(FIVE_MINUTES_MS);
+    const errors = await ctx.app.app.request("/api/errors", { headers });
+    expect(await errors.json()).toMatchObject({ items: [{ path: ctx.movie.path, reason: expect.stringContaining("not readable") }] });
+    expect(ctx.store.listSuggestions()).toEqual([]);
+    expect(await queuedItemIds(ctx, headers)).toEqual([]);
+    expect(readFileSync(ctx.movie.path, "utf8")).toBe("MEDIA");
+  });
+
+  it("lists a missing import in Errors when the file disappears during the wait", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await startMovieImport(ctx);
+    renameSync(ctx.movie.path, join(ctx.dir, "moved.mkv"));
+    await vi.advanceTimersByTimeAsync(FIVE_MINUTES_MS);
+    const errors = await ctx.app.app.request("/api/errors", { headers });
+    expect(await errors.json()).toMatchObject({ items: [{ path: ctx.movie.path, reason: expect.stringContaining("file exists") }] });
+    expect(ctx.store.listSuggestions()).toEqual([]);
+    expect(await queuedItemIds(ctx, headers)).toEqual([]);
+  });
+
+  it("drops the automatic suggestion when a replacement already has stereo audio", async () => {
+    let channels = 6;
+    const ctx = await setup({ probe: async () => importWithAudio(1, channels) });
+    apps.push(ctx);
+    ctx.movie.movieFile.size = 5;
+    const headers = await startMovieImport(ctx);
+    expect(ctx.store.listSuggestions()).toMatchObject([{ actions: ["add_stereo"] }]);
+    const replacement = join(ctx.dir, "replacement.mkv");
+    writeFileSync(replacement, "NEWER");
+    channels = 2;
+    renameSync(replacement, ctx.movie.path);
+    await vi.advanceTimersByTimeAsync(FIVE_MINUTES_MS);
+    expect(ctx.store.listSuggestions()).toEqual([]);
+    expect(await queuedItemIds(ctx, headers)).toEqual([]);
+    expect(readFileSync(ctx.movie.path, "utf8")).toBe("NEWER");
   });
 
   it("starts the five minutes again when the imported file path changes", async () => {
     const ctx = await setup();
     apps.push(ctx);
-    const headers = await importQueueReady(ctx);
-    importQueueClock();
-    await ctx.app.app.request("/api/library/refresh", { method: "POST", headers });
-    await ctx.app.inspectPending();
+    const headers = await startMovieImport(ctx);
     await vi.advanceTimersByTimeAsync(60_000);
-    ctx.movie.path = "/mnt/nas/movies/underdog-renamed.mkv";
+    const renamed = join(ctx.dir, "movies", "renamed.mkv");
+    renameSync(ctx.movie.path, renamed);
+    ctx.movie.path = renamed;
     ctx.movie.movieFile = { ...ctx.movie.movieFile, path: ctx.movie.path };
     await ctx.app.app.request("/api/library/refresh", { method: "POST", headers });
     await ctx.app.inspectPending();
@@ -1335,17 +1492,31 @@ describe("public HTTP behavior", () => {
     expect(ctx.store.listJobs()).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(1_000);
     const item = ctx.store.listItems("movie")[0];
-    expect(item?.path).toBe("/mnt/nas/movies/underdog-renamed.mkv");
+    expect(item?.path).toBe(renamed);
     expect(ctx.store.listJobs()).toEqual([expect.objectContaining({ itemId: item?.id })]);
+  });
+
+  it("waits another five minutes after the library catches up with a size change", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    const headers = await startMovieImport(ctx);
+    const size = ctx.movie.movieFile.size + 1_000;
+    truncateSync(ctx.movie.path, size);
+    await vi.advanceTimersByTimeAsync(FIVE_MINUTES_MS);
+    expect(await queuedItemIds(ctx, headers)).toEqual([]);
+    ctx.movie.movieFile.size = size;
+    await ctx.app.app.request("/api/library/refresh", { method: "POST", headers });
+    await ctx.app.inspectPending();
+    await vi.advanceTimersByTimeAsync(FIVE_MINUTES_MS - 1);
+    expect(await queuedItemIds(ctx, headers)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await queuedItemIds(ctx, headers)).toHaveLength(1);
   });
 
   it("queues a waited import after restart once the five minutes have passed", async () => {
     const ctx = await setup();
     apps.push(ctx);
-    const headers = await importQueueReady(ctx);
-    importQueueClock();
-    await ctx.app.app.request("/api/library/refresh", { method: "POST", headers });
-    await ctx.app.inspectPending();
+    await startMovieImport(ctx);
     expect(ctx.store.listJobs()).toHaveLength(0);
     expect(ctx.store.listImportQueueWaits()).toHaveLength(1);
     ctx.app.stopImportQueues();

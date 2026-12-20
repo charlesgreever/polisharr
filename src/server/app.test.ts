@@ -234,6 +234,54 @@ describe("public HTTP behavior", () => {
     vi.useRealTimers();
   });
 
+  it("queues automatic AV1 imports until a compatible worker connects", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    ctx.store.saveSettings({
+      ...ctx.store.getSettings(), tvVideoTarget: "av1",
+      suggestionDefaults: { ...ctx.store.getSettings().suggestionDefaults, transcodeBelowHevc: true },
+    });
+    const path = join(ctx.dir, "episode.mkv");
+    const headers = await importEpisodes(ctx, [path]);
+    await vi.advanceTimersByTimeAsync(FIVE_MINUTES_MS + 10);
+    const list = async () => (await ctx.app.app.request("/api/jobs", { headers })).json();
+    expect((await list()).items).toMatchObject([{
+      status: "queued", waitingForNode: true, waitingReason: "av1",
+      plan: { video: { codec: "av1" } },
+    }]);
+    const localId = ctx.store.localNodeId();
+    await ctx.app.app.request(`/api/nodes/${localId}`, { method: "PUT", headers, body: JSON.stringify({ enabled: true }) });
+    expect((await list()).items).toMatchObject([{ status: "queued", waitingReason: "av1" }]);
+    expect(readFileSync(path, "utf8")).toBe("MEDIA");
+  });
+
+  it("checks the current series codec before assigning a waiting import to a worker", async () => {
+    const ctx = await setup();
+    apps.push(ctx);
+    ctx.store.saveSettings({
+      ...ctx.store.getSettings(), defaultEncodeNodeId: "any",
+      suggestionDefaults: { ...ctx.store.getSettings().suggestionDefaults, transcodeBelowHevc: true },
+    });
+    await importEpisodes(ctx, [join(ctx.dir, "episode.mkv")]);
+    await vi.advanceTimersByTimeAsync(FIVE_MINUTES_MS + 10);
+    const [queued] = ctx.store.listJobs(["queued"]);
+    expect(queued).toMatchObject({ assignedNodeId: null, plan: { video: { codec: "hevc" } } });
+    const item = ctx.store.getItem(queued!.itemId)!;
+    ctx.store.setSeriesVideoTarget(item.instanceId, 1, "av1");
+    const register = (id: string, av1: boolean, lastSeen = Date.now()) => ctx.store.upsertNode({
+      id, name: id, role: "worker", lastSeen, concurrency: 1, enabled: true, version: "1", currentJobId: null,
+      hardware: { backend: "cuda", cuda: true, vaapi: false, av1, reason: null },
+    });
+    register("older", false);
+    expect(ctx.app.jobs.claimForNode("older", 1)).toEqual([]);
+    register("gpu", true, Date.now() - NODE_STALE_MS - 1);
+    expect(ctx.app.jobs.claimForNode("gpu", 1)).toEqual([]);
+    register("gpu", true);
+    expect(ctx.app.jobs.claimForNode("gpu", 1)).toMatchObject([{
+      id: queued!.id, target: "av1", plan: { video: { codec: "av1" } },
+    }]);
+  });
+
   it("checks the stored path on request and keeps an unresolved error until the file passes", async () => {
     const path = "/movies/film.mkv";
     let readable = false;
@@ -2717,7 +2765,7 @@ describe("public HTTP behavior", () => {
     expect(suggestions.items[0]?.reasons?.some((reason) => reason.includes("HEVC") && reason.includes("AV1"))).toBe(true);
   });
 
-  it("suggests AV1 for already-inspected HEVC once the GPU lists an AV1 encoder", async () => {
+  it("keeps AV1 while the GPU starts and clears the waiting message when it connects", async () => {
     const dir = mkdtempSync(join(tmpdir(), "opt-"));
     const env = loadEnv({ CONFIG_DIR: dir, PORT: "7373" });
     let releaseHardware: ((hw: HardwareInfo) => void) | undefined;
@@ -2781,15 +2829,17 @@ describe("public HTTP behavior", () => {
     });
     await created.app.request("/api/library/refresh", { method: "POST", headers });
     await created.inspectPending();
-    expect(((await (await created.app.request("/api/suggestions", { headers })).json()) as { items: unknown[] }).items).toHaveLength(0);
+    const waiting = await (await created.app.request("/api/suggestions", { headers })).json();
+    expect(waiting.items).toMatchObject([{ after: { codec: "AV1" }, warning: expect.stringContaining("Waiting for an AV1 encoder") }]);
+    const filtered = await created.app.request("/api/suggestions?hardwareWarning=true", { headers });
+    expect(await filtered.json()).toMatchObject({ total: 1 });
 
     releaseHardware?.({ backend: "cuda", cuda: true, vaapi: false, av1: true, reason: null });
     await vi.waitFor(async () => {
       const suggestions = (await (await created.app.request("/api/suggestions", { headers })).json()) as {
         items: Array<{ after?: { codec?: string } }>;
       };
-      expect(suggestions.items).toHaveLength(1);
-      expect(suggestions.items[0]?.after?.codec).toBe("AV1");
+      expect(suggestions.items).toMatchObject([{ after: { codec: "AV1" }, warning: null }]);
     });
   });
 
@@ -4456,6 +4506,12 @@ describe("public HTTP behavior", () => {
       body: JSON.stringify({ nodeId: "intel" }),
     });
     expect(created.store.getJob(ok.id)?.assignedNodeId).toBe("5090");
+    await created.app.request("/api/nodes/5090", {
+      method: "PUT", headers, body: JSON.stringify({ enabled: true }),
+    });
+    expect(created.jobs.claimForNode("5090", 1)).toMatchObject([{
+      id: ok.id, plan: { origin: "custom", video: { codec: "av1" } },
+    }]);
   });
 
   it("clears the hardware-unavailable warning when a GPU worker heartbeats after a bounce", async () => {
@@ -4531,6 +4587,24 @@ describe("public HTTP behavior", () => {
     expect(beat.status).toBe(200);
     expect(created.store.openSuggestionForItem(itemId)?.warning ?? "").not.toMatch(/Hardware encode is unavailable/);
     expect(created.store.getJob("job-stale-hw")?.warning ?? "").not.toMatch(/Hardware encode is unavailable/);
+
+    const enable = (enabled: boolean) => created.app.request("/api/nodes/5090", {
+      method: "PUT", headers, body: JSON.stringify({ enabled }),
+    });
+    const warning = () => created.store.openSuggestionForItem(itemId)?.warning;
+    await enable(false);
+    expect(warning()).toMatch(/Hardware encode is unavailable/);
+    await enable(true);
+    expect(warning()).toBeNull();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + NODE_STALE_MS + 1);
+    await created.app.request("/api/nodes", { headers });
+    expect(warning()).toMatch(/Hardware encode is unavailable/);
+    await created.app.request("/api/cluster/heartbeat", {
+      method: "POST", headers: { Authorization: "Bearer cluster-secret" },
+      body: JSON.stringify({ nodeId: "5090", hardware: cuda, concurrency: 1, currentJobId: null }),
+    });
+    expect(warning()).toBeNull();
   });
 
   it("does not accept cluster hello on standalone", async () => {

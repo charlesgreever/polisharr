@@ -87,6 +87,7 @@ describe("cluster node identity", () => {
     expect(nodeCanEncode(av1Node, "av1")).toBe(true);
     expect(nodeCanEncode(none, "hevc")).toBe(false);
     expect(nodeCanEncode(none, "copy")).toBe(true);
+    expect(clusterHasAv1([{ ...none, lastSeen: 1, hardware: { ...none.hardware, av1: true } }], 1)).toBe(false);
     expect(clusterHasAv1([{ ...av1Node, lastSeen: 1, enabled: true }], 1)).toBe(true);
     expect(clusterHasAv1([{ ...av1Node, lastSeen: 1, enabled: true }], 1 + NODE_STALE_MS + 1)).toBe(false);
   });

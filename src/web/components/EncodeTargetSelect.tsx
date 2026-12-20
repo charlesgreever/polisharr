@@ -21,7 +21,7 @@ export function EncodeTargetSelect({
   compact?: boolean;
   onChange: (value: "hevc" | "av1" | null) => void;
 }) {
-  const houseLabel = houseTarget === "av1" && av1Available ? "AV1" : "HEVC";
+  const houseLabel = houseTarget === "av1" ? "AV1" : "HEVC";
   return (
     <label className="block min-w-[10rem] text-sm">
       {showLabel ? (

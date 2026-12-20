@@ -43,7 +43,7 @@ describe("encode node picker", () => {
       online: false,
       hardware: { backend: "none", cuda: false, vaapi: false, av1: false, reason: null },
     })).toBe("MacBook Pro (offline, no encoder)");
-    expect(bulkEncodeNeed(["hevc", "av1"])).toBe("hevc");
+    expect(bulkEncodeNeed(["HEVC", "AV1"])).toBe("av1");
     expect(bulkEncodeNeed(["av1", "av1"])).toBe("av1");
     expect(bulkEncodeNeed([])).toBe("hevc");
   });

@@ -16,6 +16,13 @@ describe("encode target select", () => {
     expect(html).toContain("AV1");
   });
 
+  it("keeps the house AV1 label while the encoder is offline", () => {
+    const html = renderToStaticMarkup(createElement(EncodeTargetSelect, {
+      value: null, houseTarget: "av1", av1Available: false, onChange: () => undefined,
+    }));
+    expect(html).toContain("House default (AV1)");
+  });
+
   it("keeps a saved AV1 choice visible when the GPU no longer lists AV1", () => {
     const html = renderToStaticMarkup(createElement(EncodeTargetSelect, {
       value: "av1",

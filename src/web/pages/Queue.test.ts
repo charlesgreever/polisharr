@@ -61,6 +61,7 @@ describe("Queue sections", () => {
 
 describe("Queue details", () => {
   it("shows a paused job or schedule hold before a temporary node delay", () => {
+    expect(queueWaitingStatus({ status: "queued", waitingReason: "av1" })).toBe("Waiting for an AV1 encoder");
     const busy = { waitingForNode: true, waitingReason: "busy" as const, assignedNodeName: "Media server" };
     expect(queueWaitingStatus({ ...busy, status: "paused" })).toBe("Paused");
     expect(queueWaitingStatus({ ...busy, status: "held" })).toBe("Waiting for off-peak hours");

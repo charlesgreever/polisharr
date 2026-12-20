@@ -10,8 +10,8 @@ export function encodeNeedFromPlan(plan: { video?: { kind?: string; codec?: stri
 }
 
 export function encodeNeedFromAfterCodec(codec: string | null | undefined): EncodeNeed {
-  if (codec === "av1") return "av1";
-  if (codec === "hevc") return "hevc";
+  if (codec?.toLowerCase() === "av1") return "av1";
+  if (codec?.toLowerCase() === "hevc") return "hevc";
   return "copy";
 }
 
@@ -29,7 +29,7 @@ export function capableEncodeNodes(nodes: ClusterNode[], need: EncodeNeed): Clus
 export function bulkEncodeNeed(codecs: Array<string | null | undefined>): EncodeNeed {
   if (codecs.length === 0) return "hevc";
   const needs = codecs.map(encodeNeedFromAfterCodec);
-  if (needs.every((need) => need === "av1")) return "av1";
+  if (needs.includes("av1")) return "av1";
   if (needs.every((need) => need === "copy")) return "copy";
   return "hevc";
 }

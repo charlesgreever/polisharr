@@ -41,11 +41,12 @@ import {
   type ExecutablePlan,
   type LibraryItem,
   type ReplacementOrigin,
+  type VideoTarget,
   type WriteMode,
 } from "./types.ts";
 import { isoInspectionLooksStale, normalizeInspection } from "./inspect.ts";
 import { refreshAndRenameArr } from "./arr.ts";
-import { encodeNeedFromPlan, isAnyOpenNode, LEASE_MS, nodeCanEncode, pickOpenEncodeNode, type RemoteJobDocument } from "./cluster.ts";
+import { encodeNeedFromPlan, isAnyOpenNode, LEASE_MS, nodeCanEncode, nodeIsOnline, pickOpenEncodeNode, type RemoteJobDocument } from "./cluster.ts";
 import type { PreviewCoordinator } from "./review-previews.ts";
 import { encodeApiLabel } from "./hardware.ts";
 import { placeMethodSentence, removeUnfinishedCopy } from "./fs-copy.ts";
@@ -64,6 +65,15 @@ import {
   readFileRevision,
   revisionsMatch,
 } from "./file-revision.ts";
+
+function suggestedCodec(plan: ExecutablePlan, codec: VideoTarget): ExecutablePlan {
+  if (plan.origin !== "bulk" || plan.video.kind !== "size" || plan.video.codec === codec) return plan;
+  return {
+    ...plan,
+    video: { ...plan.video, codec, mustEncode: true },
+    reasons: plan.reasons.map((reason) => reason.replace(/Re-encode to (HEVC|AV1)/, `Re-encode to ${codec.toUpperCase()}`)),
+  };
+}
 
 export type EnqueueOptions = {
   runNow?: boolean;
@@ -199,12 +209,15 @@ export class JobService {
     const options = typeof runNowOrOpts === "boolean" ? { runNow: runNowOrOpts } : runNowOrOpts;
     const id = randomUUID();
     const locked = options.writeMode !== undefined;
-    const writeMode = options.writeMode ?? this.opts.store.getSettings().writeMode;
-    const plan = { ...planFromSuggestion(suggestion, writeMode), writeModeLocked: locked };
-    const assignedNodeId = this.pinLeastLoadedNode(plan, this.assignedNodeId(options.assignedNodeId));
+    const settings = this.opts.store.getSettings();
+    const writeMode = options.writeMode ?? settings.writeMode;
+    const target = this.opts.store.videoTargetForItem(item) ?? houseVideoTarget(settings, item.type);
+    const plan = suggestedCodec({ ...planFromSuggestion(suggestion, writeMode), writeModeLocked: locked }, target);
+    let assignedNodeId = this.pinLeastLoadedNode(plan, this.assignedNodeId(options.assignedNodeId));
     if (assignedNodeId) {
       const incapable = this.rejectIncapableNode(assignedNodeId, plan);
-      if (incapable) return incapable;
+      if (incapable && options.assignedNodeId) return incapable;
+      if (incapable) assignedNodeId = this.pinLeastLoadedNode(plan, null);
     }
     this.opts.store.insertJob({
       id,
@@ -314,7 +327,7 @@ export class JobService {
     }
     const node = this.opts.store.getNode(nodeId);
     if (!node) return { error: "That encode node is not registered.", status: 400 };
-    const plan = isExecutablePlan(job.plan) ? resolvePlan(job.plan, job.writeMode) : planFromSuggestion(job.plan, job.writeMode);
+    const plan = this.refreshQueuedCodec(job);
     const incapable = this.rejectIncapableNode(nodeId, plan);
     if (incapable) return incapable;
     this.opts.store.setJobAssignedNode(id, nodeId);
@@ -327,7 +340,7 @@ export class JobService {
     if (job.status === "running" || job.status === "succeeded" || job.status === "failed" || job.status === "cancelled") {
       return { error: "Move a waiting job, not one that is already encoding.", status: 409 };
     }
-    const plan = isExecutablePlan(job.plan) ? resolvePlan(job.plan, job.writeMode) : planFromSuggestion(job.plan, job.writeMode);
+    const plan = this.refreshQueuedCodec(job);
     const pick = this.pickOpenNode(encodeNeedFromPlan(plan));
     if (!pick) return { error: "No encode node is free for this plan.", status: 409 };
     this.opts.store.setJobAssignedNode(id, pick.id);
@@ -452,18 +465,43 @@ export class JobService {
     return { removed: this.opts.store.clearFinishedJobs() };
   }
 
+  private refreshQueuedCodec(job: Job & { plan: Suggestion | ExecutablePlan }, target?: VideoTarget): ExecutablePlan {
+    const previous = resolvePlan(job.plan, job.writeMode);
+    if (!job.suggestionId || previous.origin !== "bulk") return previous;
+    if (!target) {
+      const item = this.opts.store.getItem(job.itemId);
+      if (!item) return previous;
+      target = this.opts.store.videoTargetForItem(item) ?? houseVideoTarget(this.opts.store.getSettings(), item.type);
+    }
+    const plan = suggestedCodec(previous, target);
+    if (plan === job.plan && plan.warning === job.warning) return plan;
+    const updated = { ...plan, warning: job.warning };
+    this.opts.store.replaceWaitingJobPlan(job.id, updated, job.warning);
+    return updated;
+  }
+
+  private queuedForDispatch(nodeId: string, settings: Settings) {
+    const queued = this.opts.store.queuedJobsForNode(nodeId);
+    return queued.map((job) => ({
+      ...job,
+      plan: this.refreshQueuedCodec(job, job.target ?? houseVideoTarget(settings, job.mediaType)),
+    }));
+  }
+
   claimForNode(nodeId: string, freeSlots: number): RemoteJobDocument[] {
-    this.applySchedule(this.opts.store.getSettings());
+    const settings = this.opts.store.getSettings();
+    this.applySchedule(settings);
     this.opts.store.expireLeases(this.now());
     this.previews?.expire();
     const node = this.opts.store.getNode(nodeId);
-    if (!node?.enabled) return [];
+    if (!node?.enabled || !nodeIsOnline(node.lastSeen, this.now())) return [];
     if (this.previews?.shouldDeferOptimize(nodeId)) return [];
     const admission = this.nodeWorkAdmission(nodeId, this.opts.store.runningCountOnNode(nodeId), node.concurrency);
     if (!admission.allowed) return [];
     const skipLanguage = new Set<string>();
+    const queued = this.queuedForDispatch(nodeId, settings);
     if (this.opts.needsLanguageId) {
-      for (const waiting of this.opts.store.queuedJobsForNode(nodeId)) {
+      for (const waiting of queued) {
         if (!waiting.suggestionId) continue;
         if (!this.opts.needsLanguageId(waiting.itemId)) continue;
         skipLanguage.add(waiting.id);
@@ -478,7 +516,6 @@ export class JobService {
       this.blockedNodeIds(),
       skipLanguage,
     );
-    const settings = this.opts.store.getSettings();
     if (claimed.length > 0) this.previews?.recordAdmission(nodeId, "optimize");
     const docs: RemoteJobDocument[] = [];
     for (const job of claimed) {
@@ -666,15 +703,14 @@ export class JobService {
       if (this.previews?.shouldDeferOptimize(localId)) return;
       const capacity = admission.freeSlots;
       if (capacity <= 0) return;
-      const queued = this.opts.store.queuedJobsForNode(localId);
+      const queued = this.queuedForDispatch(localId, settings);
       if (!localNode) {
         for (const job of queued.filter((row) => assignedToNode(row.assignedNodeId, localId)).slice(0, capacity)) {
           void this.run(job.id);
         }
         return;
       }
-      const planNeed = (job: (typeof queued)[number]) =>
-        encodeNeedFromPlan(isExecutablePlan(job.plan) ? job.plan : planFromSuggestion(job.plan, job.writeMode));
+      const planNeed = (job: (typeof queued)[number]) => encodeNeedFromPlan(job.plan);
       const pinned = queued.filter((job) => job.assignedNodeId === localId && nodeCanEncode(localNode, planNeed(job)));
       const pool = queued.filter((job) => !job.assignedNodeId && nodeCanEncode(localNode, planNeed(job)));
       const takePinned = pinned.slice(0, capacity);
@@ -712,12 +748,21 @@ export class JobService {
         await this.opts.ensureLanguageId(job.itemId);
       }
       if (this.cancelled.has(id) || this.stopped) return;
-      if (!this.opts.store.claimLocalJob(id, this.localNodeId(), this.now())) return;
-      this.previews?.recordAdmission(this.localNodeId(), "optimize");
       const hardware = await this.opts.hardware();
       if (this.cancelled.has(id) || this.stopped) return;
       const settings = this.opts.store.getSettings();
       item = this.opts.store.getItem(job.itemId);
+      const waiting = this.opts.store.getJob(id);
+      if (waiting?.status !== "queued") return;
+      const local = this.opts.store.getNode(this.localNodeId());
+      if (local && !local.enabled) return;
+      if (item) {
+        const target = this.opts.store.videoTargetForItem(item) ?? houseVideoTarget(settings, item.type);
+        const need = encodeNeedFromPlan(this.refreshQueuedCodec(waiting, target));
+        if (!nodeCanEncode({ hardware }, need)) return;
+      }
+      if (!this.opts.store.claimLocalJob(id, this.localNodeId(), this.now())) return;
+      this.previews?.recordAdmission(this.localNodeId(), "optimize");
       const report = this.opts.store.getInspection(job.itemId);
       if (!item || !report) {
         const message = "This title has no completed inspection.";

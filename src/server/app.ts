@@ -789,6 +789,7 @@ export function createApp(opts: AppOptions) {
     }
     const enabled = raw.enabled === undefined ? node.enabled : raw.enabled;
     store.upsertNode({ ...node, concurrency, enabled });
+    refreshIfAvailabilityChanged();
     if (node.id === store.localNodeId() && concurrency !== store.getSettings().concurrency) {
       store.saveSettings({ ...store.getSettings(), concurrency });
     }
@@ -813,6 +814,7 @@ export function createApp(opts: AppOptions) {
       store.saveSettings({ ...store.getSettings(), defaultEncodeNodeId: "" });
     }
     store.deleteNode(id);
+    refreshIfAvailabilityChanged();
     return c.json({ ok: true, ...nodesPayload(thisNode.id) });
   });
 
@@ -841,8 +843,6 @@ export function createApp(opts: AppOptions) {
     if (!parsed.ok) return c.json({ error: parsed.error }, 400);
     const now = clusterNow();
     const existing = store.getNode(parsed.hello.nodeId);
-    const hardwareBefore = clusterHardware();
-    const av1Before = clusterAv1();
     store.upsertNode({
       id: parsed.hello.nodeId,
       name: parsed.hello.name,
@@ -856,7 +856,7 @@ export function createApp(opts: AppOptions) {
       currentJobId: null,
       preview: parsed.hello.preview,
     });
-    if (clusterHardware() !== hardwareBefore || clusterAv1() !== av1Before) refreshHardwareSuggestions();
+    refreshIfAvailabilityChanged();
     const node = store.getNode(parsed.hello.nodeId);
     return c.json({ ok: true, nodeId: parsed.hello.nodeId, concurrency: node?.concurrency ?? parsed.hello.concurrency });
   });
@@ -869,8 +869,6 @@ export function createApp(opts: AppOptions) {
     const existing = store.getNode(parsed.beat.nodeId);
     if (!existing) return c.json({ error: CLUSTER_UNKNOWN_NODE }, 404);
     const now = opts.clock?.() ?? Date.now();
-    const hardwareBefore = clusterHardware();
-    const av1Before = clusterAv1();
     store.upsertNode({
       ...existing,
       lastSeen: now,
@@ -882,7 +880,7 @@ export function createApp(opts: AppOptions) {
     });
     store.renewNodeLeases(parsed.beat.nodeId, parsed.beat.runningJobIds, now + LEASE_MS);
     store.renewPreviewLeases(parsed.beat.nodeId, parsed.beat.runningPreviewIds, now + PREVIEW_LEASE_MS);
-    if (clusterHardware() !== hardwareBefore || clusterAv1() !== av1Before) refreshHardwareSuggestions();
+    refreshIfAvailabilityChanged();
     const node = store.getNode(parsed.beat.nodeId);
     return c.json({
       ok: true,
@@ -1461,6 +1459,10 @@ export function createApp(opts: AppOptions) {
     const report = store.getInspection(itemId);
     if (!item || !report) return null;
     const { settings, exclusions, av1Available, hardwareAvailable } = context;
+    // A worker can expire and reconnect between two checks of the node list.
+    if (lastAvailability?.av1Available !== av1Available || lastAvailability.hardwareAvailable !== hardwareAvailable) {
+      lastAvailability = undefined;
+    }
     const suggestion = buildSuggestion({
       item,
       report,
@@ -1479,6 +1481,7 @@ export function createApp(opts: AppOptions) {
   }
 
   let lastSuggestionSettings = store.getSettings();
+  let lastAvailability: { av1Available: boolean; hardwareAvailable: boolean } | undefined;
   let rebuildVersion = 0;
   let latestRebuild: Promise<void>;
 
@@ -1490,6 +1493,7 @@ export function createApp(opts: AppOptions) {
   async function rebuildSuggestions(version: number): Promise<void> {
     const context = suggestionContext();
     lastSuggestionSettings = context.settings;
+    lastAvailability = { av1Available: context.av1Available, hardwareAvailable: context.hardwareAvailable };
     let after: string | null = "";
     while (version === rebuildVersion && after !== null) {
       after = store.forInspectedBatch(after, 64, (id) => recomputeSuggestion(id, context));
@@ -1499,8 +1503,15 @@ export function createApp(opts: AppOptions) {
     if (version !== rebuildVersion) await latestRebuild;
   }
 
+  function refreshIfAvailabilityChanged(): void {
+    if (lastAvailability?.av1Available !== clusterAv1() || lastAvailability.hardwareAvailable !== clusterHardware()) {
+      refreshHardwareSuggestions();
+    }
+  }
+
   function refreshHardwareSuggestions(): void {
     void recomputeAllSuggestions().catch((error: unknown) => {
+      lastAvailability = undefined;
       console.error("Polisharr could not update library suggestions.", error);
     });
   }
@@ -1517,7 +1528,7 @@ export function createApp(opts: AppOptions) {
 
   function clusterAv1(): boolean {
     const nodes = store.listNodes();
-    if (nodes.length === 0) return lastHardware.av1;
+    if (nodes.length === 0) return lastHardware.backend !== "none" && lastHardware.av1;
     return clusterHasAv1(nodes, clusterNow());
   }
 
@@ -2638,12 +2649,8 @@ export function createApp(opts: AppOptions) {
   }
 
   async function publishLocalNode(): Promise<ClusterNode> {
-    const hardwareBefore = clusterHardware();
-    const av1Before = clusterAv1();
     const node = await refreshLocalNode();
-    if (!nodePresenceStopped && (clusterHardware() !== hardwareBefore || clusterAv1() !== av1Before)) {
-      refreshHardwareSuggestions();
-    }
+    if (!nodePresenceStopped) refreshIfAvailabilityChanged();
     return node;
   }
 
@@ -2669,6 +2676,9 @@ export function createApp(opts: AppOptions) {
   function publicJobPage(offset: number, limit: number, view?: QueueRequest) {
     const page = store.jobPage(offset, limit, view);
     const defaultMode = store.getSettings().writeMode;
+    const av1Nodes = new Set(store.listNodes()
+      .filter((node) => clusterHasAv1([node], clusterNow()))
+      .map((node) => node.id));
     const activity = new Map(store.nodeActivity().map((row) => [row.id, row]));
     const connections = store.getPlaybackSettings();
     const onlineNodes = [...activity.values()].filter((node) => node.enabled && nodeIsOnline(node.lastSeen, clusterNow()));
@@ -2685,11 +2695,13 @@ export function createApp(opts: AppOptions) {
       const runningOn = job.nodeId ? activity.get(job.nodeId) : undefined;
       const node = runningOn ?? assigned;
       const now = opts.clock?.() ?? Date.now();
-      const online = assigned ? nodeIsOnline(assigned.lastSeen, now) : true;
+      const online = assigned ? assigned.enabled && nodeIsOnline(assigned.lastSeen, now) : true;
       const busy = Boolean(assigned && assigned.running >= assigned.concurrency);
       const waiting = (job.status === "queued" || job.status === "held") && Boolean(assigned) && (!online || busy);
       const pending = job.status === "queued" || job.status === "held" || job.status === "paused";
       const missing = pending && Boolean(job.assignedNodeId) && !assigned;
+      const needsAv1 = pending && isExecutablePlan(job.plan) && job.plan.video.kind !== "copy" && job.plan.video.codec === "av1";
+      const waitingForAv1 = needsAv1 && online && (assigned ? !av1Nodes.has(assigned.id) : av1Nodes.size === 0);
       const playbackHold = pending && !missing
         ? publicPlaybackHold(playbackDecision(job.assignedNodeId ?? null))
         : null;
@@ -2700,8 +2712,8 @@ export function createApp(opts: AppOptions) {
         ...job,
         pendingWriteMode: pending ? (isExecutablePlan(job.plan) ? effectiveWriteMode(job.plan, defaultMode) : defaultMode) : undefined,
         assignedNodeName: node?.name ?? null,
-        waitingForNode: missing || waiting,
-        waitingReason: missing ? "missing" as const : playbackReason ?? (waiting ? (online ? "busy" as const : "offline" as const) : null),
+        waitingForNode: missing || waiting || waitingForAv1,
+        waitingReason: missing ? "missing" as const : waitingForAv1 ? "av1" as const : playbackReason ?? (waiting ? (online ? "busy" as const : "offline" as const) : null),
         playbackHold,
       };
     });

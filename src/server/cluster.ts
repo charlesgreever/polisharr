@@ -155,7 +155,7 @@ export function poolSpreadLimit(freeSlots: number, pool: number, peerFreeSlots: 
 }
 
 export function clusterHasAv1(nodes: Array<{ enabled: boolean; lastSeen: number; hardware: HardwareInfo }>, now: number): boolean {
-  return nodes.some((node) => node.enabled && nodeIsOnline(node.lastSeen, now) && node.hardware.av1);
+  return nodes.some((node) => node.enabled && nodeIsOnline(node.lastSeen, now) && nodeCanEncode(node, "av1"));
 }
 
 export function clusterHasHardware(nodes: Array<{ enabled: boolean; lastSeen: number; hardware: HardwareInfo }>, now: number): boolean {

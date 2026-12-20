@@ -35,6 +35,7 @@ export function queueNodeLine(job: QueueAssignment): string | null {
 export function queueWaitingStatus(job: QueueAssignment): string {
   if (job.status === "paused") return "Paused";
   if (job.status === "held") return "Waiting for off-peak hours";
+  if (job.waitingReason === "av1") return "Waiting for an AV1 encoder";
   if (job.waitingReason === "missing") return "The assigned node is missing";
   if (job.playbackHold?.sentence) return job.playbackHold.sentence;
   if (job.waitingReason === "offline" && job.assignedNodeName) return `${job.assignedNodeName} is offline`;

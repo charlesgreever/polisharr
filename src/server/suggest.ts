@@ -131,7 +131,7 @@ export function buildSuggestion(input: SuggestInput): Suggestion | null {
   const codec = report.videoCodec.toLowerCase();
   const alreadyAv1 = codec.includes("av1");
   const belowHevc = !codecIsAtLeastHevc(report.videoCodec);
-  const target: VideoTarget = input.videoTarget === "av1" && input.av1Available ? "av1" : "hevc";
+  const target = input.videoTarget;
   const transcodeForCap = settings.suggestionDefaults.transcodeToSizeCap && overCap && !audioBound && (belowHevc || /hevc|h265/.test(codec));
   const transcodeForCodec = settings.suggestionDefaults.transcodeBelowHevc && codecIsBelowEncodeTarget(report.videoCodec, target);
   const wantTranscode =
@@ -180,8 +180,10 @@ export function buildSuggestion(input: SuggestInput): Suggestion | null {
   if (searchLanguage) reasons.push("The only audio track is not in your preferred language.");
 
   const warnings: string[] = [];
-  if (transcode && input.hardwareAvailable === false) {
-    warnings.push("Hardware encode is unavailable. This transcode will fail until NVIDIA, Intel/AMD, or an Apple media engine is available.");
+  if (transcode && target === "av1" && !input.av1Available) {
+    warnings.push("Waiting for an AV1 encoder. Enable a compatible node or wait for one to reconnect.");
+  } else if (transcode && input.hardwareAvailable === false) {
+    warnings.push("Hardware encode is unavailable. Polisharr will wait for an HEVC encoder.");
   }
   if (skipDvP5) {
     warnings.push("This file is Dolby Vision Profile 5. Re-encoding it as ordinary HDR makes the picture look yellow.");

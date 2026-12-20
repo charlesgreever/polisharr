@@ -1502,11 +1502,19 @@ export class Store {
     ).all(...statuses) as Record<string, unknown>[]).map(mapJob);
   }
 
-  queuedJobsForNode(nodeId: string): Array<Job & { plan: JobPlan }> {
+  queuedJobsForNode(nodeId: string) {
     return (this.db.prepare(
-      `SELECT ${JOB_ROW_COLUMNS} FROM jobs WHERE queue_visible = 1 AND status = 'queued'
-       AND (assigned_node_id IS NULL OR assigned_node_id = '' OR assigned_node_id = ?) ORDER BY position`,
-    ).all(nodeId) as Record<string, unknown>[]).map(mapJob);
+      `SELECT ${jobColumns("j")}, i.type AS media_type,
+          CASE WHEN i.type = 'episode' THEN s.video_target ELSE i.video_target END AS target
+       FROM jobs j LEFT JOIN library_items i ON i.id = j.item_id
+       LEFT JOIN series_preferences s ON s.instance_id = i.instance_id AND s.arr_series_id = i.arr_series_id
+       WHERE j.queue_visible = 1 AND j.status = 'queued'
+       AND (j.assigned_node_id IS NULL OR j.assigned_node_id = '' OR j.assigned_node_id = ?) ORDER BY j.position`,
+    ).all(nodeId) as Record<string, unknown>[]).map((row) => ({
+      ...mapJob(row),
+      mediaType: row.media_type === "episode" ? "episode" as const : "movie" as const,
+      target: parseVideoTarget(row.target),
+    }));
   }
 
   applyQueueWindow(inWindow: boolean): void {
@@ -3520,7 +3528,8 @@ function suggestionWhere(query: string, filters: SuggestionFilters, settings: Se
   }
   if (filters.exempt !== undefined) conditions.push(`i.size_exempt = ${filters.exempt ? 1 : 0}`);
   if (filters.hardwareWarning !== undefined) {
-    conditions.push(`${filters.hardwareWarning ? "" : "NOT "}COALESCE(json_extract(s.payload, '$.warning'), '') LIKE 'Hardware encode is unavailable.%'`);
+    const warning = "COALESCE(json_extract(s.payload, '$.warning'), '')";
+    conditions.push(`${filters.hardwareWarning ? "" : "NOT "}(${warning} LIKE 'Hardware encode is unavailable.%' OR ${warning} LIKE 'Waiting for an AV1 encoder.%')`);
   }
   let source = match.where
     ? "FROM library_items i CROSS JOIN suggestions s ON s.item_id = i.id"

@@ -260,7 +260,7 @@ function FileContents({ state, detail }: { state: FilePlan; detail: TitleData })
   const av1 = Boolean(detail.av1Available ?? detail.hardware.av1);
   const target = item.type === "episode" ? detail.settings.tvVideoTarget : detail.settings.movieVideoTarget;
   const house = target === "av1" ? "av1" : "hevc";
-  const defaultCodec = (item.videoTarget ?? house) === "av1" && av1 ? "av1" : "hevc";
+  const defaultCodec = (item.videoTarget ?? house) === "av1" ? "av1" : "hevc";
   const languages =
     locked || item.existingWork
       ? undefined

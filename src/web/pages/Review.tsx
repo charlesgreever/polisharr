@@ -64,7 +64,12 @@ function selectionSize(chosen: ReviewRow[]) {
 }
 
 export function ReviewPage() {
-  const list = usePagedList({ loadPage: api.review, keyOf: (row: ReviewRow) => row.id, pollMs: 3000 });
+  const list = usePagedList({
+    cacheKey: "/api/review?offset=0&limit=50",
+    loadPage: api.review,
+    keyOf: (row: ReviewRow) => row.id,
+    pollMs: 3000,
+  });
   const items = list.items;
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [msg, setMsg] = useState("");

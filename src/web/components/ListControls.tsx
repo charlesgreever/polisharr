@@ -1,16 +1,16 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { Icons } from "./icons";
 
-export function Poster({ itemId, series }: { itemId?: string | null; series?: boolean }) {
+export const Poster = memo(function Poster({ itemId, series }: { itemId?: string | null; series?: boolean }) {
   const [failed, setFailed] = useState<string>();
   return (
     <span className="poster" aria-hidden="true">
       {itemId && failed !== itemId
-        ? <img src={`/api/library/${encodeURIComponent(itemId)}/poster`} loading="lazy" alt="" onError={() => setFailed(itemId)} />
+        ? <img src={`/api/library/${encodeURIComponent(itemId)}/poster`} loading="lazy" decoding="async" alt="" onError={() => setFailed(itemId)} />
         : series ? Icons.series() : Icons.film()}
     </span>
   );
-}
+});
 
 export function ActionMenu({ label, children }: { label: string; children: ReactNode }) {
   const menu = useRef<HTMLDetailsElement>(null);

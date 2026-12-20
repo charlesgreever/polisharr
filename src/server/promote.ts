@@ -3,7 +3,7 @@ import { extname } from "node:path";
 import { notifyPlayers } from "./notify.ts";
 import { placeFile, placeNewFile, type PlaceMethod } from "./fs-copy.ts";
 import { deleteMediaFile, removeAppleDouble } from "./optimize.ts";
-import { readFileRevision, revisionsMatch } from "./file-revision.ts";
+import { readFileRevision, readVerifiedFileRevision, revisionsMatchContent } from "./file-revision.ts";
 import { SOURCE_CHANGED } from "./review-recovery.ts";
 import { CHANGED_COPY } from "./review-files.ts";
 import type { ArrKind, ExecutablePlan, LibraryItem, PlaybackFileRevision, PlayerKind } from "./types.ts";
@@ -51,10 +51,10 @@ export async function recoverStagedReplace(destPath: string, source?: PlaybackFi
   const backup = stagedBackupPath(destPath);
   if (await pathExists(backup)) {
     const original = readFileRevision(backup);
-    if (source && !revisionsMatch({ ...source, canonicalPath: backup }, original)) throw new Error(SOURCE_CHANGED);
+    if (source && !revisionsMatchContent({ ...source, canonicalPath: backup }, original, backup)) throw new Error(SOURCE_CHANGED);
     // An import can take the library path while Polisharr is offline or during recovery.
     await placeNewFile(backup, destPath);
-    if (revisionsMatch(original, readFileRevision(backup))) await unlink(backup);
+    if (revisionsMatchContent(original, readFileRevision(backup), backup)) await unlink(backup);
   }
   await unlink(stagedNewPath(destPath)).catch(() => undefined);
 }
@@ -62,13 +62,13 @@ export async function recoverStagedReplace(destPath: string, source?: PlaybackFi
 export async function clearStagedBackup(destPath: string, source?: PlaybackFileRevision | null): Promise<void> {
   if (!(await pathExists(destPath))) return;
   const backup = stagedBackupPath(destPath);
-  if (source && !revisionsMatch({ ...source, canonicalPath: backup }, readFileRevision(backup))) return;
+  if (source && !revisionsMatchContent({ ...source, canonicalPath: backup }, readFileRevision(backup), backup)) return;
   await unlink(backup).catch(() => undefined);
 }
 
 async function cleanupPlacedFile(path: string, expected: PlaybackFileRevision): Promise<string | null> {
   const current = readFileRevision(path);
-  if (!revisionsMatch(expected, current)) {
+  if (!revisionsMatchContent(expected, current, path)) {
     return "Keep left a changed file in place at " + path + ".";
   }
   try {
@@ -85,14 +85,14 @@ export async function replaceLibraryFile(
   originalPath = destPath,
   recordCopy?: PromoteInput["recordCopy"],
 ): Promise<{ method: PlaceMethod; warning: string | null }> {
-  const source = readFileRevision(originalPath);
-  const output = readFileRevision(outputPath);
+  const source = readVerifiedFileRevision(originalPath);
+  const output = readVerifiedFileRevision(outputPath);
   const backup = stagedBackupPath(destPath);
   if (await pathExists(backup)) {
     throw new Error("A previous Keep is still being recovered for this library file.");
   }
-  if (!revisionsMatch(source, readFileRevision(originalPath))) throw new Error(SOURCE_CHANGED);
-  if (!revisionsMatch(output, readFileRevision(outputPath))) throw new Error(CHANGED_COPY);
+  if (!revisionsMatchContent(source, readFileRevision(originalPath), originalPath)) throw new Error(SOURCE_CHANGED);
+  if (!revisionsMatchContent(output, readFileRevision(outputPath), outputPath)) throw new Error(CHANGED_COPY);
   if (originalPath !== destPath) {
     const method = await placeNewFile(outputPath, destPath, recordCopy);
     const originalWarning = await cleanupPlacedFile(originalPath, source);

@@ -81,6 +81,7 @@ async function render(item: LibraryRow, query = "") {
     settings: { writeMode: "sidecar", movieVideoTarget: "hevc", tvVideoTarget: "av1" },
   });
   vi.spyOn(api, "nodes").mockResolvedValue({ nodes: [], thisNodeId: "local", defaultEncodeNodeId: "local" });
+  vi.spyOn(api, "titleLinks").mockResolvedValue({ links: item.links ?? [] });
   const host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);

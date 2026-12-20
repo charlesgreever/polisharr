@@ -1,7 +1,7 @@
 import { pollWhileVisible } from "../poll";
 import { useEffect, useId, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, type HistoryRow, type HomePayload } from "../api";
+import { api, cachedGet, type HistoryRow, type HomePayload } from "../api";
 import { ActivityChart } from "../components/ActivityChart";
 import { Icons } from "../components/icons";
 import { StateLabel } from "../components/ListControls";
@@ -12,7 +12,7 @@ import { outcomeLabels, storage, storageChange, type Metric } from "../home-acti
 import { nodeActivityLine } from "../nav-work";
 
 export function HomePage() {
-  const [data, setData] = useState<HomePayload | null>(null);
+  const [data, setData] = useState<HomePayload | null>(() => cachedGet<HomePayload>("/api/home") ?? null);
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
   const reload = () => setRefresh((version) => version + 1);

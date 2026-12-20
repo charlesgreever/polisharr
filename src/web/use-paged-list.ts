@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { LibraryPage } from "./api";
+import { readCached } from "./cache";
 import { loadRetainedPages, mergeByKey, refreshFirstPageByKey, retainedNextOffset } from "./library-pages";
 import { pollWhileVisible } from "./poll";
 
@@ -9,6 +10,7 @@ export function usePagedList<T>(options: {
   loadPage: (offset: number, limit: number, signal: AbortSignal) => Promise<LibraryPage<T>>;
   keyOf: (row: T) => string;
   queryKey?: string;
+  cacheKey?: string;
   pageSize?: number;
   pollMs?: number;
   enabled?: boolean;
@@ -16,12 +18,13 @@ export function usePagedList<T>(options: {
 }) {
   const pageSize = options.pageSize ?? 50;
   const enabled = options.enabled ?? true;
-  const [page, setPage] = useState<LibraryPage<T>>();
-  const [loading, setLoading] = useState(enabled);
+  const initialCached = enabled && options.cacheKey ? readCached<LibraryPage<T>>(options.cacheKey) : undefined;
+  const [page, setPage] = useState<LibraryPage<T> | undefined>(initialCached);
+  const [loading, setLoading] = useState(enabled && !initialCached);
   const [error, setError] = useState("");
   const latest = useRef(options);
   latest.current = options;
-  const current = useRef<LibraryPage<T> | undefined>(undefined);
+  const current = useRef<LibraryPage<T> | undefined>(initialCached);
   const active = useRef<AbortController | null>(null);
   const pending = useRef<"refresh" | "reset" | null>(null);
   const mounted = useRef(false);
@@ -86,10 +89,17 @@ export function usePagedList<T>(options: {
 
   useEffect(() => {
     mounted.current = enabled;
-    current.current = undefined;
-    setPage(undefined);
+    const cached = enabled && options.cacheKey ? readCached<LibraryPage<T>>(options.cacheKey) : undefined;
+    if (cached) {
+      current.current = cached;
+      setPage(cached);
+      latest.current.onPage?.(cached);
+    } else if (!enabled) {
+      current.current = undefined;
+      setPage(undefined);
+    }
     setError("");
-    setLoading(enabled);
+    setLoading(enabled && !cached);
     if (enabled) void run("reset");
     return () => {
       mounted.current = false;
@@ -97,7 +107,7 @@ export function usePagedList<T>(options: {
       active.current = null;
       pending.current = null;
     };
-  }, [enabled, options.queryKey, run]);
+  }, [enabled, options.queryKey, options.cacheKey, run]);
 
   useEffect(() => {
     if (enabled && options.pollMs) return pollWhileVisible(options.pollMs, () => run("poll"), false);

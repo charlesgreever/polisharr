@@ -63,7 +63,9 @@ import {
   filePathsEqual,
   isTrustedRevision,
   readFileRevision,
+  readVerifiedFileRevision,
   revisionsMatch,
+  revisionsMatchContent,
 } from "./file-revision.ts";
 
 function suggestedCodec(plan: ExecutablePlan, codec: VideoTarget): ExecutablePlan {
@@ -864,7 +866,7 @@ export class JobService {
       }
       // Older cards have no recorded revision, so only newer cards can prove the file operation never started.
       if (!review.mutationStarted && isTrustedRevision(review.sourceRevision)) {
-        const unchanged = revisionsMatch(review.sourceRevision, readFileRevision(review.sourcePath));
+        const unchanged = revisionsMatchContent(review.sourceRevision, readFileRevision(review.sourcePath), review.sourcePath);
         this.failReplacement(review.id, unchanged ? KEEP_INTERRUPTED : SOURCE_CHANGED);
         continue;
       }
@@ -894,7 +896,7 @@ export class JobService {
       const conflict = `Keep could not verify the file at ${destPath}. Check that path before trying Keep again.`;
       try {
         const original = changedExtension ? review.sourcePath : stagedBackupPath(destPath);
-        if (copy && review.sourceRevision && revisionsMatch({ ...review.sourceRevision, canonicalPath: original }, readFileRevision(original))
+        if (copy && review.sourceRevision && revisionsMatchContent({ ...review.sourceRevision, canonicalPath: original }, readFileRevision(original), original)
           && revisionsMatch(review.sidecarRevision, readFileRevision(review.sidecarPath))) {
           await removeUnfinishedCopy(destPath, copy);
         }
@@ -1018,15 +1020,15 @@ export class JobService {
         this.opts.store.updateReview(review.id, { status: "pending", error: MISSING_REVISION, intentOrigin: null });
         return { error: MISSING_REVISION, status: 409 };
       }
-      if (!revisionsMatch(captured, current)) {
+      if (!revisionsMatchContent(captured, current, review.sourcePath)) {
         this.opts.store.updateReview(review.id, { status: "pending", error: SOURCE_CHANGED, intentOrigin: null });
         return { error: SOURCE_CHANGED, status: 409 };
       }
-    } else if (isTrustedRevision(captured) && !revisionsMatch(captured, current)) {
+    } else if (isTrustedRevision(captured) && !revisionsMatchContent(captured, current, review.sourcePath)) {
       this.opts.store.updateReview(review.id, { status: "pending", error: SOURCE_CHANGED, intentOrigin: null });
       return { error: SOURCE_CHANGED, status: 409 };
     }
-    const sourceRevision = isTrustedRevision(captured) ? captured : current;
+    const sourceRevision = isTrustedRevision(captured) ? captured : readVerifiedFileRevision(review.sourcePath);
     this.opts.store.updateReview(review.id, {
       intentOrigin: origin,
       intentRequestedAt: review.intentRequestedAt ?? this.now(),
@@ -1158,7 +1160,7 @@ export class JobService {
           const current = this.opts.store.getItem(claimed.itemId);
           const expected = claimed.sourceRevision ?? job?.sourceRevision;
           if (!current || !filePathsEqual(current.path, item.path) || !filePathsEqual(current.path, claimed.sourcePath)
-            || !revisionsMatch(expected, readFileRevision(current.path))) {
+            || !revisionsMatchContent(expected, readFileRevision(current.path), current.path)) {
             this.failReplacement(reviewId, SOURCE_CHANGED);
             return;
           }
@@ -1510,7 +1512,7 @@ export class JobService {
     const resolved = resolvePlan(job.plan, job.writeMode);
     if (!planInputMatches(resolved, item, this.opts.store.getInspection(item.id))) return { error: PLAN_INPUT_CHANGED };
     const writeMode = effectiveWriteMode(resolved, settings.writeMode);
-    const sourceRevision = readFileRevision(item.path);
+    const sourceRevision = readVerifiedFileRevision(item.path);
     this.opts.store.updateJob(jobId, { dispatchedWriteMode: writeMode, sourceRevision, reviewPath: settings.reviewPath });
     return { reviewDir: settings.reviewPath, plan: { ...resolved, writeMode } };
   }

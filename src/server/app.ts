@@ -1,4 +1,5 @@
 import { Hono, type Context, type MiddlewareHandler } from "hono";
+import { compress } from "hono/compress";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { serveStatic } from "@hono/node-server/serve-static";
@@ -82,7 +83,7 @@ import { houseVideoTarget, parseAudioMix, parseVideoTarget, type VideoTarget } f
 import { isQueueFilter, type QueueRequest } from "../queue-view.ts";
 import { createInspectionRunner } from "./inspection-runner.ts";
 import { createLibraryReadModel } from "./library-read-model.ts";
-import { collectTitleLinks } from "./external-links.ts";
+import { arrLinkForLibraryItem, collectTitleLinks, type ExternalLink } from "./external-links.ts";
 import { autoLanguageIdEligible, identifyUnknownLanguages, languageIdAttemptKey, suggestionRewritesFile } from "./auto-language-id.ts";
 import { createImportScheduler } from "./auto-queue.ts";
 import { updateSettings } from "./settings.ts";
@@ -381,6 +382,86 @@ export function createApp(opts: AppOptions) {
   });
 
   const app = new Hono();
+  const compressResponse = compress();
+  app.use("*", async (c, next) => {
+    const path = c.req.path;
+    if (path.endsWith("/poster") || path.includes("/clips/")) {
+      await next();
+      return;
+    }
+    return compressResponse(c, next);
+  });
+
+  type CachedPlacement = { key: string; at: number; value: { sameVolume: boolean; note: string } };
+  let placementCache: CachedPlacement | null = null;
+  const PLACEMENT_CACHE_TTL_MS = 30_000;
+
+  type CachedPoster = { bytes: Buffer; contentType: string; etag: string };
+  const posterCache = new Map<string, CachedPoster>();
+  const posterInFlight = new Map<string, Promise<CachedPoster | null>>();
+  const POSTER_CACHE_MAX = 500;
+
+  type CachedLinks = { key: string; at: number; links: ExternalLink[] };
+  const titleLinksCache = new Map<string, CachedLinks>();
+  const TITLE_LINKS_TTL_MS = 5 * 60 * 1_000;
+  let lastLeftoverCheckAt = 0;
+  const LEFTOVER_CHECK_INTERVAL_MS = 10_000;
+
+  function cachePoster(key: string, value: CachedPoster): void {
+    if (posterCache.size >= POSTER_CACHE_MAX) {
+      const oldest = posterCache.keys().next().value;
+      if (oldest !== undefined) posterCache.delete(oldest);
+    }
+    posterCache.set(key, value);
+  }
+
+  function cacheTitleLinks(itemId: string, entry: CachedLinks): void {
+    if (titleLinksCache.size >= 500) {
+      const oldest = titleLinksCache.keys().next().value;
+      if (oldest !== undefined) titleLinksCache.delete(oldest);
+    }
+    titleLinksCache.set(itemId, entry);
+  }
+
+  function instantTitleLinks(item: NonNullable<ReturnType<Store["getItem"]>>): ExternalLink[] {
+    const key = `${item.path}|${item.sizeBytes}|${item.tmdbId ?? ""}|${item.tvdbId ?? ""}|${item.titleSlug ?? ""}`;
+    const cached = titleLinksCache.get(item.id);
+    if (cached && cached.key === key && Date.now() - cached.at < TITLE_LINKS_TTL_MS) {
+      return cached.links;
+    }
+    const inst = store.getInstance(item.instanceId);
+    if (!inst) return [];
+    const arr = arrLinkForLibraryItem({
+      type: item.type,
+      instanceKind: inst.kind,
+      instanceUrl: inst.url,
+      tmdbId: item.tmdbId,
+      tvdbId: item.tvdbId,
+      titleSlug: item.titleSlug,
+    });
+    return arr ? [arr] : [];
+  }
+
+  async function resolveTitleLinks(item: NonNullable<ReturnType<Store["getItem"]>>): Promise<ExternalLink[]> {
+    const key = `${item.path}|${item.sizeBytes}|${item.tmdbId ?? ""}|${item.tvdbId ?? ""}|${item.titleSlug ?? ""}`;
+    const cached = titleLinksCache.get(item.id);
+    if (cached && cached.key === key && Date.now() - cached.at < TITLE_LINKS_TTL_MS) {
+      return cached.links;
+    }
+    const links = await collectTitleLinks({
+      item,
+      instance: store.getInstance(item.instanceId),
+      players: store.listInstances().filter((row) => row.kind === "plex" || row.kind === "jellyfin"),
+      decrypt: (packed) => decryptSecret(secret, packed),
+      fetch: httpFetch,
+      saveArrIds: (ids) => {
+        if (!ids.tmdbId && !ids.tvdbId && !ids.titleSlug) return;
+        store.upsertItem({ ...item, ...ids });
+      },
+    });
+    cacheTitleLinks(item.id, { key, at: Date.now(), links });
+    return links;
+  }
 
   if (isWorker) {
     app.use("/api/*", async (c, next) => {
@@ -768,7 +849,13 @@ export function createApp(opts: AppOptions) {
   app.get("/api/hardware", async (c) => c.json(await hardware()));
 
   app.get("/api/nodes", async (c) => {
-    const thisNode = await publishLocalNode();
+    const localId = store.localNodeId();
+    const existing = store.getNode(localId);
+    const wantedConcurrency = Math.max(1, store.getSettings().concurrency);
+    const fresh = existing
+      && clusterNow() - existing.lastSeen < HEARTBEAT_MS
+      && existing.concurrency === wantedConcurrency;
+    const thisNode = fresh ? existing : await publishLocalNode();
     return c.json(nodesPayload(thisNode.id));
   });
 
@@ -979,7 +1066,15 @@ export function createApp(opts: AppOptions) {
   app.get("/api/settings", async (c) => {
     const settings = store.getSettings();
     const thisNodeId = store.localNodeId();
-    const storage = await describePlacement(settings.reviewPath, store.listLibraryRoots());
+    const roots = store.listLibraryRoots();
+    const placementKey = `${settings.reviewPath}|${roots.join("|")}`;
+    const now = Date.now();
+    const storage = placementCache && placementCache.key === placementKey && now - placementCache.at < PLACEMENT_CACHE_TTL_MS
+      ? placementCache.value
+      : await describePlacement(settings.reviewPath, roots).then((value) => {
+          placementCache = { key: placementKey, at: now, value };
+          return value;
+        });
     return c.json({
       ...settings,
       defaultEncodeNodeId: resolvedDefaultEncodeNodeId(thisNodeId),
@@ -1039,6 +1134,7 @@ export function createApp(opts: AppOptions) {
     }
     const suggestionsChanged = suggestionSettingsChanged(current, next);
     store.saveSettings(next);
+    placementCache = null;
     if (alertParsed.update) applyAlertUpdate(alertParsed.update);
     if (suggestionsChanged) await recomputeAllSuggestions();
     return c.json({ ok: true, settings: next, firstRun: firstRunState() });
@@ -1558,8 +1654,13 @@ export function createApp(opts: AppOptions) {
     return c.json(library.episodes(c.req.param("instanceId"), seriesId, offset, limit, c.req.query("work") === "1", c.req.query("q")));
   });
   app.get("/api/inspect/status", (c) => {
-    if (inspections.leftoverCount() > 0) void inspections.inspectPending();
-    return c.json(store.getInspectState());
+    const state = store.getInspectState();
+    const now = Date.now();
+    if (!state.walking && now - lastLeftoverCheckAt >= LEFTOVER_CHECK_INTERVAL_MS) {
+      lastLeftoverCheckAt = now;
+      if (inspections.leftoverCount() > 0) void inspections.inspectPending();
+    }
+    return c.json(state);
   });
   app.get("/api/errors", (c) => {
     const { offset, limit } = pageRequest(c.req.query("offset"), c.req.query("limit"));
@@ -1678,7 +1779,9 @@ export function createApp(opts: AppOptions) {
     if (raw !== null && raw !== "" && !target) return c.json({ error: "Encode target must be HEVC, AV1, or house default." }, 400);
     store.setSeriesVideoTarget(instanceId, seriesId, target);
     const context = suggestionContext();
-    for (const episode of episodes) recomputeSuggestion(episode.id, context);
+    store.transaction(() => {
+      for (const episode of episodes) recomputeSuggestion(episode.id, context);
+    });
     return c.json({ ok: true, videoTarget: target, ...store.seriesHealth(instanceId, seriesId) });
   });
 
@@ -1694,7 +1797,9 @@ export function createApp(opts: AppOptions) {
     if (raw !== null && raw !== "" && !mix) return c.json({ error: "Audio mix must be stereo, surround, or house default." }, 400);
     store.setSeriesAudioMix(instanceId, seriesId, mix);
     const context = suggestionContext();
-    for (const episode of episodes) recomputeSuggestion(episode.id, context);
+    store.transaction(() => {
+      for (const episode of episodes) recomputeSuggestion(episode.id, context);
+    });
     return c.json({ ok: true, audioMix: mix, ...store.seriesHealth(instanceId, seriesId) });
   });
 
@@ -1722,17 +1827,8 @@ export function createApp(opts: AppOptions) {
     const item = store.getItem(c.req.param("id"));
     if (!item) return c.json({ error: "That title is not in the library." }, 404);
     const detail = titleDetails(item.id);
-    const links = await collectTitleLinks({
-      item,
-      instance: store.getInstance(item.instanceId),
-      players: store.listInstances().filter((row) => row.kind === "plex" || row.kind === "jellyfin"),
-      decrypt: (packed) => decryptSecret(secret, packed),
-      fetch: httpFetch,
-      saveArrIds: (ids) => {
-        if (!ids.tmdbId && !ids.tvdbId && !ids.titleSlug) return;
-        store.upsertItem({ ...item, ...ids });
-      },
-    });
+    const fast = c.req.query("fast") === "1";
+    const links = fast ? instantTitleLinks(item) : await resolveTitleLinks(item);
     return c.json({
       item: { ...detail, links },
       hardware: lastHardware,
@@ -1747,6 +1843,12 @@ export function createApp(opts: AppOptions) {
       pgsOcr: { available: Boolean(opts.runPgsOcr || opts.env.pgsOcr) },
       playback: playbackDiagnostics.titleSummary(item.id),
     });
+  });
+
+  app.get("/api/library/items/:id/links", async (c) => {
+    const item = store.getItem(c.req.param("id"));
+    if (!item) return c.json({ error: "That title is not in the library." }, 404);
+    return c.json({ links: await resolveTitleLinks(item) });
   });
 
   app.post("/api/library/items/:id/plan", async (c) => {
@@ -2531,7 +2633,8 @@ export function createApp(opts: AppOptions) {
   app.get("/api/library/:id/poster", async (c) => {
     const user = await currentUser(c);
     if (!user) return c.json({ error: "Sign in to continue." }, 401);
-    const item = store.getItem(c.req.param("id"));
+    const id = c.req.param("id");
+    const item = store.getItem(id);
     if (!item?.posterRemoteUrl) return c.body(null, 404);
     const inst = store.getInstance(item.instanceId);
     if (!inst?.secret) return c.body(null, 404);
@@ -2543,13 +2646,69 @@ export function createApp(opts: AppOptions) {
     } catch {
       return c.body(null, 404);
     }
-    const headers = posterUrl.origin === arrOrigin ? { "X-Api-Key": decryptSecret(secret, inst.secret) } : undefined;
-    const res = await httpFetch(posterUrl, { headers });
-    if (!res.ok) return c.body(null, 404);
-    return new Response(res.body, { headers: { "Content-Type": res.headers.get("content-type") ?? "image/jpeg", "Cache-Control": "private, max-age=86400" } });
+    const cacheKey = `${inst.id}|${posterUrl.toString()}`;
+    const respond = (poster: CachedPoster) => {
+      if (c.req.header("if-none-match") === poster.etag) {
+        return new Response(null, { status: 304, headers: { ETag: poster.etag, "Cache-Control": "private, max-age=604800" } });
+      }
+      return new Response(new Uint8Array(poster.bytes), {
+        headers: {
+          "Content-Type": poster.contentType,
+          ETag: poster.etag,
+          "Cache-Control": "private, max-age=604800",
+        },
+      });
+    };
+    const memHit = posterCache.get(cacheKey);
+    if (memHit) return respond(memHit);
+    const stored = store.getPosterBytes(id);
+    if (stored?.bytes && stored.bytes.length > 0) {
+      const poster: CachedPoster = {
+        bytes: stored.bytes,
+        contentType: sniffImageType(stored.bytes),
+        etag: `"${createHash("sha256").update(stored.bytes).digest("hex").slice(0, 16)}"`,
+      };
+      cachePoster(cacheKey, poster);
+      return respond(poster);
+    }
+    let pending = posterInFlight.get(cacheKey);
+    if (!pending) {
+      const headers = posterUrl.origin === arrOrigin ? { "X-Api-Key": decryptSecret(secret, inst.secret) } : undefined;
+      pending = (async () => {
+        try {
+          const res = await httpFetch(posterUrl, { headers });
+          if (!res.ok) return null;
+          const bytes = Buffer.from(await res.arrayBuffer());
+          const contentType = res.headers.get("content-type") ?? sniffImageType(bytes);
+          const etag = `"${createHash("sha256").update(bytes).digest("hex").slice(0, 16)}"`;
+          const poster = { bytes, contentType, etag };
+          if (bytes.length > 0 && bytes.length <= 2 * 1024 * 1024) {
+            cachePoster(cacheKey, poster);
+            try {
+              store.savePosterBytes(id, bytes);
+            } catch {
+              // Poster persistence is best-effort; memory cache still serves it.
+            }
+          }
+          return poster;
+        } catch {
+          return null;
+        } finally {
+          posterInFlight.delete(cacheKey);
+        }
+      })();
+      posterInFlight.set(cacheKey, pending);
+    }
+    const fetched = await pending;
+    if (!fetched) return c.body(null, 404);
+    return respond(fetched);
   });
 
   if (opts.env.webRoot && existsSync(opts.env.webRoot)) {
+    app.use("/assets/*", async (c, next) => {
+      await next();
+      if (c.res.ok) c.header("Cache-Control", "public, max-age=31536000, immutable");
+    });
     app.use("/*", serveStatic({ root: opts.env.webRoot }));
     app.get("*", serveStatic({ path: join(opts.env.webRoot, "index.html") }));
   }
@@ -2901,4 +3060,11 @@ function suggestionFiltersFromQuery(query: (name: string) => string | undefined)
     if (value !== undefined) raw[name] = value;
   }
   return parseSuggestionFilters(raw);
+}
+
+function sniffImageType(bytes: Buffer): string {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
+  if (bytes.length >= 6 && bytes.subarray(0, 3).toString("ascii") === "GIF") return "image/gif";
+  return "image/jpeg";
 }

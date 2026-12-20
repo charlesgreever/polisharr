@@ -2,7 +2,7 @@ import { pollWhileVisible } from "../poll";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { isQueueFilter, queueViews, type QueueCounts, type QueueFilter, type QueueSummary, type QueueView } from "../../queue-view";
-import { api, formatSize, type ClusterNode, type JobRow } from "../api";
+import { api, cachedGet, formatSize, type ClusterNode, type JobRow, type NodesPayload } from "../api";
 import { EncodeNodeSelect } from "../components/EncodeNodeSelect";
 import { ANY_OPEN_NODE_ID, encodeNeedFromPlan } from "../encode-node";
 import { ActionMenu, StateLabel } from "../components/ListControls";
@@ -56,8 +56,10 @@ function useQueueJobs() {
   const requested = isQueueFilter(value) ? value : null;
   const [initialView, setInitialView] = useState<QueueFilter>();
   const [summary, setSummary] = useState<QueueSummary>();
+  const viewParam = requested ?? initialView ?? "auto";
   const list = usePagedList({
     queryKey: requested ?? "auto",
+    cacheKey: `/api/jobs?offset=0&limit=50&view=${viewParam}`,
     loadPage: (offset, limit, signal) => api.jobs(offset, limit, requested ?? initialView ?? "auto", signal),
     onPage: ({ queue }) => {
       if (!queue) return;
@@ -81,8 +83,9 @@ function useQueueJobs() {
 
 export function QueuePage() {
   const { top, list, items, view, failedOnly, counts, select } = useQueueJobs();
-  const [nodes, setNodes] = useState<ClusterNode[]>([]);
-  const [defaultNodeId, setDefaultNodeId] = useState("");
+  const cachedNodes = cachedGet<NodesPayload>("/api/nodes");
+  const [nodes, setNodes] = useState<ClusterNode[]>(cachedNodes?.nodes ?? []);
+  const [defaultNodeId, setDefaultNodeId] = useState(cachedNodes?.defaultEncodeNodeId ?? "");
   const [nodeError, setNodeError] = useState(false);
   const [mutationError, setMutationError] = useState("");
   const [busy, setBusy] = useState(false);

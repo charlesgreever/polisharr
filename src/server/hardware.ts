@@ -195,6 +195,11 @@ export function createPreviewCapabilityProbe(opts: {
       cachedKey = "none";
       return cached;
     }
+    const fastPrefix = `${hw.backend}:`;
+    const fastSuffix = `:${hw.vaapiDevice ?? ""}`;
+    if (cached && cachedKey && cachedKey.startsWith(fastPrefix) && cachedKey.endsWith(fastSuffix)) {
+      return cached;
+    }
     let listing = "";
     try {
       listing = await (opts.listEncoders ?? (async () => {
@@ -276,12 +281,19 @@ export function chooseBackend(encoders: EncoderListing, devices: EncodeDevices):
   };
 }
 
+const HARDWARE_CACHE_TTL_MS = 60_000;
+
 export function detectHardware(ffmpeg = "ffmpeg", devices: () => EncodeDevices = probeEncodeDevices): HardwareProbe {
-  return async () => {
+  let cached: { info: HardwareInfo; at: number } | null = null;
+  let inflight: Promise<HardwareInfo> | null = null;
+
+  async function probe(): Promise<HardwareInfo> {
     try {
       const { stderr, stdout } = await execFileAsync(ffmpeg, ["-hide_banner", "-encoders"], { timeout: 8000 });
       const info = chooseBackend(parseEncoders(`${stdout}\n${stderr}`), devices());
-      return { ...info, gpuName: await probeGpuName() };
+      const resolved = { ...info, gpuName: await probeGpuName() };
+      cached = { info: resolved, at: Date.now() };
+      return resolved;
     } catch (error) {
       return {
         backend: "none",
@@ -295,6 +307,15 @@ export function detectHardware(ffmpeg = "ffmpeg", devices: () => EncodeDevices =
         qsv: false,
       };
     }
+  }
+
+  return async () => {
+    if (cached && Date.now() - cached.at < HARDWARE_CACHE_TTL_MS) return cached.info;
+    if (inflight) return inflight;
+    inflight = probe().finally(() => {
+      inflight = null;
+    });
+    return inflight;
   };
 }
 

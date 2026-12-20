@@ -2,7 +2,7 @@ import type { Store } from "./store.ts";
 import type { JobService } from "./jobs.ts";
 import type { LibraryItem, Settings, Suggestion } from "./types.ts";
 import { isArrSearchOnly } from "./arr-search.ts";
-import { isTrustedRevision, readFileRevision, revisionsMatch } from "./file-revision.ts";
+import { isTrustedRevision, readFileRevision, revisionsMatch, revisionsMatchContent } from "./file-revision.ts";
 import type { ReinspectionResult } from "./inspection-runner.ts";
 
 // The NAS can update the modification time after Polisharr first inspects an import.
@@ -83,7 +83,7 @@ export function createImportScheduler(options: {
     importQueueTimers.set(itemId, timer);
   }
 
-  function importFileState(item: LibraryItem): "ready" | "changed" | "blocked" {
+  function importFileState(item: LibraryItem, allowContentFallback = false): "ready" | "changed" | "blocked" {
     if (store.activeJobForPath(item.path, item.instanceId) || store.pendingReviewForPath(item.path, item.instanceId)) return "blocked";
     if (store.fileErrorReason(item.path)) return "blocked";
     const current = readFileRevision(item.path);
@@ -92,7 +92,11 @@ export function createImportScheduler(options: {
       return "blocked";
     }
     if (current.sizeBytes !== item.sizeBytes) return "blocked";
-    return revisionsMatch(store.getInspection(item.id)?.inspectedRevision, current) ? "ready" : "changed";
+    const inspected = store.getInspection(item.id)?.inspectedRevision;
+    const matched = allowContentFallback
+      ? revisionsMatchContent(inspected, current, item.path)
+      : revisionsMatch(inspected, current);
+    return matched ? "ready" : "changed";
   }
 
   function skipImport(item: LibraryItem): void {
@@ -144,7 +148,7 @@ export function createImportScheduler(options: {
     }
     if (wait > 0) return startImportTimer(itemId, wait);
 
-    const state = importFileState(item);
+    const state = importFileState(item, !allowRefresh);
     if (state === "changed" && allowRefresh) {
       void refreshImport(item, settings.inspectConcurrency).catch((error: unknown) => {
         if (!stopped) console.error("Polisharr could not check the imported file before queueing it.", error);

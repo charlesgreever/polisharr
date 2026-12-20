@@ -681,6 +681,7 @@ export type PlaybackFileRevision = {
   sizeBytes: number | null;
   mtimeMs: number | null;
   fileId: string | null;
+  contentHash?: string | null;
 };
 
 export type PlaybackSelectedTracks = {

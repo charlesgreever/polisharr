@@ -4,6 +4,7 @@ import type {
   PlaybackSelectedTracks, ReviewAudioTrack, ReviewCompareFrame as MeasuredFrame, SeriesSort, SuggestionListing,
 } from "../server/types";
 import type { QueueRequest, QueueSummary } from "../queue-view";
+import { invalidateCache, prefetchOnce, readCached, writeCached } from "./cache";
 export type { ExecutablePlan, CustomPlanDraft, ActivityDay, ActivityOutcomes, ActivityWeek, HistoryComparison, ReviewAudioTrack, SeriesSort };
 
 async function connectionTest(path: string): Promise<{ ok: boolean; message?: string }> {
@@ -14,6 +15,7 @@ async function connectionTest(path: string): Promise<{ ok: boolean; message?: st
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? "GET").toUpperCase();
   const res = await fetch(path, {
     ...init,
     headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
@@ -24,7 +26,55 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     if (data.removed === true) throw new RemovedFileError(message);
     throw new Error(message);
   }
+  if (method === "GET") writeCached(path, data);
+  else invalidateCache();
   return data;
+}
+
+export function cachedGet<T>(path: string): T | undefined {
+  return readCached<T>(path);
+}
+
+export function prefetchPageData(route: string): void {
+  const warm = (path: string) => {
+    void prefetchOnce(path, () => req(path)).catch(() => undefined);
+  };
+  switch (route) {
+    case "/":
+      warm("/api/home");
+      break;
+    case "/movies":
+      warm("/api/library/movies?offset=0&limit=50&sort=title");
+      warm("/api/nodes");
+      warm("/api/settings");
+      break;
+    case "/series":
+      warm("/api/library/series?offset=0&limit=50&sort=title");
+      warm("/api/nodes");
+      warm("/api/settings");
+      break;
+    case "/suggestions":
+      warm("/api/suggestions?q=&offset=0&limit=50&sort=title");
+      warm("/api/nodes");
+      break;
+    case "/queue":
+      warm("/api/jobs?offset=0&limit=50&view=auto");
+      warm("/api/nodes");
+      break;
+    case "/review":
+      warm("/api/review?offset=0&limit=50");
+      break;
+    case "/errors":
+      warm("/api/errors?offset=0&limit=50");
+      break;
+    case "/history":
+      warm("/api/history?offset=0&limit=50&outcome=&q=");
+      break;
+    case "/settings":
+      warm("/api/settings");
+      warm("/api/nodes");
+      break;
+  }
 }
 
 export class RemovedFileError extends Error {}
@@ -60,7 +110,7 @@ export const api = {
     req<LibraryPage<SeriesSummary>>(`/api/library/series?offset=${offset}&limit=${limit}&sort=${sort}${work ? "&work=1" : ""}${query ? `&q=${encodeURIComponent(query)}` : ""}`, { signal }),
   seriesEpisodes: (instanceId: string, seriesId: number, offset = 0, limit = 50, work = false, query = "", signal?: AbortSignal) =>
     req<LibraryPage<LibraryRow>>(`/api/library/series/${encodeURIComponent(instanceId)}/${seriesId}/episodes?offset=${offset}&limit=${limit}${work ? "&work=1" : ""}${query ? `&q=${encodeURIComponent(query)}` : ""}`, { signal }),
-  title: (id: string) => req<{
+  title: (id: string, fast = false) => req<{
     item: LibraryRow;
     hardware: Hardware;
     av1Available?: boolean;
@@ -68,7 +118,8 @@ export const api = {
     languageId?: { available?: boolean };
     pgsOcr?: { available?: boolean };
     playback?: PlaybackTitleSummary;
-  }>(`/api/library/items/${id}`),
+  }>(`/api/library/items/${id}${fast ? "?fast=1" : ""}`),
+  titleLinks: (id: string, signal?: AbortSignal) => req<{ links: ExternalLink[] }>(`/api/library/items/${id}/links`, { signal }),
   previewPlan: async (id: string, draft: CustomPlanDraft, signal?: AbortSignal) => {
     const res = await fetch(`/api/library/items/${id}/plan`, {
       signal,

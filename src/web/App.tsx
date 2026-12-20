@@ -1,6 +1,6 @@
 import { Navigate, Route, Routes } from "react-router-dom";
 import { lazy, Suspense, useEffect, useState, type ComponentType } from "react";
-import { api, type FirstRun } from "./api";
+import { api, prefetchPageData, type FirstRun } from "./api";
 import { Shell } from "./components/Shell";
 import { HomePage } from "./pages/Home";
 import { LoginPage } from "./pages/Login";
@@ -25,6 +25,7 @@ const preloads = new Map<string, () => Promise<unknown>>(Object.entries(pages));
 function preparePage(path: string) {
   // The route handles any load failure when the operator opens the page.
   void preloads.get(path)?.().catch(() => undefined);
+  prefetchPageData(path);
 }
 
 function lazyPage<Props extends object>(load: () => Promise<{ default: ComponentType<Props> }>) {

@@ -1,4 +1,4 @@
-import { filePathsEqual, isTrustedRevision, readFileRevision, revisionsMatch } from "./file-revision.ts";
+import { filePathsEqual, isTrustedRevision, readFileRevision, readVerifiedFileRevision, revisionsMatchContent } from "./file-revision.ts";
 import type { ExecutablePlan, InspectionReport, LibraryItem } from "./types.ts";
 
 export const PLAN_INPUT_CHANGED = "The library file or its tracks changed. Inspect the title and approve a new plan.";
@@ -15,7 +15,7 @@ export function bindPlanInput(plan: ExecutablePlan, item: LibraryItem, report?: 
   return {
     ...plan,
     approvedInput: {
-      revision: readFileRevision(item.path),
+      revision: readVerifiedFileRevision(item.path),
       listedBytes: item.sizeBytes,
       tracks: trackSelectionSource(report),
     },
@@ -28,9 +28,9 @@ export function planInputMatches(plan: ExecutablePlan, item: LibraryItem, report
   if (!input) return !selectsTracks;
   if (!filePathsEqual(input.revision.canonicalPath, item.path) || input.listedBytes !== item.sizeBytes) return false;
   const current = readFileRevision(item.path);
-  if (isTrustedRevision(input.revision) && !revisionsMatch(input.revision, current)) return false;
+  if (isTrustedRevision(input.revision) && !revisionsMatchContent(input.revision, current, item.path)) return false;
   if (!selectsTracks) return true;
   return isTrustedRevision(input.revision) && input.revision.sizeBytes === item.sizeBytes &&
-    revisionsMatch(report?.inspectedRevision, current) && report?.sizeBytes === item.sizeBytes && report.sourceSig === `${item.path}|${item.sizeBytes}` &&
+    revisionsMatchContent(report?.inspectedRevision, current, item.path) && report?.sizeBytes === item.sizeBytes && report.sourceSig === `${item.path}|${item.sizeBytes}` &&
     input.tracks !== null && input.tracks === trackSelectionSource(report);
 }

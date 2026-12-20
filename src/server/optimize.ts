@@ -444,7 +444,9 @@ async function convert(req: OptimizeRequest, plan: ExecutablePlan, timer: StageT
     const sourceRead: SourceRead = { sec: 0, ended: false };
     const direct = directSelection(req.sourcePath, plan);
     const mux = !direct && needsMux(plan, req.sourcePath);
-    const { extras, subtitleExtras, args } = extraTrackArgs(req, plan, workDir, current, mux);
+    const { extras, subtitleExtras, args } = direct
+      ? { extras: [], subtitleExtras: [], args: [] }
+      : extraTrackArgs(req, plan, workDir, current, mux);
     if (extras.length || subtitleExtras.length) {
       temps.push(...extras.map((track) => track.path), ...subtitleExtras.map((track) => track.path));
       timer.next("tracks");
@@ -475,7 +477,7 @@ async function convert(req: OptimizeRequest, plan: ExecutablePlan, timer: StageT
       if (req.isCancelled?.()) throw new CancelledError();
       timer.next("probe");
       const probed = await probeOutput(req.ffprobe, current);
-      const encodeReport = direct ? selectedReport(probed, plan) : probed;
+      const encodeReport = direct ? selectedReport(probed, plan, req.conservative) : probed;
       const working = encodeReport.durationSec > 1
         ? encodeReport
         : { ...encodeReport, durationSec: req.report.durationSec };
@@ -642,21 +644,58 @@ async function extractTracks(req: OptimizeRequest, args: string[], sourceRead: S
 }
 
 function directSelection(source: string, plan: ExecutablePlan): boolean {
-  if (!/\.mkv$/i.test(source) || plan.remuxInput || plan.video.kind === "copy" || (plan.video.kind === "size" && plan.video.mustEncode === false)) return false;
-  const ops = [...plan.audio, ...plan.subtitles];
-  return ops.some((op) => op.op === "remove") &&
-    ops.every((op) => op.op === "remove" || (op.op === "keep" && !keepWritesLanguage(op)));
+  if (isIsoPath(source) || plan.remuxInput || plan.video.kind === "copy" || (plan.video.kind === "size" && plan.video.mustEncode === false)) return false;
+  return needsMux(plan, source);
 }
 
-function selectedReport(report: InspectionReport, plan: ExecutablePlan): InspectionReport {
+function selectedReport(report: InspectionReport, plan: ExecutablePlan, conservative = false): InspectionReport {
   const select = <T extends { index: number }>(tracks: T[], ops: { index: number; op: string }[]) => {
-    if (!ops.some((op) => op.op === "remove")) return tracks;
-    if (tracks.length !== ops.length || !tracks.every((track) => ops.some((op) => op.index === track.index))) {
+    if (ops.length === 0) return tracks;
+    const opIndexes = new Set(ops.map((op) => op.index));
+    if (tracks.length !== opIndexes.size || !tracks.every((track) => opIndexes.has(track.index))) {
       throw new Error("The tracks changed since inspection. Inspect this file again.");
     }
-    return tracks.filter((track) => ops.some((op) => op.index === track.index && op.op === "keep"));
+    return tracks;
   };
-  return { ...report, audio: select(report.audio, plan.audio), subtitles: select(report.subtitles, plan.subtitles) };
+  const allAudio = select(report.audio, plan.audio);
+  const allSubtitles = select(report.subtitles, plan.subtitles);
+  const replaced = new Set(plan.audio.filter((op) => op.op === "replace_aac" || op.op === "replace_downmix").map((op) => op.index));
+  const seenCopy = new Set<number>();
+  const copiedAudio = plan.audio.length === 0
+    ? allAudio
+    : plan.audio
+        .filter((op) => {
+          if ((op.op !== "keep" && op.op !== "add_downmix") || replaced.has(op.index) || seenCopy.has(op.index)) return false;
+          seenCopy.add(op.index);
+          return true;
+        })
+        .map((op) => allAudio.find((track) => track.index === op.index))
+        .filter((track): track is NonNullable<typeof track> => Boolean(track));
+  const generatedBitrateBps = conservative ? 128_000 : 160_000;
+  const generatedAudio = plan.audio
+    .filter((op): op is Extract<ExecutablePlan["audio"][number], { op: "add_downmix" | "replace_downmix" | "replace_aac" }> =>
+      op.op === "add_downmix" || op.op === "replace_downmix" || op.op === "replace_aac")
+    .map((op, i) => {
+      const source = allAudio.find((track) => track.index === op.index);
+      const channels = op.op === "replace_aac" ? source?.channels ?? 2 : op.channels;
+      return {
+        index: -(i + 1),
+        language: source?.language || "und",
+        channels,
+        codec: "aac",
+        title: "",
+        untagged: !source?.language || source.language === "und",
+        commentary: false,
+        bitrateBps: generatedBitrateBps,
+      };
+    });
+  const keptSubtitles = plan.subtitles.length === 0
+    ? allSubtitles
+    : plan.subtitles
+        .filter((op) => op.op === "keep")
+        .map((op) => allSubtitles.find((track) => track.index === op.index))
+        .filter((track): track is NonNullable<typeof track> => Boolean(track));
+  return { ...report, audio: [...copiedAudio, ...generatedAudio], subtitles: keptSubtitles };
 }
 
 function needsMux(plan: ExecutablePlan, source: string): boolean {
@@ -970,7 +1009,7 @@ export function audioAacArgs(
 }
 
 function extractionInput(source: string): string[] {
-  return ["-hide_banner", "-nostdin", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y", "-i", source];
+  return ["-hide_banner", "-nostdin", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y", "-vn", "-i", source];
 }
 
 function aacOutput(dest: string, index: number, channels: number, bitrate: string, language: string): string[] {
@@ -1104,7 +1143,12 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
   }
   const videoMap = req.report.videoIndex == null ? "0:v:0" : `0:${req.report.videoIndex}`;
   args.push("-i", source, "-map", videoMap);
-  if (req.mapSelectedTracks) {
+  const directTrackArgs = req.mapSelectedTracks && plan
+    ? singlePassTrackArgs(plan, req.report, req.conservative)
+    : null;
+  if (directTrackArgs) {
+    args.push(...directTrackArgs.maps, "-map_chapters", "0");
+  } else if (req.mapSelectedTracks) {
     for (const track of [...req.report.audio, ...req.report.subtitles]) args.push("-map", `0:${track.index}`);
     args.push("-map_chapters", "0");
   } else {
@@ -1117,11 +1161,12 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
     // Keep the input clock so the encoder can represent both intervals.
     args.push("-fps_mode:v", "passthrough", "-enc_time_base:v", "demux");
   }
+  const needsDepthOrScale = downscale || tenBit !== (sourceBitDepth >= 10);
   if (qsv) {
     const format = tenBit ? "p010le" : "nv12";
     if (qsvDecode) {
-      // Even a format-only QSV filter rounds variable DVD timestamps to the nominal frame rate.
-      if (!sd || downscale || tenBit !== (sourceBitDepth >= 10)) {
+      // Omit vpp_qsv when resolution and bit depth already match so frames stay zero-copy on QSV.
+      if (needsDepthOrScale) {
         args.push("-vf", qsvVideoFilter(downscale, tenBit));
       }
     } else {
@@ -1139,7 +1184,10 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
       args.push("-vf", filters.join(","));
     }
   } else if (nvdec) {
-    args.push("-vf", cudaVideoFilter(downscale, tenBit));
+    // Keep NVDEC -> NVENC zero-copy in VRAM unless scaling or bit-depth conversion needs scale_cuda.
+    if (needsDepthOrScale) {
+      args.push("-vf", cudaVideoFilter(downscale, tenBit));
+    }
   } else if (downscale) {
     args.push("-vf", "scale=1920:1080");
   }
@@ -1160,8 +1208,69 @@ export function encodeArgs(source: string, dest: string, req: OptimizeRequest): 
   }
   if (req.backend === "videotoolbox") args.push("-pix_fmt", tenBit ? "p010le" : "nv12");
   else if (req.backend !== "vaapi" && !nvdec && !qsv) args.push("-pix_fmt", tenBit ? "p010le" : "yuv420p");
-  args.push("-c:a", "copy", ...subtitleEncodeArgs(req.report), dest);
+  if (directTrackArgs) {
+    args.push(...directTrackArgs.codecs, dest);
+  } else {
+    args.push("-c:a", "copy", ...subtitleEncodeArgs(req.report), dest);
+  }
   return args;
+}
+
+function singlePassTrackArgs(
+  plan: ExecutablePlan,
+  report: InspectionReport,
+  conservative: boolean,
+): { maps: string[]; codecs: string[] } {
+  const maps: string[] = [];
+  const codecs: string[] = [];
+  const replaced = new Set(plan.audio.filter((op) => op.op === "replace_aac" || op.op === "replace_downmix").map((op) => op.index));
+  const bitrate = conservative ? "128k" : "160k";
+  if (plan.audio.length === 0) {
+    maps.push("-map", "0:a?");
+    codecs.push("-c:a", "copy");
+  } else {
+    let outAudio = 0;
+    const seenCopy = new Set<number>();
+    for (const op of plan.audio) {
+      if ((op.op !== "keep" && op.op !== "add_downmix") || replaced.has(op.index) || seenCopy.has(op.index)) continue;
+      seenCopy.add(op.index);
+      maps.push("-map", `0:${op.index}`);
+      codecs.push(`-c:a:${outAudio}`, "copy");
+      if (op.op === "keep" && keepWritesLanguage(op) && op.language) {
+        codecs.push(`-metadata:s:a:${outAudio}`, `language=${op.language}`);
+      }
+      outAudio += 1;
+    }
+    for (const op of plan.audio) {
+      if (op.op !== "add_downmix" && op.op !== "replace_downmix" && op.op !== "replace_aac") continue;
+      const source = report.audio.find((track) => track.index === op.index);
+      const channels = op.op === "replace_aac" ? source?.channels ?? 2 : op.channels;
+      const language = source?.language || "und";
+      maps.push("-map", `0:${op.index}`);
+      codecs.push(`-c:a:${outAudio}`, "aac", `-ac:a:${outAudio}`, String(channels), `-b:a:${outAudio}`, bitrate);
+      if (language && language !== "und") {
+        codecs.push(`-metadata:s:a:${outAudio}`, `language=${language}`);
+      }
+      outAudio += 1;
+    }
+  }
+  if (plan.subtitles.length === 0) {
+    maps.push("-map", "0:s?");
+    codecs.push(...subtitleEncodeArgs(report));
+  } else {
+    let outSub = 0;
+    for (const op of plan.subtitles) {
+      if (op.op !== "keep") continue;
+      const track = report.subtitles.find((item) => item.index === op.index);
+      maps.push("-map", `0:${op.index}`);
+      codecs.push(`-c:s:${outSub}`, track && convertsToSubRip(track.codec) ? "srt" : "copy");
+      if (keepWritesLanguage(op) && op.language) {
+        codecs.push(`-metadata:s:s:${outSub}`, `language=${op.language}`);
+      }
+      outSub += 1;
+    }
+  }
+  return { maps, codecs };
 }
 
 const TEXT_SUBTITLE_CODECS = new Set([
@@ -1196,7 +1305,7 @@ function sizeModeRateControl(backend: OptimizeRequest["backend"], bitrate: strin
   if (backend === "vaapi") {
     return ["-rc_mode", "CBR", "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bufsize];
   }
-  return ["-rc", "cbr", "-multipass", "qres", "-rc-lookahead", "32", "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bufsize];
+  return ["-preset", "p3", "-rc", "cbr", "-multipass", "disabled", "-rc-lookahead", "16", "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bufsize];
 }
 
 export function nvencBitrate(req: OptimizeRequest, video: ExecutablePlan["video"] | undefined): number {

@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { ListSearch } from "../components/Search";
 import { useListParams } from "../use-list-params";
-import { api, type ClusterNode, type LibraryRow, type SeriesSummary } from "../api";
+import { api, cachedGet, type ClusterNode, type LibraryRow, type NodesPayload, type SeriesSummary, type SettingsPayload } from "../api";
 import { EncodeNodeSelect } from "../components/EncodeNodeSelect";
 import { Poster } from "../components/ListControls";
 import { Icons } from "../components/icons";
@@ -23,17 +23,23 @@ export function SeriesPage() {
   const requested = params.get("sort");
   const sort = requested === "episodes" || requested === "suggestions" ? requested : "title";
   const focus = query || work ? null : params.get("focus");
+  const cacheKey = `/api/library/series?offset=0&limit=50&sort=${sort}${work ? "&work=1" : ""}${query ? `&q=${encodeURIComponent(query)}` : ""}`;
   const list = usePagedList({
     loadPage: (offset, limit, signal) => api.series(offset, limit, sort, work, query, signal),
     keyOf: (row: SeriesSummary) => row.key,
     queryKey: JSON.stringify([sort, work, query]),
+    cacheKey,
   });
+  const cachedSettings = cachedGet<SettingsPayload>("/api/settings");
+  const cachedNodes = cachedGet<NodesPayload>("/api/nodes");
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [focusKey, setFocusKey] = useState<string | null>(null);
-  const [houseVideoTarget, setHouseVideoTarget] = useState<"hevc" | "av1">("hevc");
-  const [av1Available, setAv1Available] = useState(false);
-  const [nodes, setNodes] = useState<ClusterNode[]>([]);
-  const [defaultNodeId, setDefaultNodeId] = useState("");
+  const [houseVideoTarget, setHouseVideoTarget] = useState<"hevc" | "av1">(
+    cachedSettings?.tvVideoTarget === "av1" ? "av1" : "hevc",
+  );
+  const [av1Available, setAv1Available] = useState(Boolean(cachedNodes?.av1Available));
+  const [nodes, setNodes] = useState<ClusterNode[]>(cachedNodes?.nodes ?? []);
+  const [defaultNodeId, setDefaultNodeId] = useState(cachedNodes?.defaultEncodeNodeId ?? "");
 
   useEffect(() => {
     void api.settings().then((settings) => {
@@ -126,7 +132,7 @@ export function SeriesPage() {
   );
 }
 
-function SeriesGroup({
+const SeriesGroup = memo(function SeriesGroup({
   summary, focusId, refreshVersion, houseVideoTarget, av1Available, nodes, defaultNodeId, onRefresh,
 }: {
   summary: SeriesSummary;
@@ -305,4 +311,4 @@ function SeriesGroup({
       )}
     </article>
   );
-}
+});

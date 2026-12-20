@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { filePathsEqual, isTrustedRevision, readFileRevision, revisionsMatch } from "./file-revision.ts";
+import { filePathsEqual, isTrustedRevision, readFileRevision, readVerifiedFileRevision, revisionsMatchContent } from "./file-revision.ts";
 import type { PlaybackFileRevision } from "./types.ts";
 
 // Both nodes can derive the assigned filename after a restart without exposing the lease token on disk.
@@ -24,7 +24,7 @@ export function reviewFileRevision(
   if (!info.isFile() || !filePathsEqual(dirname(realpathSync(path)), realpathSync(reviewDir))) {
     throw new Error(UNSAFE_COPY);
   }
-  const output = readFileRevision(path);
+  const output = readVerifiedFileRevision(path);
   if (!isTrustedRevision(output) || output.fileId === readFileRevision(sourcePath).fileId) throw new Error(UNSAFE_COPY);
   return output;
 }
@@ -37,7 +37,7 @@ export function verifiedCopy(
   expected?: PlaybackFileRevision | null,
 ): PlaybackFileRevision {
   const current = reviewFileRevision(reviewDir, sourcePath, path);
-  if (!current || !size || current.sizeBytes !== size || (expected && !revisionsMatch(expected, current))) {
+  if (!current || !size || current.sizeBytes !== size || (expected && !revisionsMatchContent(expected, current, path))) {
     throw new Error(CHANGED_COPY);
   }
   return current;

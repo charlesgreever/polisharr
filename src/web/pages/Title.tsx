@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { api, type LibraryRow, type NodesPayload, type PlaybackRepairDraft, type PlaybackTitleSummary } from "../api";
+import { api, cachedGet, type LibraryRow, type NodesPayload, type PlaybackRepairDraft, type PlaybackTitleSummary } from "../api";
 import { EncodeTargetSelect } from "../components/EncodeTargetSelect";
 import { TitleFacts } from "../components/TitleFacts";
 import { TitleTracks } from "../components/TitleTracks";
@@ -36,8 +36,11 @@ function LoadTitle({ id, repairId }: { id: string; repairId: string | null }) {
   useEffect(() => {
     let current = true;
     setError("");
-    const availableNodes = api.nodes().catch((e: unknown) => ({ error: message(e) }));
-    void Promise.all([api.title(id), availableNodes, repairId ? api.playbackRepairDraft(repairId) : null])
+    const cachedNodes = cachedGet<NodesPayload>("/api/nodes");
+    const availableNodes = cachedNodes
+      ? Promise.resolve(cachedNodes)
+      : api.nodes().catch((e: unknown) => ({ error: message(e) }));
+    void Promise.all([api.title(id, true), availableNodes, repairId ? api.playbackRepairDraft(repairId) : null])
       .then(([detail, nodes, repair]) => {
         if (!current) return;
         if (repair && repair.itemId !== id) throw new Error("This playback repair belongs to a different title.");
@@ -102,6 +105,17 @@ function useCustomPreview(item: LibraryRow, draft: TitleDraft, enabled: boolean)
 
 function useFilePlan({ detail, repair, nodes }: LoadedTitle) {
   const [item, setItem] = useState(detail.item);
+  useEffect(() => {
+    const controller = new AbortController();
+    void api.titleLinks(detail.item.id, controller.signal)
+      .then(({ links }) => {
+        if (!controller.signal.aborted && Array.isArray(links) && links.length > 0) {
+          setItem((current) => (current.id === detail.item.id ? { ...current, links } : current));
+        }
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [detail.item.id]);
   const [draft, setDraft] = useState(() => titleDraft(item, repair?.draft));
   const [mode, setMode] = useState<"suggested" | "custom">(item.suggestedPlan && !repair ? "suggested" : "custom");
   const [nodeId, setNodeId] = useState(nodes.defaultEncodeNodeId);

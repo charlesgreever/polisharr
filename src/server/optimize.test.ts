@@ -640,14 +640,118 @@ describe("review capacity", () => {
 });
 
 describe("ffmpeg encode arguments", () => {
-  it("removes tracks in one mandatory MKV encode and preserves the size-only check", () => {
+  it("combines mandatory encodes with track changes in one pass and preserves optional size-only and MP4 remux checks", () => {
     const plan = planFromSuggestion({ ...suggestion, actions: ["tracks", "transcode"], keepAudio: [1], stripAudio: [2], mustEncode: true });
     expect(optimizeSteps("movie.mkv", plan)).toEqual(["encode"]);
     expect(optimizeSteps("movie.iso", planFromSuggestion({ ...suggestion, actions: ["remux"] }))).toEqual(["iso_remux"]);
-    expect(optimizeSteps("movie.mp4", plan)).toEqual(["mux", "encode"]);
+    expect(optimizeSteps("movie.mp4", plan)).toEqual(["encode"]);
+    expect(optimizeSteps("movie.mp4", { ...plan, remuxInput: true })).toEqual(["mux", "encode"]);
     if (plan.video.kind !== "size") throw new Error("Missing video plan");
     expect(optimizeSteps("movie.mkv", { ...plan, video: { ...plan.video, mustEncode: false } })).toEqual(["mux", "encode"]);
-    expect(optimizeSteps("movie.mkv", { ...plan, audio: [...plan.audio, { op: "keep", index: 5, language: "eng" }] })).toEqual(["mux", "encode"]);
+    expect(optimizeSteps("movie.mkv", { ...plan, audio: [...plan.audio, { op: "keep", index: 5, language: "eng" }] })).toEqual(["encode"]);
+    const withStereo = planFromSuggestion({ ...suggestion, actions: ["tracks", "add_stereo", "transcode"], keepAudio: [1], stripAudio: [2], mustEncode: true });
+    expect(optimizeSteps("movie.mkv", withStereo)).toEqual(["encode"]);
+  });
+
+  it("runs stereo creation, track drop, and language tagging in a single ffmpeg pass without mkvmerge", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "polisharr-single-pass-"));
+    try {
+      const sourcePath = join(dir, "episode.mkv");
+      const reviewDir = join(dir, "review");
+      const ffmpeg = join(dir, "ffmpeg.cjs");
+      const ffprobe = join(dir, "ffprobe.cjs");
+      const argsLog = join(dir, "args.json");
+      await writeFile(sourcePath, "source");
+      await writeFile(ffmpeg, [
+        "#!/usr/bin/env node",
+        "const fs = require('node:fs');",
+        `fs.writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)));`,
+        "fs.writeFileSync(process.argv.at(-1), 'encoded');",
+      ].join("\n"));
+      await writeFile(ffprobe, [
+        "#!/usr/bin/env node",
+        "const fs = require('node:fs');",
+        "const encoded = fs.readFileSync(process.argv.at(-1), 'utf8') === 'encoded';",
+        "process.stdout.write(JSON.stringify({",
+        "  format: { duration: '3600' },",
+        "  streams: encoded ? [",
+        "    { index: 0, codec_type: 'video', codec_name: 'hevc', width: 1920, height: 1080, bits_per_raw_sample: '8' },",
+        "    { index: 1, codec_type: 'audio', codec_name: 'ac3', channels: 6, tags: { language: 'eng' } },",
+        "    { index: 2, codec_type: 'audio', codec_name: 'aac', channels: 2, tags: { language: 'eng' } },",
+        "    { index: 3, codec_type: 'subtitle', codec_name: 'subrip', tags: { language: 'eng' } }",
+        "  ] : [",
+        "    { index: 0, codec_type: 'video', codec_name: 'h264', width: 1920, height: 1080, bits_per_raw_sample: '8' },",
+        "    { index: 1, codec_type: 'audio', codec_name: 'ac3', channels: 6, bit_rate: '640000', tags: { language: 'eng' } },",
+        "    { index: 2, codec_type: 'audio', codec_name: 'ac3', channels: 6, bit_rate: '640000', tags: { language: 'spa' } },",
+        "    { index: 3, codec_type: 'subtitle', codec_name: 'subrip', tags: { language: 'und' } }",
+        "  ]",
+        "}));",
+      ].join("\n"));
+      await Promise.all([chmod(ffmpeg, 0o755), chmod(ffprobe, 0o755)]);
+      const targetBytes = 2_000_000_000;
+      const plan = planFromSuggestion({
+        ...suggestion,
+        actions: ["tracks", "add_stereo", "transcode"],
+        mustEncode: true,
+        keepAudio: [1],
+        stripAudio: [2],
+        keepSubs: [3],
+        stripSubs: [],
+        keepSubsLanguages: { "3": "eng" },
+        now: { codec: "h264", quality: "WEBDL-1080p", sizeBytes: 4_000_000_000, sizePerHourGb: 4 },
+        after: { codec: "hevc", quality: null, sizeBytes: targetBytes, sizePerHourGb: 2 },
+      });
+      const result = await ffmpegOptimizer({ capacity: async () => 20 * 1024 ** 3 })({
+        sourcePath,
+        reviewDir,
+        plan,
+        report: {
+          sourceSig: "episode.mkv|6",
+          sourceMethod: "ffprobe",
+          listingState: "complete",
+          durationSec: 3600,
+          sizeBytes: 4_000_000_000,
+          sizePerHourGb: 4,
+          videoCodec: "h264",
+          width: 1920,
+          height: 1080,
+          bitDepth: 8,
+          hdr: "none",
+          audio: [
+            { index: 1, language: "eng", channels: 6, codec: "ac3", title: "", untagged: false, commentary: false, bitrateBps: 640_000 },
+            { index: 2, language: "spa", channels: 6, codec: "ac3", title: "", untagged: false, commentary: false, bitrateBps: 640_000 },
+          ],
+          subtitles: [
+            { index: 3, language: "und", codec: "subrip", title: "", untagged: true, forced: false, sdh: false },
+          ],
+          hasChapters: false,
+          hasAttachments: false,
+        },
+        target: "hevc",
+        backend: "cuda",
+        ffmpeg,
+        ffprobe,
+        mkvmerge: join(dir, "must-not-run-mkvmerge"),
+        conservative: false,
+      });
+      expect(result.stageMs?.mux).toBeUndefined();
+      expect(result.stageMs?.tracks).toBeUndefined();
+      const captured = JSON.parse(readFileSync(argsLog, "utf8")) as string[];
+      expect(captured).toContain("-c:a:0");
+      expect(captured[captured.indexOf("-c:a:0") + 1]).toBe("copy");
+      expect(captured).toContain("-c:a:1");
+      expect(captured[captured.indexOf("-c:a:1") + 1]).toBe("aac");
+      expect(captured[captured.indexOf("-ac:a:1") + 1]).toBe("2");
+      expect(captured[captured.indexOf("-b:a:1") + 1]).toBe("160k");
+      expect(captured[captured.indexOf("-metadata:s:a:1") + 1]).toBe("language=eng");
+      expect(captured[captured.indexOf("-metadata:s:s:0") + 1]).toBe("language=eng");
+      expect(captured).not.toContain("0:2");
+      // Video bitrate reserves both copied 640k AC-3 and generated 160k AAC stereo.
+      const expectedBitrate = videoBitrateForTarget({ targetBytes, durationSec: 3600, audioBitrateBps: 640_000 + 160_000 });
+      expect(Number(captured[captured.indexOf("-b:v") + 1])).toBe(expectedBitrate);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("hides the banner and uses a 10-bit NVENC profile", () => {
@@ -688,7 +792,7 @@ describe("ffmpeg encode arguments", () => {
     expect(args.indexOf("-hwaccel")).toBeLessThan(args.indexOf("-i"));
     expect(args[args.indexOf("-hwaccel") + 1]).toBe("cuda");
     expect(args[args.indexOf("-hwaccel_output_format") + 1]).toBe("cuda");
-    expect(args.join(" ")).toContain("scale_cuda=format=p010,hwdownload,format=p010le");
+    expect(args).not.toContain("-vf");
     expect(args).not.toContain("-auto_conversion_filters");
     expect(args).not.toContain("-noauto_conversion_filters");
     expect(args).toContain("-reinit_filter:v");
@@ -712,32 +816,33 @@ describe("ffmpeg encode arguments", () => {
     expect(args.join(" ")).not.toContain("vpp_qsv");
   });
 
-  it("downloads CUDA frames after scale so ffmpeg 7 can rebuild the graph when color tags arrive late", () => {
+  it("keeps same-depth CUDA encodes zero-copy and downloads only when scaling or changing bit depth", () => {
     const plan = planFromSuggestion({ ...suggestion, actions: ["transcode"] });
-    const args = encodeArgs(source, "/tmp/out.mkv", {
+    const baseReport: InspectionReport = {
+      sourceSig: "p|1",
+      sourceMethod: "ffprobe",
+      listingState: "complete",
+      durationSec: 1320,
+      sizeBytes: 800_000_000,
+      sizePerHourGb: 2,
+      videoCodec: "h264",
+      width: 1920,
+      height: 1080,
+      bitDepth: 8,
+      hdr: "none",
+      audio: [],
+      subtitles: [],
+      hasChapters: false,
+      hasAttachments: false,
+    };
+    const sameDepth = encodeArgs(source, "/tmp/out.mkv", {
       sourcePath: source,
       reviewDir: "/tmp/review",
       plan: {
         ...plan,
         video: { kind: "size", codec: "av1", targetBytes: 400_000_000, downscale1080p: false, bitDepth: 8 },
       },
-      report: {
-        sourceSig: "p|1",
-        sourceMethod: "ffprobe",
-        listingState: "complete",
-        durationSec: 1320,
-        sizeBytes: 800_000_000,
-        sizePerHourGb: 2,
-        videoCodec: "h264",
-        width: 1920,
-        height: 1080,
-        bitDepth: 8,
-        hdr: "none",
-        audio: [],
-        subtitles: [],
-        hasChapters: false,
-        hasAttachments: false,
-      },
+      report: baseReport,
       target: "av1",
       backend: "cuda",
       ffmpeg: "ffmpeg",
@@ -745,11 +850,28 @@ describe("ffmpeg encode arguments", () => {
       mkvmerge: "mkvmerge",
       conservative: false,
     });
-    expect(args).toContain("av1_nvenc");
-    expect(args.join(" ")).toContain("scale_cuda=format=nv12,hwdownload,format=nv12");
-    expect(args).not.toContain("-noauto_conversion_filters");
-    expect(args[args.indexOf("-reinit_filter:v") + 1]).toBe("0");
-    expect(args.indexOf("-reinit_filter:v")).toBeLessThan(args.indexOf("-i"));
+    expect(sameDepth).toContain("av1_nvenc");
+    expect(sameDepth).not.toContain("-vf");
+    expect(sameDepth).not.toContain("-noauto_conversion_filters");
+    expect(sameDepth[sameDepth.indexOf("-reinit_filter:v") + 1]).toBe("0");
+    expect(sameDepth.indexOf("-reinit_filter:v")).toBeLessThan(sameDepth.indexOf("-i"));
+
+    const convertedDepth = encodeArgs(source, "/tmp/out.mkv", {
+      sourcePath: source,
+      reviewDir: "/tmp/review",
+      plan: {
+        ...plan,
+        video: { kind: "size", codec: "av1", targetBytes: 400_000_000, downscale1080p: false, bitDepth: 10 },
+      },
+      report: baseReport,
+      target: "av1",
+      backend: "cuda",
+      ffmpeg: "ffmpeg",
+      ffprobe: "ffprobe",
+      mkvmerge: "mkvmerge",
+      conservative: false,
+    });
+    expect(convertedDepth.join(" ")).toContain("scale_cuda=format=p010,hwdownload,format=p010le");
   });
 
   it("uses CBR so CUDA size-mode AV1 and HEVC share a hard bitrate cap", () => {
@@ -814,9 +936,10 @@ describe("ffmpeg encode arguments", () => {
         category: "movie1080p",
       },
     });
+    expect(hevc[hevc.indexOf("-preset") + 1]).toBe("p3");
     expect(hevc[hevc.indexOf("-rc") + 1]).toBe("cbr");
-    expect(hevc[hevc.indexOf("-multipass") + 1]).toBe("qres");
-    expect(hevc[hevc.indexOf("-rc-lookahead") + 1]).toBe("32");
+    expect(hevc[hevc.indexOf("-multipass") + 1]).toBe("disabled");
+    expect(hevc[hevc.indexOf("-rc-lookahead") + 1]).toBe("16");
     expect(hevc[hevc.indexOf("-bufsize") + 1]).toBe(String(Number(hevc[hevc.indexOf("-b:v") + 1]) * 2));
     expect(av1).toContain("av1_nvenc");
     expect(av1[av1.indexOf("-rc") + 1]).toBe("cbr");
@@ -939,7 +1062,7 @@ describe("ffmpeg encode arguments", () => {
       conservative: false,
     });
     expect(args).toContain("av1_nvenc");
-    expect(args.join(" ")).toContain("scale_cuda=format=p010,hwdownload,format=p010le");
+    expect(args).not.toContain("-vf");
     expect(args).not.toContain("main10");
   });
 
@@ -1186,7 +1309,7 @@ describe("ffmpeg encode arguments", () => {
     expect(args[args.indexOf("-hwaccel_output_format") + 1]).toBe("qsv");
     expect(args.indexOf("-hwaccel")).toBeLessThan(args.indexOf("-i"));
     expect(args.indexOf("-reinit_filter:v")).toBeLessThan(args.indexOf("-i"));
-    expect(args.join(" ")).toContain("vpp_qsv=format=nv12");
+    expect(args).not.toContain("-vf");
     expect(args).toContain("-qsv_device");
     expect(args[args.indexOf("-qsv_device") + 1]).toBe("/dev/dri/renderD128");
   });

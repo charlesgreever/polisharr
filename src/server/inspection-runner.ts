@@ -1,4 +1,4 @@
-import { isTrustedRevision, readFileRevision, revisionsMatch } from "./file-revision.ts";
+import { isTrustedRevision, readFileRevision, readVerifiedFileRevision, revisionsMatch, revisionsMatchContent } from "./file-revision.ts";
 import { access, stat } from "node:fs/promises";
 import type { Store } from "./store.ts";
 import type { InspectionReport, LibraryItem } from "./types.ts";
@@ -61,18 +61,45 @@ export function createInspectionRunner(opts: InspectionRunnerOptions) {
       publishInspect(false, 0, counts);
       return;
     }
+    const concurrency = Math.max(1, Math.min(opts.store.getSettings().inspectConcurrency, pending.length));
+    let cursor = 0;
     let remaining = pending.length;
-    for (const id of pending) {
-      publishInspect(true, --remaining, counts);
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      const item = opts.store.getItem(id);
-      // An earlier episode may have supplied this file's report while it waited.
-      if (item && inspectStillOpen(item)) {
-        const result = await inspectItem(item);
-        if (!result.ok && opts.store.fileErrorReason(item.path)) counts.failed += 1;
+    const inFlightPaths = new Map<string, Promise<ReinspectionResult>>();
+
+    async function inspectDeduplicated(item: LibraryItem): Promise<ReinspectionResult> {
+      const key = item.path ? `${item.instanceId}|${item.path}|${item.sizeBytes}` : "";
+      const active = key ? inFlightPaths.get(key) : undefined;
+      if (active) {
+        await active;
+        if (!inspectStillOpen(item)) {
+          const existing = opts.store.getInspection(item.id);
+          return existing ? { ok: true, report: existing } : { ok: false, warning: opts.store.fileErrorReason(item.path) ?? "Inspection failed." };
+        }
       }
-      priority.delete(id);
+      const task = inspectItem(item).finally(() => {
+        if (key && inFlightPaths.get(key) === task) inFlightPaths.delete(key);
+      });
+      if (key) inFlightPaths.set(key, task);
+      return task;
     }
+
+    async function worker(): Promise<void> {
+      while (cursor < pending.length) {
+        const id = pending[cursor++];
+        if (!id) break;
+        publishInspect(true, --remaining, counts);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const item = opts.store.getItem(id);
+        // An earlier episode may have supplied this file's report while it waited.
+        if (item && inspectStillOpen(item)) {
+          const result = await inspectDeduplicated(item);
+          if (!result.ok && opts.store.fileErrorReason(item.path)) counts.failed += 1;
+        }
+        priority.delete(id);
+      }
+    }
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
     publishInspect(false, leftoverCount(), opts.store.inspectionCounts());
   }
 
@@ -140,7 +167,7 @@ export function createInspectionRunner(opts: InspectionRunnerOptions) {
       return { ok: false, warning };
     }
     try {
-      const inspectedRevision = readFileRevision(item.path);
+      const inspectedRevision = readVerifiedFileRevision(item.path);
       const probed = isIsoPath(item.path) ? null : (
         opts.probe
           ? await opts.probe(item.path, item.sizeBytes)
@@ -157,7 +184,7 @@ export function createInspectionRunner(opts: InspectionRunnerOptions) {
           );
       const reason = probed ? await truncatedCopyReason(opts, item.path, item.sizeBytes, probed) : null;
       if (!opts.store.fileStillCurrent(item)) return { ok: false, warning: "The library file changed during inspection." };
-      if (isTrustedRevision(inspectedRevision) && !revisionsMatch(inspectedRevision, readFileRevision(item.path))) {
+      if (isTrustedRevision(inspectedRevision) && !revisionsMatchContent(inspectedRevision, readFileRevision(item.path), item.path)) {
         return { ok: false, warning: "The library file changed during inspection." };
       }
       report.inspectedRevision = inspectedRevision;

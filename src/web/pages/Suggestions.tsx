@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, formatGbHour, formatSize, type ClusterNode, type SuggestionFilters, type SuggestionRow } from "../api";
+import { api, cachedGet, formatGbHour, formatSize, type ClusterNode, type NodesPayload, type SuggestionFilters, type SuggestionRow } from "../api";
 import { ConfirmAll, DetailToggle, LoadedSelection, SizeComparison } from "../components/DecisionControls";
 import { EncodeNodeSelect } from "../components/EncodeNodeSelect";
 import { Icons } from "../components/icons";
@@ -30,10 +30,11 @@ export function SuggestionsPage() {
   const [confirmAll, setConfirmAll] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState<{ text: string; id?: string }>();
-  const [nodes, setNodes] = useState<ClusterNode[]>([]);
+  const cachedNodes = cachedGet<NodesPayload>("/api/nodes");
+  const [nodes, setNodes] = useState<ClusterNode[]>(cachedNodes?.nodes ?? []);
   const [nodeError, setNodeError] = useState("");
-  const [defaultNodeId, setDefaultNodeId] = useState("");
-  const [node, setNode] = useState("");
+  const [defaultNodeId, setDefaultNodeId] = useState(cachedNodes?.defaultEncodeNodeId ?? "");
+  const [node, setNode] = useState(cachedNodes?.defaultEncodeNodeId ?? "");
 
   useEffect(() => {
     void api.nodes().then((payload) => {
@@ -43,8 +44,11 @@ export function SuggestionsPage() {
     }).catch(() => setNodeError("Could not load encode nodes. Jobs will use the default setting."));
   }, []);
 
+  const cacheParams = new URLSearchParams({ q: query, offset: "0", limit: "50", sort });
+  for (const [key, value] of Object.entries(filters)) if (value !== undefined) cacheParams.set(key, String(value));
   const list = usePagedList({
     queryKey: JSON.stringify([query, filters, sort]),
+    cacheKey: `/api/suggestions?${cacheParams}`,
     loadPage: (offset, limit, signal) => api.suggestions(query, filters, offset, limit, sort, signal),
     keyOf: (row: SuggestionRow) => row.id,
   });

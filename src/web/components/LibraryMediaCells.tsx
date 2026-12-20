@@ -1,5 +1,5 @@
 import { Link } from "react-router-dom";
-import { useState } from "react";
+import { memo, useState } from "react";
 import { api, formatGbHour, formatSize, type LibraryRow } from "../api";
 import { libraryRowView } from "../library-row";
 import { EncodeTargetSelect } from "./EncodeTargetSelect";
@@ -51,7 +51,7 @@ export function LibraryMediaHeaders({
   );
 }
 
-export function LibraryMediaRow({
+export const LibraryMediaRow = memo(function LibraryMediaRow({
   item,
   onDone,
   onHealth,
@@ -112,7 +112,7 @@ export function LibraryMediaRow({
       )}
     </>
   );
-}
+});
 
 function planSummary(item: LibraryRow) {
   const actions = item.suggestion?.actions ?? [];

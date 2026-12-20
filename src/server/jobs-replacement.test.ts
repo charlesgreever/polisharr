@@ -1,5 +1,5 @@
 import { parseRemoteJobDocument } from "./cluster.ts";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -906,6 +906,45 @@ describe("encode again", () => {
     expect(readFileSync(ctx.sidecarPath, "utf8")).toBe("SIDECAR!!!");
     expect(ctx.store.getReview("rev-1")?.status).toBe("pending");
     expect(ctx.store.historyPage(0, 10).items.filter((row) => row.outcome === "kept")).toHaveLength(0);
+  });
+
+  it("completes direct write when mtime or inode changes during encode without altering file bytes", async () => {
+    const ctx = harness();
+    const queued = ctx.jobs.enqueueCustom(ctx.itemId, copyPlan("direct"), { assignedNodeId: "worker-1" });
+    if (!("id" in queued)) throw new Error(queued.error);
+    const [claim] = ctx.jobs.claimForNode("worker-1", 1);
+    // Simulate NAS mtime update and overnight mover inode change while bytes stay identical.
+    const moved = `${ctx.sourcePath}.mover`;
+    copyFileSync(ctx.sourcePath, moved);
+    renameSync(moved, ctx.sourcePath);
+    utimesSync(ctx.sourcePath, new Date(1_700_000_000_000), new Date(1_700_000_000_000));
+
+    writeFileSync(claim.outputPath, "SIDECAR!!!");
+    const done = await ctx.jobs.completeRemote(queued.id, claim.leaseToken, claim.outputPath, {
+      ...reportFor(claim.outputPath, 10),
+    });
+    expect(done).toEqual({ ok: true });
+    await vi.waitFor(() => expect(ctx.store.listReviews()).toHaveLength(0));
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("SIDECAR!!!");
+  });
+
+  it("refuses direct write when bytes change during encode even at the exact same file size", async () => {
+    const ctx = harness();
+    const queued = ctx.jobs.enqueueCustom(ctx.itemId, copyPlan("direct"), { assignedNodeId: "worker-1" });
+    if (!("id" in queued)) throw new Error(queued.error);
+    const [claim] = ctx.jobs.claimForNode("worker-1", 1);
+    // Exact same 9-byte length as "ORIGINAL!", different content.
+    writeFileSync(ctx.sourcePath, "UPGRADED!");
+    utimesSync(ctx.sourcePath, new Date(1_700_000_000_000), new Date(1_700_000_000_000));
+
+    writeFileSync(claim.outputPath, "SIDECAR!!!");
+    const done = await ctx.jobs.completeRemote(queued.id, claim.leaseToken, claim.outputPath, {
+      ...reportFor(claim.outputPath, 10),
+    });
+    expect(done).toEqual({ ok: true });
+    const review = ctx.store.getReviewForJob(queued.id);
+    expect(review).toMatchObject({ status: "pending", error: SOURCE_CHANGED });
+    expect(readFileSync(ctx.sourcePath, "utf8")).toBe("UPGRADED!");
   });
 
   it("queues the same plan when the card still has the previous sentence", async () => {

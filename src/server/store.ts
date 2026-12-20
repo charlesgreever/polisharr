@@ -42,7 +42,7 @@ import type {
 } from "./types.ts";
 import { activityOutcomes, PLAYBACK_HISTORY_DAYS, PLAYBACK_HISTORY_MAX } from "./types.ts";
 import { suggestionWorkKey } from "./suggest.ts";
-import { isTrustedRevision, parseFileRevision, readFileRevision } from "./file-revision.ts";
+import { isTrustedRevision, parseFileRevision, readVerifiedFileRevision } from "./file-revision.ts";
 import { parseAudioMix, parseVideoTarget, type AudioMix } from "./types.ts";
 import { normalizeInspection } from "./inspect.ts";
 import { displayTitle, displayTitleForFile, foldSearchText, titleSearchKey, titleSearchText, tokenize } from "./titles.ts";
@@ -111,10 +111,16 @@ export type StoredInstance = {
 
 export class Store {
   readonly db: Database.Database;
+  private settingsCache: Settings | null = null;
 
   constructor(path: string) {
     this.db = new Database(path);
     this.db.pragma("journal_mode = WAL");
+    this.db.pragma("synchronous = NORMAL");
+    this.db.pragma("cache_size = -32000");
+    this.db.pragma("temp_store = MEMORY");
+    this.db.pragma("mmap_size = 134217728");
+    this.db.pragma("busy_timeout = 5000");
     this.db.function("search_fold", { deterministic: true }, (text) => text == null ? null : foldSearchText(String(text)));
     this.migrate();
   }
@@ -304,6 +310,12 @@ export class Store {
       );
     `);
     this.ensureColumn("suggestions", "dismissal_key", "TEXT");
+    this.ensureColumn("suggestions", "estimated_savings_bytes", "INTEGER");
+    this.db.exec(`
+      UPDATE suggestions
+      SET estimated_savings_bytes = CAST(json_extract(payload, '$.estimatedSavingsBytes') AS INTEGER)
+      WHERE estimated_savings_bytes IS NULL AND json_extract(payload, '$.estimatedSavingsBytes') IS NOT NULL;
+    `);
     this.ensureColumn("jobs", "position", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("jobs", "phase", "TEXT NOT NULL DEFAULT 'queued'");
     this.ensureColumn("jobs", "progress", "REAL NOT NULL DEFAULT 0");
@@ -426,6 +438,7 @@ export class Store {
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS suggestions_dismissals ON suggestions(item_id, dismissal_key) WHERE dismissed = 1;
       CREATE INDEX IF NOT EXISTS suggestions_open_item ON suggestions(item_id) WHERE dismissed = 0;
+      CREATE INDEX IF NOT EXISTS suggestions_savings ON suggestions(estimated_savings_bytes DESC, id) WHERE dismissed = 0;
       CREATE INDEX IF NOT EXISTS library_search_title ON library_items(search_title, season, episode, id);
       CREATE INDEX IF NOT EXISTS movies_title ON library_items(LOWER(title), id) WHERE type = 'movie';
       CREATE INDEX IF NOT EXISTS movies_size ON library_items(size_bytes DESC, LOWER(title), id) WHERE type = 'movie';
@@ -507,13 +520,35 @@ export class Store {
     return row?.value;
   }
 
+  transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn)();
+  }
+
+  getPosterBytes(id: string): { bytes: Buffer | null; remoteUrl: string | null } | undefined {
+    const row = this.db.prepare("SELECT poster_bytes, poster_remote FROM library_items WHERE id = ?").get(id) as
+      | { poster_bytes: Buffer | null; poster_remote: string | null }
+      | undefined;
+    if (!row) return undefined;
+    return { bytes: row.poster_bytes ?? null, remoteUrl: row.poster_remote ?? null };
+  }
+
+  savePosterBytes(id: string, bytes: Buffer): void {
+    this.db.prepare("UPDATE library_items SET poster_bytes = ? WHERE id = ?").run(bytes, id);
+  }
+
   getSettings(): Settings {
+    if (this.settingsCache) return this.settingsCache;
     const row = this.db.prepare("SELECT value FROM settings WHERE key = 'app'").get() as { value: string } | undefined;
-    if (!row) return parseStoredSettings({});
+    if (!row) {
+      this.settingsCache = parseStoredSettings({});
+      return this.settingsCache;
+    }
     try {
-      return parseStoredSettings(JSON.parse(row.value));
+      this.settingsCache = parseStoredSettings(JSON.parse(row.value));
+      return this.settingsCache;
     } catch {
-      return parseStoredSettings({});
+      this.settingsCache = parseStoredSettings({});
+      return this.settingsCache;
     }
   }
 
@@ -530,6 +565,7 @@ export class Store {
       this.db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('app', ?)").run(JSON.stringify(next));
       this.db.prepare("UPDATE nodes SET concurrency = ? WHERE id = ?").run(next.concurrency, this.localNodeId());
     })();
+    this.settingsCache = null;
   }
 
   userCount(): number {
@@ -1100,7 +1136,7 @@ export class Store {
 
   saveInspection(itemId: string, report: InspectionReport): void {
     const inspectedRevision = report.inspectedRevision === undefined
-      ? readFileRevision(this.getItem(itemId)?.path ?? "")
+      ? readVerifiedFileRevision(this.getItem(itemId)?.path ?? "")
       : report.inspectedRevision;
     this.db
       .prepare("INSERT OR REPLACE INTO inspections (item_id, source_sig, report) VALUES (?, ?, ?)")
@@ -1150,7 +1186,12 @@ export class Store {
     if (!suggestion) return undefined;
     const id = suggestion.id || randomUUID();
     const stored = { ...suggestion, id, itemId };
-    this.db.prepare("INSERT INTO suggestions (id, item_id, payload, dismissed) VALUES (?, ?, ?, 0)").run(id, itemId, JSON.stringify(stored));
+    const savings = typeof stored.estimatedSavingsBytes === "number" && Number.isFinite(stored.estimatedSavingsBytes)
+      ? Math.round(stored.estimatedSavingsBytes)
+      : null;
+    this.db
+      .prepare("INSERT INTO suggestions (id, item_id, payload, dismissed, estimated_savings_bytes) VALUES (?, ?, ?, 0, ?)")
+      .run(id, itemId, JSON.stringify(stored), savings);
     return stored;
   }
 
@@ -3465,9 +3506,9 @@ function joinedDisplayTitle(row: Record<string, unknown>, fallback: string): str
 function suggestionOrder(sort: "title" | "savings"): string {
   const title = "LOWER(COALESCE(i.show_title, i.title, s.item_id)), i.season, i.episode, s.id";
   if (sort !== "savings") return title;
-  return `CASE WHEN json_extract(s.payload, '$.estimatedSavingsBytes') IS NULL
-              OR json_extract(s.payload, '$.estimatedSavingsBytes') <= 0 THEN 1 ELSE 0 END,
-         json_extract(s.payload, '$.estimatedSavingsBytes') DESC,
+  return `CASE WHEN s.estimated_savings_bytes IS NULL
+              OR s.estimated_savings_bytes <= 0 THEN 1 ELSE 0 END,
+         s.estimated_savings_bytes DESC,
          ${title}`;
 }
 

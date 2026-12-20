@@ -134,6 +134,22 @@ async function fetchArrWebIds(
   }
 }
 
+const PLEX_IDENTITY_TTL_MS = 5 * 60 * 1_000;
+const plexIdentityCache = new Map<string, { id: string; at: number }>();
+
+async function cachedPlexMachineId(baseUrl: string, token: string, httpFetch: typeof fetch): Promise<string | null> {
+  const key = trimUrl(baseUrl);
+  const hit = plexIdentityCache.get(key);
+  if (hit && Date.now() - hit.at < PLEX_IDENTITY_TTL_MS) return hit.id;
+  const identity = await playerJson(httpFetch, `${key}/identity`, { "X-Plex-Token": token, Accept: "application/json" });
+  const machineId = plexMachineId(identity);
+  if (machineId) {
+    if (plexIdentityCache.size >= 32) plexIdentityCache.clear();
+    plexIdentityCache.set(key, { id: machineId, at: Date.now() });
+  }
+  return machineId;
+}
+
 export async function lookupPlexLink(
   baseUrl: string,
   token: string,
@@ -141,8 +157,7 @@ export async function lookupPlexLink(
   httpFetch: typeof fetch,
 ): Promise<ExternalLink | null> {
   try {
-    const identity = await playerJson(httpFetch, `${trimUrl(baseUrl)}/identity`, { "X-Plex-Token": token, Accept: "application/json" });
-    const machineId = plexMachineId(identity);
+    const machineId = await cachedPlexMachineId(baseUrl, token, httpFetch);
     if (!machineId) return null;
     const ratingKey = await plexRatingKey(baseUrl, token, filePath, httpFetch);
     if (!ratingKey) return null;

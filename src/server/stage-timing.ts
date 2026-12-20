@@ -4,6 +4,7 @@ export const stageLabels = {
   tracks: "Convert tracks",
   mux: "Combine tracks",
   probe: "Inspect streams",
+  audioScan: "Measure audio",
   encode: "Encode video",
   save: "Save copy",
   validate: "Verify copy",

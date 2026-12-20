@@ -547,7 +547,7 @@ describe("mkvmerge arguments", () => {
         "  format: { duration: '1422' },",
         "  streams: [",
         "    { index: 0, codec_type: 'video', codec_name: body.startsWith('encoded') ? 'hevc' : 'h264', width: 1920, height: 1080, bits_per_raw_sample: '8' },",
-        "    { index: 1, codec_type: 'audio', codec_name: 'aac', channels: 2, tags: { language: 'eng' } },",
+        "    { index: 1, codec_type: 'audio', codec_name: 'aac', channels: 2, bit_rate: '192000', tags: { language: 'eng' } },",
         "    ...(captions ? [{ index: 2, codec_type: 'subtitle', codec_name: 'subrip', tags: { language: 'eng' } }] : [])",
         "  ]",
         "}));",
@@ -1934,7 +1934,7 @@ describe("ISO remux and custom audio arguments", () => {
         "  format: { duration: '3600' },",
         "  streams: [",
         "    { index: 0, codec_type: 'video', codec_name: 'hevc', width: 1920, height: 1080, bits_per_raw_sample: '8' },",
-        "    { index: 1, codec_type: 'audio', codec_name: 'truehd', channels: 8, tags: { language: 'eng', title: 'TrueHD Atmos 7.1' } }",
+        "    { index: 1, codec_type: 'audio', codec_name: 'truehd', channels: 8, bit_rate: '5000000', tags: { language: 'eng', title: 'TrueHD Atmos 7.1' } }",
         "  ]",
         "}));",
       ].join("\n"));
@@ -2023,7 +2023,7 @@ describe("ISO remux and custom audio arguments", () => {
         "  streams: [",
         "    { index: 0, codec_type: 'video', codec_name: encoded ? 'hevc' : 'h264', width: 1920, height: 1080, bits_per_raw_sample: '8' },",
         "    ...encoded ? [] : [{ index: 2, codec_type: 'audio', codec_name: 'ac3', channels: 6 }],",
-        "    { index: 1, codec_type: 'audio', codec_name: 'truehd', channels: 8, tags: { language: 'eng' } }",
+        "    { index: 1, codec_type: 'audio', codec_name: 'truehd', channels: 8, bit_rate: '5000000', tags: { language: 'eng' } }",
         "  ]",
         "}));",
       ].join("\n"));

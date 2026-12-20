@@ -31,11 +31,11 @@ export function aggressiveTargetBytes(previousTargetBytes: number): number {
 }
 
 export function typicalAudioBitrateBps(track: AudioBitrateTrack, durationSec?: number): number {
-  if (track.bitrateBps && track.bitrateBps > 0) return track.bitrateBps;
-  // Lossless tracks usually have no bit_rate in ffprobe; use the measured track size.
+  // Whole-track bytes include extensions that a core bitrate can omit.
   if (track.sizeBytes && track.sizeBytes > 0 && durationSec && durationSec > 1) {
     return Math.round((track.sizeBytes * 8) / durationSec);
   }
+  if (track.bitrateBps && track.bitrateBps > 0) return track.bitrateBps;
   const codec = `${track.codec} ${track.title ?? ""}`.toLowerCase();
   const channels = Math.max(1, track.channels || 2);
   if (/truehd|mlp/.test(codec)) return channels > 6 ? 5_000_000 : 3_000_000;

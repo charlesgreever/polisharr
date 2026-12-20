@@ -1,3 +1,4 @@
+import { AudioPacketSizes } from "./audio-packets.ts";
 import { StageTimer, type StageTimes } from "./stage-timing.ts";
 import { convertsToSubRip } from "../subtitle-output.ts";
 import { isExecutablePlan } from "./execution-input.ts";
@@ -311,13 +312,36 @@ function copiedTrackBitrate(report: InspectionReport, durationSec: number): numb
   return copiedAudioBitrateBps(report.audio, durationSec) + copiedSubtitleBitrateBps(report.subtitles, durationSec);
 }
 
+function withinSizeTarget(plan: ExecutablePlan, working: InspectionReport): boolean {
+  if (plan.video.kind !== "size" || plan.video.mustEncode !== false) return false;
+  const hours = Math.max(working.durationSec, 1) / 3600;
+  return !exceedsSizeCap(working.sizePerHourGb, plan.video.targetBytes / 1024 ** 3 / hours);
+}
+
+async function measureMissingAudio(
+  req: OptimizeRequest, path: string, plan: ExecutablePlan, report: InspectionReport, timer: StageTimer,
+): Promise<InspectionReport> {
+  if (plan.video.kind !== "size" || withinSizeTarget(plan, report)) return report;
+  const missing = report.audio.filter((track) => !(track.sizeBytes || track.bitrateBps));
+  if (missing.length === 0) return report;
+  timer.next("audioScan");
+  req.onLog?.("Polisharr is measuring the audio tracks that have no reliable bitrate.");
+  const packets = new AudioPacketSizes(missing);
+  await run(req.ffprobe, [
+    "-v", "error", "-select_streams", "a", "-show_packets",
+    "-show_entries", "packet=stream_index,size:packet_side_data=", "-of", "compact=p=1:nk=0", path,
+  ], {
+    onPacketData: (chunk) => packets.append(chunk),
+    isCancelled: req.isCancelled,
+  });
+  return { ...report, audio: packets.measured(report.audio) };
+}
+
 export function shouldSkipSizeEncode(plan: ExecutablePlan, working: InspectionReport): boolean {
   if (plan.video.kind !== "size") return false;
   if (plan.video.mustEncode !== false) return false;
   const durationSec = Math.max(working.durationSec, 1);
-  const hours = durationSec / 3600;
-  const capGbPerHour = hours > 0 ? plan.video.targetBytes / 1024 ** 3 / hours : 0;
-  if (!exceedsSizeCap(working.sizePerHourGb, capGbPerHour)) return true;
+  if (withinSizeTarget(plan, working)) return true;
   return audioFillsSizeCap({
     targetBytes: plan.video.targetBytes,
     durationSec,
@@ -452,10 +476,11 @@ async function convert(req: OptimizeRequest, plan: ExecutablePlan, timer: StageT
       timer.next("probe");
       const probed = await probeOutput(req.ffprobe, current);
       const encodeReport = direct ? selectedReport(probed, plan) : probed;
-      const durationReport = encodeReport.durationSec > 1
+      const working = encodeReport.durationSec > 1
         ? encodeReport
         : { ...encodeReport, durationSec: req.report.durationSec };
-      if (!shouldSkipSizeEncode(plan, durationReport)) {
+      const budgetReport = await measureMissingAudio(req, current, plan, working, timer);
+      if (!shouldSkipSizeEncode(plan, budgetReport)) {
         if (isDolbyVisionProfile5(req.report)) {
           throw new Error("This file is Dolby Vision Profile 5. Re-encoding it as ordinary HDR makes the picture look yellow. Keep the original video.");
         }
@@ -470,10 +495,10 @@ async function convert(req: OptimizeRequest, plan: ExecutablePlan, timer: StageT
           plan.video.kind === "copy"
             ? plan
             : { ...plan, video: { ...plan.video, bitDepth: encodeReport.bitDepth || plan.video.bitDepth } },
-          durationReport,
+          budgetReport,
         );
-        const durationSec = Math.max(durationReport.durationSec, 1);
-        await run(req.ffmpeg, encodeArgs(current, encoded, { ...req, plan: encodePlan, report: durationReport, mapSelectedTracks: direct }), {
+        const durationSec = Math.max(budgetReport.durationSec, 1);
+        await run(req.ffmpeg, encodeArgs(current, encoded, { ...req, plan: encodePlan, report: budgetReport, mapSelectedTracks: direct }), {
           onLog: (text) => {
             noteSourceRead(sourceRead, text);
             req.onLog?.(text);
@@ -1230,9 +1255,15 @@ function progressEmitter(
 async function run(
   bin: string,
   args: string[],
-  opts?: { onChunk?: (text: string) => void; onLog?: (text: string) => void; isCancelled?: () => boolean; successfulExitCodes?: readonly number[] },
+  opts?: {
+    onPacketData?: (text: string) => void;
+    onChunk?: (text: string) => void;
+    onLog?: (text: string) => void;
+    isCancelled?: () => boolean;
+    successfulExitCodes?: readonly number[];
+  },
 ): Promise<void> {
-  if (!opts?.onChunk && !opts?.isCancelled) {
+  if (!opts?.onPacketData && !opts?.onChunk && !opts?.isCancelled) {
     try {
       await execFileAsync(bin, args, { timeout: 0, maxBuffer: 2 * 1024 * 1024, env: toolLocaleEnv() });
       return;
@@ -1250,6 +1281,7 @@ async function run(
     }, 400);
     child.stdout.on("data", (buf: Buffer) => {
       const text = buf.toString("utf8");
+      if (opts.onPacketData) return opts.onPacketData(text);
       stdout = (stdout + text).slice(-2_000_000);
       opts.onLog?.(text);
       opts.onChunk?.(text);
@@ -1267,6 +1299,10 @@ async function run(
       clearInterval(onCancel);
       if (opts.isCancelled?.()) {
         reject(new CancelledError());
+        return;
+      }
+      if (opts.onPacketData && stderr.trim()) {
+        reject(new Error(`Polisharr could not measure audio. ${stderr.trim().slice(-500)}`));
         return;
       }
       if ((opts.successfulExitCodes ?? [0]).includes(code ?? -1)) resolve();

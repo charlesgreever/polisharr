@@ -72,10 +72,19 @@ function area(stream: Record<string, unknown>): number {
   return w * h;
 }
 
+function trackStatistic(stream: Record<string, unknown>, key: string): number | undefined {
+  const value = numberOr(tagValue(stream, key), 0);
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
 function parseAudio(stream: Record<string, unknown>, i: number): InspectionReport["audio"][number] {
   const tags = asRecord(stream.tags);
   const language = normalizeLang(stringOr(tags.language, "und"));
   const title = stringOr(tags.title, "");
+  const rate = intOr(stream.bit_rate, 0);
+  // Some DTS-HD streams advertise the rate of the lossy core alone.
+  const coreOnly = /DTS-HD/i.test(stringOr(stream.profile, "")) && rate <= 1_536_000;
+  const bitrateBps = trackStatistic(stream, "BPS") ?? (rate > 0 && !coreOnly ? rate : undefined);
   return {
     index: intOr(stream.index, i),
     language,
@@ -84,8 +93,8 @@ function parseAudio(stream: Record<string, unknown>, i: number): InspectionRepor
     title,
     untagged: language === "und",
     commentary: /comment/i.test(title),
-    bitrateBps: intOr(stream.bit_rate, 0) || undefined,
-    sizeBytes: intOr(tags.NUMBER_OF_BYTES ?? tags.number_of_bytes, 0) || undefined,
+    bitrateBps,
+    sizeBytes: trackStatistic(stream, "NUMBER_OF_BYTES"),
     default: dispositionDefault(stream.disposition),
   };
 }

@@ -59,52 +59,16 @@ export function buildSuggestion(input: SuggestInput): Suggestion | null {
   const { item, report, settings } = input;
   const category = sizeCategory(item, report);
   const cap = settings.sizeCaps[category];
-  const lang = normalizeLang(settings.preferredLanguage);
-  const onlyWrongLanguage = soleNonPreferredAudio(report.audio, lang);
-  let keepAudio = onlyWrongLanguage
-    ? report.audio.filter((track) => track.channels > 0)
-    : settings.suggestionDefaults.removeNonPreferredAudio
-      ? report.audio.filter((t) => shouldKeepAudio(t, lang, report.audio.length))
-      : report.audio;
-  let stripAudio = report.audio.filter((t) => !keepAudio.includes(t));
-  if (keepAudio.length === 0) {
-    const fallback = report.audio.find((track) => track.channels > 0 && !track.commentary)
-      ?? report.audio.find((track) => track.channels > 0);
-    if (fallback) {
-      keepAudio = [fallback];
-      stripAudio = stripAudio.filter((track) => track.index !== fallback.index);
-    }
-  }
+  const languages = [...new Set([settings.preferredLanguage, ...(settings.additionalLanguages ?? [])].map(normalizeLang))];
+  const onlyWrongLanguage = soleNonPreferredAudio(report.audio, languages);
+  const { keepAudio, stripAudio, stereoSources, commentaryCount, languageStripCount } = planAudio(input, languages);
   const keepSubs = settings.suggestionDefaults.removeNonPreferredSubtitles
-    ? report.subtitles.filter((t) => matchesPreferred(t.language, lang) || (t.untagged && report.subtitles.length === 1))
+    ? report.subtitles.filter((t) => languages.includes(normalizeLang(t.language)) || (t.untagged && report.subtitles.length === 1))
     : report.subtitles;
   const stripSubs = report.subtitles.filter((t) => !keepSubs.includes(t));
-  const languageStripCount = stripAudio.length;
-  const surroundToReplace = input.audioMix === "stereo" ? keepAudio.filter((track) => track.channels > 2) : [];
-  if (surroundToReplace.length) {
-    const includedStereo = keepAudio.filter((track) => track.channels > 0 && track.channels <= 2);
-    keepAudio = keepAudio.filter((track) => !surroundToReplace.includes(track) && !includedStereo.includes(track));
-    stripAudio = [...stripAudio, ...surroundToReplace, ...includedStereo];
-  }
   const extraTracks = stripAudio.length + stripSubs.length > 0;
-  const alreadyStereo = keepAudio.some((t) => t.channels <= 2 && (matchesPreferred(t.language, lang) || isUntaggedLanguage(t.language)));
-  const addStereo = surroundToReplace.length
-    ? true
-    : shouldSuggestStereo({
-      audio: report.audio,
-      lang,
-      addStereoDefault: settings.suggestionDefaults.addStereo,
-      audioMix: input.audioMix,
-      forceStereo: input.forceStereo,
-      alreadyStereo,
-    });
-  const stereoSource = addStereo
-    ? pickPreferStereoSource(surroundToReplace, lang)?.index
-      ?? surroundToReplace[0]?.index
-      ?? keepAudio.find((track) => track.channels > 2)?.index
-      ?? keepAudio[0]?.index
-    : undefined;
-  const extraAudioBitrateBps = addStereo ? typicalAudioBitrateBps({ codec: "aac", channels: 2 }) : 0;
+  const addStereo = stereoSources.length > 0;
+  const extraAudioBitrateBps = stereoSources.length * typicalAudioBitrateBps({ codec: "aac", channels: 2 });
   const hours = report.durationSec > 0 ? report.durationSec / 3600 : 0;
   const scoredBytes = hours > 0 && report.sizePerHourGb > 0
     ? Math.round(report.sizePerHourGb * hours * 1024 ** 3)
@@ -157,7 +121,7 @@ export function buildSuggestion(input: SuggestInput): Suggestion | null {
   const reasons: string[] = [];
   if (transcode && transcodeForCap) {
     reasons.push(
-      extraTracks
+      languageStripCount || stripSubs.length
         ? `Over the size cap after dropping extra languages: ${remainingGbPerHour.toFixed(2)} GB/hr left, ${cap.toFixed(2)} GB/hr allowed.`
         : `Over the size cap: ${remainingGbPerHour.toFixed(2)} GB/hr now, ${cap.toFixed(2)} GB/hr allowed.`,
     );
@@ -169,15 +133,19 @@ export function buildSuggestion(input: SuggestInput): Suggestion | null {
   }
   if (remux && /\.iso$/i.test(item.path)) reasons.push("Convert the disc image to MKV.");
   else if (remux) reasons.push("Convert the MP4 container to MKV before any video encode.");
-  if (languageStripCount) reasons.push("Drop audio tracks that are not in your preferred language.");
-  if (stripSubs.length) reasons.push("Drop subtitle tracks that are not in your preferred language.");
+  const preference = languages.length > 1 ? "your preferred languages" : "your preferred language";
+  if (languageStripCount) reasons.push(`Drop audio tracks that are not in ${preference}.`);
+  if (stripSubs.length) reasons.push(`Drop subtitle tracks that are not in ${preference}.`);
   if (pendingLanguage) reasons.push("Write the identified language onto the file.");
-  if (surroundToReplace.length && addStereo) {
+  if (commentaryCount) reasons.push("Remove commentary tracks.");
+  if (input.audioMix === "stereo" && addStereo) {
     reasons.push("Replace surround audio with AAC stereo so a TV can play dialogue.");
+  } else if (stereoSources.length > 1) {
+    reasons.push(`Add AAC stereo in ${stereoSources.length} languages and keep the surround tracks.`);
   } else if (addStereo) {
     reasons.push("Add an AAC stereo track so a TV can play dialogue without surround.");
   }
-  if (searchLanguage) reasons.push("The only audio track is not in your preferred language.");
+  if (searchLanguage) reasons.push(`The only audio track is not in ${preference}.`);
 
   const warnings: string[] = [];
   if (transcode && target === "av1" && !input.av1Available) {
@@ -246,7 +214,8 @@ export function buildSuggestion(input: SuggestInput): Suggestion | null {
     keepSubs: keepSubs.map((t) => t.index),
     keepSubsLanguages: Object.fromEntries(keepSubs.filter((t) => t.languagePending && !isUntaggedLanguage(t.language)).map((t) => [String(t.index), t.language])),
     stripSubs: stripSubs.map((t) => t.index),
-    stereoSource,
+    stereoSource: stereoSources[0],
+    ...(stereoSources.length > 1 ? { stereoSources } : {}),
     mustEncode: transcode ? Boolean(input.forceTranscode || transcodeForCodec) : undefined,
   };
 }
@@ -255,25 +224,45 @@ export function buildSuggestion(input: SuggestInput): Suggestion | null {
 export function suggestionWorkKey(plan: Suggestion): string {
   return JSON.stringify([
     [...plan.actions].sort(), plan.after.codec, plan.after.sizeBytes, plan.after.sizePerHourGb,
-    plan.mustEncode, plan.stereoSource, plan.keepAudio, plan.stripAudio, plan.keepAudioLanguages ?? {},
+    plan.mustEncode, plan.stereoSources ?? plan.stereoSource, plan.keepAudio, plan.stripAudio, plan.keepAudioLanguages ?? {},
     plan.keepSubs, plan.stripSubs, plan.keepSubsLanguages ?? {},
   ]);
 }
 
-export function shouldSuggestStereo(opts: {
-  audio: InspectionReport["audio"];
-  lang: string;
-  addStereoDefault: boolean;
-  audioMix?: AudioMix | null;
-  forceStereo?: boolean;
-  alreadyStereo: boolean;
-}): boolean {
-  if (opts.alreadyStereo) return false;
-  if (opts.forceStereo) return true;
-  if (opts.audioMix === "surround") return false;
-  const hasSurround = opts.audio.some((track) => track.channels > 2);
-  if (opts.audioMix === "stereo") return hasSurround;
-  return opts.addStereoDefault && hasSurround;
+function planAudio(input: SuggestInput, languages: string[]) {
+  const { audio } = input.report;
+  const defaults = input.settings.suggestionDefaults;
+  const program = audio.filter((t) => !t.commentary && t.channels > 0);
+  const fallback = program[0] ?? audio.find((t) => t.channels > 0);
+  const selected = audio.filter((t) =>
+    !(defaults.removeCommentary && t.commentary && program.length > 0) &&
+    (!defaults.removeNonPreferredAudio || languages.includes(normalizeLang(t.language)) || (t.untagged && audio.length === 1)));
+  // A matching commentary track must never leave the viewer without the film's dialogue.
+  if (fallback && !selected.includes(fallback) && !program.some((t) => selected.includes(t))) selected.push(fallback);
+  const removed = audio.filter((t) => !selected.includes(t));
+  const commentaryCount = defaults.removeCommentary && program.length ? removed.filter((t) => t.commentary).length : 0;
+  const keptProgram = program.filter((t) => selected.includes(t));
+  const groups = languages.map((lang) => keptProgram.filter((t) => normalizeLang(t.language) === lang));
+  if (!groups.some((group) => group.length)) groups.push(keptProgram);
+  const replace = input.audioMix === "stereo";
+  const stereoSources: number[] = [];
+  const replaced = new Set<string>();
+  if (replace || input.forceStereo || (defaults.addStereo && input.audioMix !== "surround")) {
+    for (const group of groups) {
+      if (!replace && group.some((t) => t.channels <= 2)) continue;
+      const surround = group.filter((t) => t.channels > 2);
+      const source = surround.find((t) => t.default)
+        ?? surround.sort((a, b) => b.channels - a.channels || a.index - b.index)[0];
+      if (!source) continue;
+      stereoSources.push(source.index);
+      if (replace) replaced.add(normalizeLang(source.language));
+    }
+  }
+  const keepAudio = audio.filter((t) => selected.includes(t) && !replaced.has(normalizeLang(t.language)));
+  return {
+    keepAudio, stripAudio: audio.filter((t) => !keepAudio.includes(t)), stereoSources,
+    commentaryCount, languageStripCount: removed.length - commentaryCount,
+  };
 }
 
 export function codecIsAtLeastHevc(codec: string): boolean {
@@ -298,30 +287,4 @@ export function codecLabel(codec: string): string {
   if (/vp8/.test(value)) return "VP8";
   if (/vp9/.test(value)) return "VP9";
   return codec || "unknown video";
-}
-
-function pickPreferStereoSource(
-  surround: InspectionReport["audio"],
-  lang: string,
-): InspectionReport["audio"][number] | undefined {
-  const program = surround.filter((track) => !track.commentary);
-  const preferred = program.filter((track) => matchesPreferred(track.language, lang) || isUntaggedLanguage(track.language));
-  const pool = preferred.length ? preferred : program.length ? program : surround;
-  const flagged = pool.find((track) => track.default);
-  if (flagged) return flagged;
-  return [...pool].sort((left, right) => right.channels - left.channels || left.index - right.index)[0];
-}
-
-function matchesPreferred(language: string, lang: string): boolean {
-  return normalizeLang(language) === lang;
-}
-
-function shouldKeepAudio(
-  track: InspectionReport["audio"][number],
-  lang: string,
-  audioCount: number,
-): boolean {
-  if (matchesPreferred(track.language, lang)) return true;
-  if (track.untagged && audioCount === 1) return true;
-  return false;
 }

@@ -7,9 +7,16 @@ export function codecName(codec: string | null) {
   return codec?.toLowerCase() === "h264" ? "H.264" : codec?.toUpperCase();
 }
 
+export function addedStereoCount(before: Frame, after: Frame): number {
+  const languages = (frame: Frame) => new Set(frame.audio?.filter((track) => !track.commentary && track.channels === 2)
+    .map((track) => track.language));
+  const existing = languages(before);
+  return [...languages(after)].filter((language) => !existing.has(language)).length;
+}
+
 export function audioLabels(frame: Frame): string {
   return frame.audio?.map((track) =>
-    `${track.language} ${track.codec.toUpperCase()} ${channelLabel(track.channels)}${track.default ? " (default)" : ""}`
+    `${track.language} ${track.codec.toUpperCase()} ${channelLabel(track.channels)}${track.commentary ? " commentary" : ""}${track.default ? " (default)" : ""}`
   ).join("\n") || "None";
 }
 

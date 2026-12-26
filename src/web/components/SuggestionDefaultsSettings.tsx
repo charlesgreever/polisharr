@@ -106,13 +106,18 @@ export function SuggestionDefaultsSettings({
         {toggle(
           "removeNonPreferredAudio",
           "Remove non-preferred audio tracks",
-          "Suggest dropping audio in other languages when your preferred language is available.",
+          "Suggest dropping audio in other languages. Polisharr keeps at least one main soundtrack when available.",
+        )}
+        {toggle(
+          "removeCommentary",
+          "Remove commentary tracks",
+          "Remove audio marked as commentary from suggested copies and automatic imports. Polisharr keeps the only soundtrack.",
         )}
         {toggle("removeNonPreferredSubtitles", "Remove non-preferred subtitles", "Suggest removing subtitles in other languages.")}
         {toggle(
           "addStereo",
           "Add stereo from surround audio",
-          "Add an AAC stereo track when your language only has surround sound. Keep the original mix.",
+          "Add AAC stereo for each preferred language that has surround sound and no main stereo track. Keep the original mix. Commentary never counts as stereo.",
         )}
         {toggle(
           "identifyUnknownLanguages",

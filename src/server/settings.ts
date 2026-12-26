@@ -6,6 +6,7 @@ import {
   type SuggestionDefaults,
   type VideoTarget,
 } from "./types.ts";
+import { languageCode } from "../languages.ts";
 
 type SettingsResult = { ok: true; settings: Settings } | { ok: false; error: string };
 
@@ -24,6 +25,9 @@ export function parseStoredSettings(value: unknown): Settings {
   for (const field of ["preferredLanguage", "reviewPath", "offPeakStart", "offPeakEnd", "defaultEncodeNodeId"] as const) {
     if (typeof raw[field] === "string") valid[field] = raw[field];
   }
+  const primary = languageCode(raw.preferredLanguage) ?? String(valid.preferredLanguage ?? DEFAULT_SETTINGS.preferredLanguage);
+  valid.preferredLanguage = primary;
+  valid.additionalLanguages = additionalLanguages(raw.additionalLanguages, primary) ?? [];
   const legacyTarget = storedVideoTarget(raw.videoTarget);
   const movieVideoTarget = storedVideoTarget(raw.movieVideoTarget) ?? legacyTarget;
   const tvVideoTarget = storedVideoTarget(raw.tvVideoTarget) ?? legacyTarget;
@@ -50,6 +54,17 @@ export function parseStoredSettings(value: unknown): Settings {
   };
 }
 
+function additionalLanguages(input: unknown, primary: string): string[] | undefined {
+  if (!Array.isArray(input)) return;
+  const result = new Set<string>();
+  for (const entry of input) {
+    const code = languageCode(entry);
+    if (!code) return;
+    if (code !== primary) result.add(code);
+  }
+  return [...result];
+}
+
 export function updateSettings(current: Settings, value: unknown): SettingsResult {
   const raw = record(value);
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -58,9 +73,10 @@ export function updateSettings(current: Settings, value: unknown): SettingsResul
   for (const field of BOOLEAN_FIELDS) {
     if (field in raw && typeof raw[field] !== "boolean") return invalid(field);
   }
-  if ("preferredLanguage" in raw && (typeof raw.preferredLanguage !== "string" || raw.preferredLanguage.trim().length === 0)) {
-    return invalid("preferredLanguage");
-  }
+  const primary = "preferredLanguage" in raw ? languageCode(raw.preferredLanguage) : current.preferredLanguage;
+  if (!primary) return { ok: false, error: "Choose a preferred language from the list." };
+  const other = additionalLanguages("additionalLanguages" in raw ? raw.additionalLanguages : current.additionalLanguages ?? [], primary);
+  if (!other) return { ok: false, error: "Choose additional languages from the list." };
   if ("reviewPath" in raw && typeof raw.reviewPath !== "string") return invalid("reviewPath");
   for (const field of ["movieVideoTarget", "tvVideoTarget", "videoTarget"] as const) {
     if (field in raw && !storedVideoTarget(raw[field])) return invalid(field);
@@ -85,7 +101,8 @@ export function updateSettings(current: Settings, value: unknown): SettingsResul
   return {
     ok: true,
     settings: {
-      preferredLanguage: stringValue(raw.preferredLanguage, current.preferredLanguage),
+      preferredLanguage: primary,
+      additionalLanguages: other,
       languageConfirmed: booleanValue(raw.languageConfirmed, current.languageConfirmed),
       reviewPath: stringValue(raw.reviewPath, current.reviewPath),
       sizeCaps,

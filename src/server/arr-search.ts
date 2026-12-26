@@ -16,13 +16,13 @@ export function isArrSearchOnly(actions: string[]): boolean {
 
 export function soleNonPreferredAudio(
   audio: InspectionReport["audio"],
-  preferred: string,
+  preferred: string | string[],
 ): boolean {
   const usable = audio.filter((track) => track.channels > 0);
   if (usable.length !== 1) return false;
   const language = normalizeLang(usable[0]?.language ?? "und");
   if (language === "und") return false;
-  return language !== normalizeLang(preferred);
+  return Array.isArray(preferred) ? !preferred.includes(language) : language !== normalizeLang(preferred);
 }
 
 export async function deleteArrFileAndSearch(

@@ -108,6 +108,7 @@ export type SizeCaps = {
 export type SuggestionDefaults = {
   removeNonPreferredSubtitles: boolean;
   removeNonPreferredAudio: boolean;
+  removeCommentary: boolean;
   addStereo: boolean;
   transcodeToSizeCap: boolean;
   /** Copy and suggestion predicate follow Encode Target; the stored key is historical. */
@@ -131,6 +132,7 @@ export const DEFAULT_SIZE_CAPS: SizeCaps = {
 export const DEFAULT_SUGGESTION_DEFAULTS: SuggestionDefaults = {
   removeNonPreferredSubtitles: true,
   removeNonPreferredAudio: true,
+  removeCommentary: false,
   addStereo: true,
   transcodeToSizeCap: true,
   transcodeBelowHevc: false,
@@ -143,6 +145,7 @@ export const DEFAULT_SUGGESTION_DEFAULTS: SuggestionDefaults = {
 
 export type Settings = {
   preferredLanguage: string;
+  additionalLanguages?: string[];
   languageConfirmed: boolean;
   reviewPath: string;
   sizeCaps: SizeCaps;
@@ -297,6 +300,7 @@ export type Suggestion = {
   stripSubs: number[];
   /** Stream index to downmix when add_stereo is set. Missing means the first kept audio track. */
   stereoSource?: number;
+  stereoSources?: number[];
   /** When false, the job may skip video encode after mux if remaining size meets the cap or kept audio fills it. Missing means encode (older jobs). */
   mustEncode?: boolean;
 };
@@ -382,6 +386,7 @@ export type Job = {
 };
 
 export type ReviewAudioTrack = {
+  commentary?: boolean;
   index: number;
   language: string;
   channels: number;

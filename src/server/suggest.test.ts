@@ -1,3 +1,4 @@
+import { planFromSuggestion } from "./optimize.ts";
 import { describe, expect, it } from "vitest";
 import { buildSuggestion, sizeCategory } from "./suggest.ts";
 import { DEFAULT_SETTINGS } from "./types.ts";
@@ -495,6 +496,7 @@ describe("suggestion engine", () => {
       suggestionDefaults: {
         removeNonPreferredSubtitles: false,
         removeNonPreferredAudio: false,
+        removeCommentary: false,
         addStereo: false,
         transcodeToSizeCap: false,
         transcodeBelowHevc: false,
@@ -1164,5 +1166,51 @@ describe("suggestion engine", () => {
       expect(suggestion?.after.sizePerHourGb).not.toBe(2.5);
       expect(suggestion?.reasons.some((reason) => /force/i.test(reason))).toBe(true);
     });
+  });
+});
+
+describe("program audio and preferred languages", () => {
+  const main = { ...report().audio[0], channels: 6 };
+  const commentary = { ...main, index: 2, channels: 2, commentary: true, default: true };
+  const base = {
+    item: movie, report: report({ audio: [main, commentary], subtitles: [], videoCodec: "av1" }),
+    settings: DEFAULT_SETTINGS, excluded: false, sizeExempt: false, videoTarget: "hevc", av1Available: false,
+  } as const;
+  const remove = { ...DEFAULT_SETTINGS, suggestionDefaults: { ...DEFAULT_SETTINGS.suggestionDefaults, removeCommentary: true } };
+
+  it("adds stereo from 5.1 even with default stereo commentary and keeps both sources by default", () => {
+    expect(buildSuggestion(base)).toMatchObject({ actions: ["add_stereo"], keepAudio: [1, 2], stereoSource: 1 });
+  });
+
+  it("can drop just commentary and explains the change", () => {
+    const plan = buildSuggestion({ ...base, settings: remove, report: { ...base.report, audio: [{ ...main, channels: 2 }, commentary] } });
+    expect(plan).toMatchObject({ actions: ["tracks"], keepAudio: [1], stripAudio: [2] });
+    expect(plan?.reasons.join(" ")).toMatch(/commentary/);
+  });
+
+  it("never selects commentary for a downmix and preserves the only program audio", () => {
+    const audio = [{ ...commentary, channels: 8 }, { ...main, language: "spa" }];
+    expect(buildSuggestion({ ...base, report: { ...base.report, audio } })).toMatchObject({ keepAudio: [2, 1], stereoSource: 1 });
+    expect(buildSuggestion({ ...base, settings: remove, report: { ...base.report, audio: [audio[0]] }, forceStereo: true })).toBeNull();
+  });
+
+  it("keeps both languages and downmixes only the language missing stereo", () => {
+    const settings = { ...DEFAULT_SETTINGS, additionalLanguages: ["spa"] };
+    expect(buildSuggestion({ ...base, settings, report: report() })).toMatchObject({
+      keepAudio: [1, 2], keepSubs: [3], stereoSource: 1,
+    });
+    const audio = [{ ...main, language: "spa" }];
+    expect(buildSuggestion({ ...base, settings, report: report({ audio }) })).toMatchObject({ keepAudio: [1], keepSubs: [3] });
+  });
+
+  it("builds a separate replacement for each preferred language on a stereo series", () => {
+    const settings = { ...DEFAULT_SETTINGS, additionalLanguages: ["spa"] };
+    const audio = [{ ...main, index: 3, language: "spa" }, main, commentary];
+    const suggestion = buildSuggestion({ ...base, settings, report: report({ audio }), audioMix: "stereo" });
+    expect(planFromSuggestion(suggestion!).audio).toEqual(expect.arrayContaining([
+      { op: "replace_downmix", index: 1, channels: 2 }, { op: "replace_downmix", index: 3, channels: 2 },
+      { op: "remove", index: 2 },
+    ]));
+    expect(suggestion?.stereoSource).toBe(1);
   });
 });

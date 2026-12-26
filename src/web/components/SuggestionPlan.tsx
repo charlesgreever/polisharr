@@ -17,7 +17,7 @@ function trackPlan(item: SuggestionRow) {
   const changes: string[] = [];
   const stereo = item.actions.includes("add_stereo");
   const replace = stereo && item.stereoSource != null && item.stripAudio.includes(item.stereoSource);
-  const audio = item.stripAudio.length - Number(replace);
+  const audio = item.stripAudio.length - (replace ? item.stereoSources?.length ?? 1 : 0);
   const subs = item.stripSubs.length;
   if (item.now.container && item.now.container !== "MKV") changes.push(`${item.now.container} → MKV`);
   else if (item.actions.includes("remux")) changes.push("Convert to MKV");

@@ -6,6 +6,7 @@ import { SuggestionDefaultsSettings } from "./SuggestionDefaultsSettings";
 const defaults = {
   removeNonPreferredSubtitles: true,
   removeNonPreferredAudio: true,
+  removeCommentary: false,
   addStereo: true,
   transcodeToSizeCap: true,
   transcodeBelowHevc: false,

@@ -7,9 +7,9 @@ import { isUntaggedTrack } from "../title-plan";
 import { Button } from "./controls";
 import { Icons } from "./icons";
 
-type Props = { item: LibraryRow; preferredLanguage: string; locked: boolean };
+type Props = { item: LibraryRow; preferredLanguage: string; additionalLanguages?: string[]; locked: boolean };
 
-export function TitleManagement({ item, preferredLanguage, locked }: Props) {
+export function TitleManagement({ item, preferredLanguage, additionalLanguages = [], locked }: Props) {
   const navigate = useNavigate();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -18,7 +18,7 @@ export function TitleManagement({ item, preferredLanguage, locked }: Props) {
   const kind = series ? "series" : "movie";
   const report = item.report;
   const audio = report?.audio.filter((t) => t.channels > 0) ?? [];
-  const wrongLanguage = audio.length === 1 && !isUntaggedTrack(audio[0]) && audio[0].language !== preferredLanguage;
+  const wrongLanguage = audio.length === 1 && !isUntaggedTrack(audio[0]) && ![preferredLanguage, ...additionalLanguages].includes(audio[0].language);
   const incompatible = copyVideoOnly(item);
   const search = item.suggestion?.actions.some((a) => a === "search_language" || a === "search_release");
   async function run(action: "untrack" | "replace-search" | "search-preferred") {

@@ -125,3 +125,8 @@ describe("History comparisons", () => {
     expect(html).not.toContain("Compare files for Older");
   });
 });
+
+it("reports added dialogue stereo when the original already had stereo commentary", () => {
+  const commentary = { index: 2, channels: 2, codec: "aac", language: "eng", commentary: true };
+  expect(changeSummary({ ...comparison, before: { ...before, audio: [...before.audio!, commentary] } })).toContain("Added stereo");
+});

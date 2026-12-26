@@ -362,7 +362,7 @@ function FileDetail(data: LoadedTitle) {
         </Tabs>
         {locked && error && <p role="alert">{error}</p>}
         {!item.existingWork && (
-          <TitleManagement item={item} preferredLanguage={detail.settings.preferredLanguage ?? "eng"} locked={locked} />
+          <TitleManagement item={item} preferredLanguage={detail.settings.preferredLanguage ?? "eng"} additionalLanguages={detail.settings.additionalLanguages} locked={locked} />
         )}
       </fieldset>
     </section>

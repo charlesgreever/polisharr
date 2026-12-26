@@ -8,7 +8,7 @@ import { StateLabel } from "../components/ListControls";
 import { PagedListControls } from "../components/PagedListControls";
 import { ListSearch } from "../components/Search";
 import { PageHead } from "../components/Shell";
-import { audioLabels, clock, comparisonRows, ComparisonTable } from "../components/FileComparison";
+import { addedStereoCount, audioLabels, clock, comparisonRows, ComparisonTable } from "../components/FileComparison";
 import { useListParams } from "../use-list-params";
 import { usePagedList } from "../use-paged-list";
 
@@ -147,7 +147,7 @@ export function changeSummary({ before, after }: HistoryComparison): string {
     changes.push(`${before.container} → ${after.container}`);
   }
   if (before.audio && after.audio) {
-    if (!before.audio.some((track) => track.channels === 2) && after.audio.some((track) => track.channels === 2)) {
+    if (addedStereoCount(before, after)) {
       changes.push("Added stereo");
     } else if (audioLabels(before) !== audioLabels(after)) changes.push("Audio changed");
   }

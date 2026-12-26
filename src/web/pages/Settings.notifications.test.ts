@@ -55,6 +55,7 @@ function settings(): SettingsPayload {
     suggestionDefaults: {
       removeNonPreferredSubtitles: true,
       removeNonPreferredAudio: true,
+      removeCommentary: false,
       addStereo: true,
       transcodeToSizeCap: true,
       transcodeBelowHevc: false,

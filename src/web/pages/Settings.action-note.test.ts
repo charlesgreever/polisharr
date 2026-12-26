@@ -55,6 +55,7 @@ function settings(name = "Greever Radarr"): SettingsPayload {
     suggestionDefaults: {
       removeNonPreferredSubtitles: true,
       removeNonPreferredAudio: true,
+      removeCommentary: false,
       addStereo: true,
       transcodeToSizeCap: true,
       transcodeBelowHevc: false,
@@ -191,4 +192,33 @@ it("keeps a failed immediate change out of the saved settings and preserves the 
   expect(mode.value).toBe("sidecar");
   expect(path.value).toBe("/review/draft");
   expect(host.querySelector(".form-error")?.textContent).toContain("Could not write settings.");
+});
+
+it("keeps a second language across section changes and saves commentary cleanup separately", async () => {
+  const patches: Record<string, unknown>[] = [];
+  api.settings = async () => settings();
+  api.saveSettings = async (patch) => { patches.push(patch); };
+  const host = await renderSettings("language");
+  expect(host.querySelector('[data-setting="rules"]')).toBeNull();
+  const select = async (label: string, value: string) => {
+    const control = host.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!;
+    await act(async () => {
+      control.value = value;
+      control.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const save = async (label: string) => {
+    await act(async () => [...host.querySelectorAll("button")].find((button) => button.textContent === label)!.click());
+  };
+  await select("Add language", "spa");
+  await select("Settings section", "suggestions");
+  const toggle = host.querySelector<HTMLInputElement>('input[aria-label="Remove commentary tracks"]')!;
+  expect(toggle.checked).toBe(false);
+  await act(async () => toggle.click());
+  await save("Save suggestion defaults");
+  await select("Settings section", "language");
+  await save("Save settings");
+  expect(patches[0]).toMatchObject({ suggestionDefaults: { removeCommentary: true } });
+  expect(patches[0]).not.toHaveProperty("additionalLanguages");
+  expect(patches[1]).toMatchObject({ preferredLanguage: "eng", additionalLanguages: ["spa"] });
 });

@@ -1,3 +1,4 @@
+import { languageCode } from "../languages.ts";
 import type { InspectionReport } from "./types.ts";
 
 type ProbeStream = {
@@ -92,7 +93,8 @@ function parseAudio(stream: Record<string, unknown>, i: number): InspectionRepor
     codec: stringOr(stream.codec_name, "unknown"),
     title,
     untagged: language === "und",
-    commentary: /comment/i.test(title),
+    commentary: String(asRecord(stream.disposition).comment) === "1" ||
+      /\bcomment(?:ary|aries|s|aire|aires|ario|arios)?\b/i.test(`${title} ${stringOr(tags.handler_name, "")}`),
     bitrateBps,
     sizeBytes: trackStatistic(stream, "NUMBER_OF_BYTES"),
     default: dispositionDefault(stream.disposition),
@@ -165,10 +167,9 @@ export function isUntaggedLanguage(value: string | undefined): boolean {
 
 export function normalizeLang(value: string): string {
   const tag = value.trim().toLowerCase().replaceAll("_", "-");
-  const aliases: Record<string, string> = { en: "eng", english: "eng", fr: "fra", fre: "fra", french: "fra", de: "deu", ger: "deu", german: "deu", es: "spa", spanish: "spa", it: "ita", italian: "ita", pt: "por", portuguese: "por", ja: "jpn", japanese: "jpn", ko: "kor", korean: "kor", zh: "zho", chinese: "zho", ru: "rus", russian: "rus" };
   const primary = tag.split("-").find((part) => part.length > 0) ?? tag;
-  if (aliases[tag]) return aliases[tag];
-  if (aliases[primary]) return aliases[primary];
+  const code = languageCode(tag) ?? languageCode(primary);
+  if (code) return code;
   if (isUntaggedLanguage(tag) || isUntaggedLanguage(primary)) return "und";
   return primary.length > 3 ? primary.slice(0, 3) : primary;
 }

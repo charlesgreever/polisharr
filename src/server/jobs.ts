@@ -1655,8 +1655,8 @@ function comparisonFrame(report: InspectionReport, path: string, quality: string
     bitDepth: report.bitDepth,
     hdr: report.hdr,
     tracks: listed ? `${report.audio.length} audio / ${report.subtitles.length} ${report.subtitles.length === 1 ? "subtitle" : "subtitles"}` : "Track list unavailable",
-    audio: listed ? report.audio.map(({ index, language, channels, codec, default: primary }) =>
-      ({ index, language, channels, codec, default: Boolean(primary) })) : undefined,
+    audio: listed ? report.audio.map(({ index, language, channels, codec, default: primary, commentary }) =>
+      ({ index, language, channels, codec, default: Boolean(primary), ...(commentary ? { commentary } : {}) })) : undefined,
     subtitles: listed ? report.subtitles.map((track) =>
       subtitleTrackLabel(track).replace(/^Subtitle: /, "") + (track.default ? " (default)" : "")) : undefined,
   };

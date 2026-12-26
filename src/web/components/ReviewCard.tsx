@@ -6,7 +6,7 @@ import { canCompareStatus } from "../review-compare";
 import { reviewEncodeLine } from "../review-copy";
 import { hdrLabel } from "../title-display";
 import { DetailToggle, SizeComparison } from "./DecisionControls";
-import { audioLabels, codecName, comparisonRows, ComparisonTable } from "./FileComparison";
+import { addedStereoCount, audioLabels, codecName, comparisonRows, ComparisonTable } from "./FileComparison";
 import { Icons } from "./icons";
 import { StateLabel } from "./ListControls";
 import { Tip } from "./ui";
@@ -51,9 +51,9 @@ function videoFacts({ source, sidecar }: ReviewRow) {
 function trackResult({ source, sidecar }: ReviewRow) {
   const changes = [];
   if (source.audio && sidecar.audio) {
-    const stereo = !source.audio.some((a) => a.channels === 2) && sidecar.audio.some((a) => a.channels === 2);
+    const stereo = addedStereoCount(source, sidecar);
     if (stereo) changes.push("Added stereo");
-    const removed = source.audio.length - sidecar.audio.length + Number(stereo);
+    const removed = source.audio.length - sidecar.audio.length + stereo;
     if (removed > 0) changes.push(`Removed ${removed} audio ${removed === 1 ? "track" : "tracks"}`);
     else if (!stereo && audioLabels(source) !== audioLabels(sidecar)) changes.push("Audio changed");
   }

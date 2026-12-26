@@ -1,9 +1,10 @@
+import { readCached } from "./cache";
 import { useCallback, useEffect, useState } from "react";
 import { api, type SettingsPayload } from "./api";
 import type { SettingsSection } from "./components/SettingsNavigation";
 
 const fields = {
-  language: ["preferredLanguage", "languageConfirmed", "reviewPath"],
+  language: ["preferredLanguage", "additionalLanguages", "languageConfirmed", "reviewPath"],
   caps: ["sizeCaps", "profileAutoAssign"],
   suggestions: ["suggestionDefaults", "queueNewImportWriteMode"],
   encode: ["movieVideoTarget", "tvVideoTarget", "concurrency", "conservativeMode", "offPeakEnabled", "offPeakStart", "offPeakEnd"],
@@ -19,7 +20,7 @@ function without(current: Draft, keys: readonly (keyof SettingsPayload)[]) {
 }
 
 export function useSettingsForm(onChange: () => void) {
-  const [saved, setSaved] = useState<SettingsPayload>();
+  const [saved, setSaved] = useState(() => readCached<SettingsPayload>("/api/settings", 2_000));
   const [draft, setDraft] = useState<Draft>({});
   const [error, setError] = useState("");
   const [saving, setSaving] = useState("");

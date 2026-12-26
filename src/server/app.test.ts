@@ -2549,6 +2549,32 @@ describe("public HTTP behavior", () => {
     expect(await search("100_")).toEqual([]);
   });
 
+  it("validates language choices, rebuilds commentary plans and accepts manual stereo", async () => {
+    const ctx = await setup({ probe: async () => ({
+      format: { duration: "3600" },
+      streams: [
+        { codec_type: "video", codec_name: "h264", width: 1920, height: 1080 },
+        { index: 1, codec_type: "audio", channels: 6, tags: { language: "eng" } },
+        { index: 2, codec_type: "audio", channels: 2, tags: { language: "eng", title: "Commentary" } },
+        { index: 3, codec_type: "audio", channels: 2, tags: { language: "spa" } },
+      ],
+    }) });
+    apps.push(ctx);
+    const headers = await importQueueReady(ctx, false);
+    const save = (patch: object) => ctx.app.app.request("/api/settings", { method: "PUT", headers, body: JSON.stringify(patch) });
+    for (const patch of [{ preferredLanguage: "enggg" }, { additionalLanguages: ["und"] }, { additionalLanguages: [1] },
+      { suggestionDefaults: { removeCommentary: "yes" } }]) {
+      expect((await save(patch)).status).toBe(400);
+    }
+    await ctx.app.app.request("/api/library/refresh", { method: "POST", headers });
+    await ctx.app.inspectPending();
+    expect((await save({ preferredLanguage: "EN", additionalLanguages: ["es", "spa", "eng"], suggestionDefaults: { removeCommentary: true } })).status).toBe(200);
+    expect(ctx.store.getSettings()).toMatchObject({ preferredLanguage: "eng", additionalLanguages: ["spa"] });
+    expect(ctx.store.listSuggestions()[0]).toMatchObject({ keepAudio: [1, 3], stripAudio: [2], stereoSource: 1 });
+    const id = ctx.store.listSuggestions()[0].itemId;
+    expect((await ctx.app.app.request(`/api/library/items/${id}/stereo`, { method: "POST", headers })).status).toBe(200);
+  });
+
   it("remembers dismissed work across rebuilds but offers new work and file upgrades", async () => {
     const ctx = await setup();
     apps.push(ctx);
@@ -2673,6 +2699,7 @@ describe("public HTTP behavior", () => {
     };
     const suggestions = (await (await ctx.app.app.request("/api/suggestions", { headers })).json()) as { items: unknown[] };
     expect(settings.suggestionDefaults).toEqual({
+      removeCommentary: false,
       removeNonPreferredSubtitles: false,
       removeNonPreferredAudio: false,
       addStereo: false,

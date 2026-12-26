@@ -1,6 +1,7 @@
 import "../settings.css";
 import { pollWhileVisible } from "../poll";
-import { Fragment, useCallback, useEffect, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useState, type ReactNode } from "react";
+import { PreferredLanguages } from "../components/PreferredLanguages";
 import { api, type ClusterNode, type FirstRun, type Hardware, type PlaybackSettingsPayload } from "../api";
 import { Link } from "react-router-dom";
 import { useSettingsForm } from "../use-settings-form";
@@ -16,6 +17,16 @@ import { NodeSettings } from "../components/NodeSettings";
 import { ExclusionSettings } from "../components/ExclusionSettings";
 import { SecretControl } from "../components/SecretControl";
 import { FIELD_CONTROL, hardwareBackendLabel, SIZE_CAP_GRID } from "../settings-copy";
+
+// Preserve unfinished edits when a section closes, without rendering it on every poll.
+const SettingsPanel = memo(function SettingsPanel({ active, children, id }: {
+  active: boolean; children: ReactNode; id?: string;
+}) {
+  const [visited, setVisited] = useState(active);
+  if (active && !visited) setVisited(true);
+  if (!visited && !active) return null;
+  return <div id={id} hidden={!active}>{children}</div>;
+}, (previous, next) => !previous.active && !next.active);
 
 export function SettingsPage({ firstRun, onChange }: { firstRun: FirstRun; onChange: () => void }) {
   const section = useSettingsSection();
@@ -41,17 +52,25 @@ export function SettingsPage({ firstRun, onChange }: { firstRun: FirstRun; onCha
   }, []);
   function load() {
     void reload();
-    loadPlayback();
+    setPlayback(null);
   }
   useEffect(() => {
     setUsername(saved?.username ?? "");
   }, [saved?.username]);
   useEffect(() => {
-    loadPlayback();
+    if (section === "playback") loadPlayback();
+  }, [section, loadPlayback]);
+  useEffect(() => {
+    if (section !== "encode") return;
+    setHardwareError("");
     void api
       .hardware()
       .then(setHw)
       .catch(() => setHardwareError("Hardware check failed."));
+  }, [section]);
+  const needsNodes = section === "nodes" || section === "encode" || section === "playback";
+  useEffect(() => {
+    if (!needsNodes) return;
     return pollWhileVisible(10000, async (signal) => {
       try {
         const payload = await api.nodes(signal);
@@ -62,7 +81,7 @@ export function SettingsPage({ firstRun, onChange }: { firstRun: FirstRun; onCha
         if (!signal.aborted) setNodeError(cause instanceof Error ? cause.message : "Could not load encode nodes.");
       }
     });
-  }, [loadPlayback]);
+  }, [needsNodes]);
 
   async function syncQualityProfiles() {
     if (!data) return;
@@ -141,17 +160,8 @@ export function SettingsPage({ firstRun, onChange }: { firstRun: FirstRun; onCha
         <>
           <div className="prefs-block">
             <h3>Audio &amp; Subtitles</h3>
-            <SettingRow
-              name="language"
-              label="Preferred language"
-              help="Preferred language decides which audio and subtitle tracks stay. Enter a three-letter code, such as eng for English or spa for Spanish."
-            >
-              <input
-                value={data.preferredLanguage}
-                aria-label="Preferred language"
-                onChange={(event) => edit("language", { preferredLanguage: event.target.value })}
-              />
-            </SettingRow>
+            <PreferredLanguages preferredLanguage={data.preferredLanguage} additionalLanguages={data.additionalLanguages}
+              onChange={(choice) => edit("language", choice)} />
             <SettingSwitch
               name="confirm"
               label="Confirm language for cleanup"
@@ -309,9 +319,9 @@ export function SettingsPage({ firstRun, onChange }: { firstRun: FirstRun; onCha
           status={<ActionSlot notes={notes} id="encode" />}
         />
       )}
-      <div id="alerts" hidden={section !== "alerts"}>
+      <SettingsPanel id="alerts" active={section === "alerts"}>
         <NotificationSettings alerts={data.alerts} onSaved={reload} onDirty={setAlertsDirty} />
-      </div>
+      </SettingsPanel>
       {section === "account" && (
         <>
           <div className="prefs-block" data-setting="password">
@@ -371,15 +381,15 @@ export function SettingsPage({ firstRun, onChange }: { firstRun: FirstRun; onCha
           </div>
         </>
       )}
-      <div hidden={section !== "nodes"}>
+      <SettingsPanel active={section === "nodes"}>
         <NodeSettings model={model} nodes={nodes} setNodes={setNodes} nodeError={nodeError} />
-      </div>
-      <div hidden={section !== "exclusions"}>
+      </SettingsPanel>
+      <SettingsPanel active={section === "exclusions"}>
         <ExclusionSettings model={model} />
-      </div>
-      <div hidden={section !== "connections"}>
+      </SettingsPanel>
+      <SettingsPanel active={section === "connections"}>
         <ConnectionSettings model={model} load={load} onChange={onChange} />
-      </div>
+      </SettingsPanel>
       {section === "playback" && (
         <PlaybackSettings
           model={model}

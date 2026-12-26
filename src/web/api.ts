@@ -73,7 +73,6 @@ export function prefetchPageData(route: string): void {
       break;
     case "/settings":
       warm("/api/settings");
-      warm("/api/nodes");
       break;
   }
 }
@@ -88,7 +87,7 @@ export const api = {
   setup: (username: string, password: string) => req("/api/auth/setup", { method: "POST", body: JSON.stringify({ username, password }) }),
   login: (username: string, password: string) => req("/api/auth/login", { method: "POST", body: JSON.stringify({ username, password }) }),
   logout: () => req("/api/auth/logout", { method: "POST" }),
-  settings: () => req<SettingsPayload>("/api/settings"),
+  settings: () => prefetchOnce("/api/settings", () => req<SettingsPayload>("/api/settings")),
   saveSettings: (body: Record<string, unknown>) => req("/api/settings", { method: "PUT", body: JSON.stringify(body) }),
   testAlert: () => req<{ ok: true }>("/api/alerts/test", { method: "POST" }),
   testAlertEmail: () => req<{ ok: true }>("/api/alerts/test-email", { method: "POST" }),
@@ -121,7 +120,7 @@ export const api = {
     item: LibraryRow;
     hardware: Hardware;
     av1Available?: boolean;
-    settings: { writeMode: WriteMode; movieVideoTarget: VideoTarget; tvVideoTarget: VideoTarget; preferredLanguage?: string };
+    settings: { writeMode: WriteMode; movieVideoTarget: VideoTarget; tvVideoTarget: VideoTarget; preferredLanguage?: string; additionalLanguages?: string[] };
     languageId?: { available?: boolean };
     pgsOcr?: { available?: boolean };
     playback?: PlaybackTitleSummary;
@@ -445,12 +444,14 @@ export type AlertSettings = {
 };
 export type SettingsPayload = {
   preferredLanguage: string;
+  additionalLanguages?: string[];
   languageConfirmed: boolean;
   reviewPath: string;
   sizeCaps: Record<string, number>;
   suggestionDefaults: {
     removeNonPreferredSubtitles: boolean;
     removeNonPreferredAudio: boolean;
+    removeCommentary: boolean;
     addStereo: boolean;
     transcodeToSizeCap: boolean;
     transcodeBelowHevc: boolean;

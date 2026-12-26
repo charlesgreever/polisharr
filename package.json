@@ -1,6 +1,6 @@
 {
   "name": "polisharr",
-  "version": "0.2.95",
+  "version": "0.2.96",
   "private": true,
   "type": "module",
   "description": "Companion Arr app that inspects Radarr/Sonarr libraries and optimizes media",
@@ -22,7 +22,8 @@
     "argon2": "^0.44.0",
     "better-sqlite3": "^12.2.0",
     "franc": "^6.2.0",
-    "hono": "^4.13.2"
+    "hono": "^4.13.2",
+    "iso-639-2": "^3.0.2"
   },
   "devDependencies": {
     "@fontsource-variable/geist": "^5.3.1",

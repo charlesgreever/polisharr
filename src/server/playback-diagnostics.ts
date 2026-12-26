@@ -187,6 +187,7 @@ export function recommendPlaybackRepair(input: {
   path: string | null;
   report: InspectionReport | null;
   preferredLanguage: string;
+  additionalLanguages?: string[];
   suggestion: Suggestion | null;
   excluded: boolean;
 }): PlaybackRecommendation {
@@ -261,6 +262,7 @@ export function createPlaybackDiagnostics(opts: {
 
   function diagnosticFromGroup(rows: PlaybackOccurrence[]): PlaybackDiagnostic {
     const latest = rows[0]!;
+    const settings = store.getSettings();
     const family = problemReasonFamily(latest) ?? "unknown";
     const item = firstItem(store, latest.libraryItemIds);
     const report = item ? store.getInspection(item.id) ?? null : null;
@@ -313,7 +315,8 @@ export function createPlaybackDiagnostics(opts: {
         match: latest.match,
         path: latest.path,
         report,
-        preferredLanguage: store.getSettings().preferredLanguage,
+        preferredLanguage: settings.preferredLanguage,
+        additionalLanguages: settings.additionalLanguages,
         suggestion,
         excluded,
       }),
@@ -519,6 +522,7 @@ function audioRecommendation(input: {
   selectedTracks: PlaybackOccurrence["selectedTracks"];
   report: InspectionReport | null;
   preferredLanguage: string;
+  additionalLanguages?: string[];
 }): PlaybackRecommendation {
   if (!input.report || input.report.listingState !== "complete") {
     return none("This file has not been inspected yet, so Polisharr cannot recommend an audio change.");
@@ -527,8 +531,10 @@ function audioRecommendation(input: {
   if (!selected) {
     return none("Polisharr cannot tell which soundtrack Jellyfin selected. Inspect the file before choosing a repair.");
   }
-  const lang = normalizeLang(input.preferredLanguage || "eng");
-  if (isPlayableStereo(selected, lang) || (selected.channels === 2 && isPlayableStereoCodec(selected.codec))) {
+  if (selected.commentary) return none("Jellyfin selected commentary. Choose the main soundtrack before checking playback.");
+  const languages = [input.preferredLanguage, ...(input.additionalLanguages ?? [])].map(normalizeLang);
+  const lang = languages.includes(selected.language) ? selected.language : languages[0];
+  if (selected.channels === 2 && isPlayableStereoCodec(selected.codec)) {
     return tryExistingStereo(selected);
   }
   const stereo = suitableStereo(input.report, lang);

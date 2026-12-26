@@ -220,6 +220,7 @@ describe("store schema migration", () => {
     expect(store.getSettings().suggestionDefaults).toEqual({
       removeNonPreferredSubtitles: true,
       removeNonPreferredAudio: true,
+      removeCommentary: false,
       addStereo: false,
       transcodeToSizeCap: true,
       transcodeBelowHevc: false,

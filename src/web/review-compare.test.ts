@@ -247,3 +247,12 @@ describe("keyboard, layout, and Keep coordination", () => {
     expect(await first).toBe("one");
   });
 });
+
+it("previews the newly created dialogue mix even when default commentary is stereo", () => {
+  const commentary = track(2, { commentary: true, default: true });
+  const original = [track(1, { channels: 6 }), commentary];
+  const finished = [...original, track(3)];
+  expect(defaultPreviewAudio(original, finished)).toEqual({ originalAudioIndex: 1, sidecarAudioIndex: 3 });
+  expect(previewTrackOption(finished[2], "finished", original)).toContain("(added)");
+  expect(previewTrackOption(commentary, "original", finished)).toContain("commentary");
+});

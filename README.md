@@ -146,10 +146,14 @@ Each movie row and that movie's title page have **Encode target**. Pick HEVC, AV
 
 A series header has the same **Encode target**. **House default** follows the TV target. The choice applies to every episode of that show, including files Sonarr imports later. Episode rows have no codec dropdown.
 
-Series headers also have **Preferred audio**:
+In **Settings → Language & Review**, choose a main language. Use **Add language** to keep more audio and subtitle languages. Polisharr checks each language separately for missing stereo. A commentary track never supplies a downmix or counts as dialogue stereo.
+
+**Settings → Suggestions & Imports → Remove commentary tracks** is off by default. Turn it on to remove identified commentary from suggested copies and automatic imports. Polisharr keeps a main soundtrack when one is available. For older inspections, inspect the file again to pick up commentary flags that were missing from the original report.
+
+Series headers also have **Preferred audio**.
 
 - **House default** follows Settings **Add stereo from surround audio**. When that box is on, Polisharr adds an AAC stereo track to any surround layout that has no stereo track in your preferred language, including ordinary 5.1, and keeps the original mix.
-- **Prefer stereo** replaces surround with AAC stereo on every episode, including 5.1 kids shows, and drops the original mix. When surround is present, Polisharr always builds that stereo from the surround mix and discards a stereo track that was already on the file (commentary or otherwise).
+- **Prefer stereo** replaces surround with AAC stereo on every episode, including 5.1 kids shows, and drops the original mix. When surround is present, Polisharr always builds that stereo from the surround mix and discards existing stereo in the same language, including commentary.
 - **Keep surround** turns automatic stereo off for that show.
 
 Add stereo on a row still works for one episode. Queue still writes a sidecar. Keep still replaces the library file.

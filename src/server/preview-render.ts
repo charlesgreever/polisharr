@@ -68,6 +68,7 @@ export const PREVIEW_COLOR_HDR10_TO_SDR = "HDR10 converted to SDR with the same 
 export { PREVIEW_DIR_NAME, PREVIEW_FINISHED_FILE, PREVIEW_ORIGINAL_FILE, PREVIEW_PUBLISHED_MARKER };
 
 export type PreviewAudioChoice = {
+  commentary?: boolean;
   index: number;
   language: string;
   channels: number;
@@ -211,31 +212,7 @@ export function matchedPreviewSize(original: PreviewVideoSize, finished: Preview
   };
 }
 
-export function defaultPreviewAudio(
-  original: PreviewAudioChoice[],
-  sidecar: PreviewAudioChoice[],
-): { originalAudioIndex: number | null; sidecarAudioIndex: number | null } {
-  const origDefault = original.find((track) => track.default) ?? original[0];
-  const sideDefault = sidecar.find((track) => track.default) ?? sidecar[0];
-  const origSurround = original.find((track) => track.channels > 2 && (!origDefault || track.language === origDefault.language))
-    ?? original.find((track) => track.channels > 2);
-  const sideStereo = origSurround
-    ? sidecar.find((track) => track.channels === 2 && track.language === origSurround.language)
-    : undefined;
-  const origHasStereo = origSurround
-    ? original.some((track) => track.channels === 2 && track.language === origSurround.language)
-    : false;
-  if (origSurround && sideStereo && !origHasStereo) {
-    return { originalAudioIndex: origSurround.index, sidecarAudioIndex: sideStereo.index };
-  }
-  if (origDefault) {
-    const match = sidecar.find((track) => track.language === origDefault.language && track.channels === origDefault.channels)
-      ?? sidecar.find((track) => track.language === origDefault.language)
-      ?? sideDefault;
-    return { originalAudioIndex: origDefault.index, sidecarAudioIndex: match?.index ?? null };
-  }
-  return { originalAudioIndex: null, sidecarAudioIndex: sideDefault?.index ?? null };
-}
+export { defaultPreviewAudio } from "../preview-audio.ts";
 
 export function resolvePreviewAudioIndex(tracks: PreviewAudioChoice[], requested: number | null, fallback: number | null): number | null {
   if (requested == null) return fallback;
@@ -807,6 +784,7 @@ function audioChoice(track: AudioTrack): PreviewAudioChoice {
     channels: track.channels,
     codec: track.codec,
     default: track.default === true,
+    ...(track.commentary ? { commentary: true } : {}),
   };
 }
 

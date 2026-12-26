@@ -25,7 +25,7 @@ export type SettingsSection = keyof typeof sections;
 const keys = Object.keys(sections) as SettingsSection[];
 const settingsIndex: Record<SettingsSection, Array<[string, string, string]>> = {
   language: [
-    ["language", "Preferred language", "audio subtitle tracks eng english"],
+    ["language", "Preferred languages", "audio subtitle tracks eng english"],
     ["confirm", "Confirm language for cleanup", "optimize confirmation"],
     ["folder", "Review folder", "storage disk destination path location copies sidecar"],
     ["write", "Write finished files", "direct write automatic replace originals integrity check review sidecar keep"],
@@ -34,6 +34,7 @@ const settingsIndex: Record<SettingsSection, Array<[string, string, string]>> = 
     ["queueNewImports", "Queue new imports automatically", "arr radarr sonarr automatic auto queue delay upgrades downloads"],
     ["finish", "How imports finish", "direct write replace sidecar review follow"],
     ["removeNonPreferredAudio", "Remove non-preferred audio tracks", "language cleanup"],
+    ["removeCommentary", "Remove commentary tracks", "audio director comments"],
     ["removeNonPreferredSubtitles", "Remove non-preferred subtitles", "language cleanup"],
     ["addStereo", "Add stereo from surround audio", "aac downmix 5.1"],
     ["identifyUnknownLanguages", "Identify unknown languages", "missing tags subtitle audio language detection"],

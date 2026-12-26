@@ -30,6 +30,7 @@ function settings(queueNewImports: boolean, queueNewImportWriteMode: SettingsPay
     suggestionDefaults: {
       removeNonPreferredSubtitles: true,
       removeNonPreferredAudio: true,
+      removeCommentary: false,
       addStereo: true,
       transcodeToSizeCap: true,
       transcodeBelowHevc: false,
@@ -104,11 +105,11 @@ describe("automatic import finish choice", () => {
     });
 
     expect(houseSelect(host).value).toBe("sidecar");
-    expect(host.textContent).toContain("Preferred language decides which audio and subtitle tracks stay.");
-    const language = host.querySelector<HTMLInputElement>('input[aria-label="Preferred language"]')!;
+    expect(host.textContent).toContain("Polisharr keeps audio and subtitles in each selected language.");
+    const language = host.querySelector<HTMLSelectElement>('select[aria-label="Preferred language"]')!;
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(language, "spa");
-      language.dispatchEvent(new Event("input", { bubbles: true }));
+      language.value = "spa";
+      language.dispatchEvent(new Event("change", { bubbles: true }));
     });
     expect(host.textContent).toContain("Unsaved changes");
     await act(async () => host.querySelector<HTMLAnchorElement>('a[href$="#suggestions"]')!.click());
@@ -146,8 +147,8 @@ describe("automatic import finish choice", () => {
     expect(importSelect(host).disabled).toBe(false);
     await act(async () => host.querySelector<HTMLAnchorElement>('a[href$="#language"]')!.click());
     expect(houseSelect(host).value).toBe("sidecar");
-    expect(host.querySelector<HTMLInputElement>('input[aria-label="Preferred language"]')?.value).toBe("spa");
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="Preferred language"]')?.value).toBe("spa");
     await act(async () => [...host.querySelectorAll("button")].find((item) => item.textContent === "Discard changes")!.click());
-    expect(host.querySelector<HTMLInputElement>('input[aria-label="Preferred language"]')?.value).toBe("eng");
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="Preferred language"]')?.value).toBe("eng");
   });
 });

@@ -612,3 +612,16 @@ describe("list query defaults", () => {
     expect(DEFAULT_SETTINGS.suggestionDefaults.queueNewImports).toBe(false);
   });
 });
+
+it("does not recommend using commentary as the main stereo mix or a repair source", () => {
+  const main = { ...report().audio[0], language: "spa" };
+  const commentary = { ...main, index: 2, channels: 2, codec: "aac", commentary: true };
+  const recommendation = (audioStreamIndex: number) => recommendPlaybackRepair({
+    family: "audio", rawReasons: ["AudioCodecNotSupported"],
+    selectedTracks: { audioStreamIndex, subtitleStreamIndex: null },
+    match: "matched", path: "/movie.mkv", report: report({ audio: [main, commentary] }),
+    preferredLanguage: "eng", additionalLanguages: ["spa"], suggestion: null, excluded: false,
+  });
+  expect(recommendation(1).kind).toBe("add_stereo");
+  expect(recommendation(2).canRepair).toBe(false);
+});

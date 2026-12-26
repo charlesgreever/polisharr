@@ -270,7 +270,7 @@ export function planFromSuggestion(suggestion: Suggestion, writeMode: WriteMode 
   const codec = suggestion.after.codec?.toLowerCase() === "av1" ? "av1" : "hevc";
   const addStereo = suggestion.actions.includes("add_stereo");
   const stereoSource = suggestion.stereoSource ?? suggestion.keepAudio[0] ?? suggestion.stripAudio[0] ?? 0;
-  const replaceSource = addStereo && suggestion.stripAudio.includes(stereoSource) ? stereoSource : null;
+  const sources = addStereo ? suggestion.stereoSources ?? [stereoSource] : [];
   return {
     origin: "bulk",
     video: transcode
@@ -278,12 +278,11 @@ export function planFromSuggestion(suggestion: Suggestion, writeMode: WriteMode 
       : { kind: "copy" },
     audio: [
       ...suggestion.keepAudio.map((index) => ({ op: "keep" as const, index, language: suggestion.keepAudioLanguages?.[String(index)] })),
-      ...suggestion.stripAudio.filter((index) => index !== replaceSource).map((index) => ({ op: "remove" as const, index })),
-      ...(replaceSource != null
-        ? [{ op: "replace_downmix" as const, index: replaceSource, channels: 2 }]
-        : addStereo
-          ? [{ op: "add_downmix" as const, index: stereoSource, channels: 2 }]
-          : []),
+      ...suggestion.stripAudio.filter((index) => !sources.includes(index)).map((index) => ({ op: "remove" as const, index })),
+      ...sources.map((index) => ({
+        op: suggestion.stripAudio.includes(index) ? "replace_downmix" as const : "add_downmix" as const,
+        index, channels: 2,
+      })),
     ],
     subtitles: [
       ...suggestion.keepSubs.map((index) => {

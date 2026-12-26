@@ -336,3 +336,13 @@ describe("parseFfprobe", () => {
     expect(unknown.audio[0]?.untagged).toBe(true);
   });
 });
+
+it("recognizes commentary flags and handler names without treating audio descriptions as commentary", () => {
+  const streams = [
+    { codec_type: "video", codec_name: "hevc", width: 1920, height: 1080 },
+    { codec_type: "audio", disposition: { comment: 1 } },
+    { codec_type: "audio", tags: { handler_name: "Director Commentary" } },
+    { codec_type: "audio", tags: { title: "Audio description" }, disposition: { visual_impaired: 1 } },
+  ];
+  expect(parseFfprobe("movie.mkv", 100, { streams }).audio.map((track) => track.commentary)).toEqual([true, true, false]);
+});

@@ -721,9 +721,6 @@ export function createApp(opts: AppOptions) {
       if (!item) return { ok: false, error: "That title is not in the library." };
       const report = store.getInspection(item.id);
       if (!report) return { ok: false, error: "This file has not been inspected yet, or the path is unreadable." };
-      if (report.audio.some((track) => track.channels <= 2)) {
-        return { ok: false, error: "This file already has a stereo track." };
-      }
       const settings = store.getSettings();
       const suggestion = buildSuggestion({
         item,
@@ -737,7 +734,7 @@ export function createApp(opts: AppOptions) {
         hardwareAvailable: clusterHardware(),
       });
       if (!suggestion?.actions.includes("add_stereo")) {
-        return { ok: false, error: "Add stereo did not change the plan." };
+        return { ok: false, error: stereoUnavailable(report) };
       }
       store.saveSuggestion(item.id, suggestion, "manual");
       return { ok: true, onSuggestions: true };
@@ -1745,9 +1742,6 @@ export function createApp(opts: AppOptions) {
     if (!item) return c.json({ error: "That title is not in the library." }, 404);
     const report = store.getInspection(item.id);
     if (!report) return c.json({ error: "This file has not been inspected yet, or the path is unreadable." }, 400);
-    if (report.audio.some((t) => t.channels <= 2)) {
-      return c.json({ error: "This file already has a stereo track." }, 400);
-    }
     const settings = store.getSettings();
     const suggestion = buildSuggestion({
       item,
@@ -1761,7 +1755,7 @@ export function createApp(opts: AppOptions) {
       hardwareAvailable: clusterHardware(),
     });
     if (!suggestion?.actions.includes("add_stereo")) {
-      return c.json({ error: "Add stereo did not change the plan." }, 400);
+      return c.json({ error: stereoUnavailable(report) }, 400);
     }
     return c.json({ ok: true, onSuggestions: true, suggestion: store.saveSuggestion(item.id, suggestion, "manual") });
   });
@@ -1850,15 +1844,17 @@ export function createApp(opts: AppOptions) {
     const detail = titleDetails(item.id);
     const fast = c.req.query("fast") === "1";
     const links = fast ? instantTitleLinks(item) : await resolveTitleLinks(item);
+    const settings = store.getSettings();
     return c.json({
       item: { ...detail, links },
       hardware: lastHardware,
       av1Available: clusterAv1(),
       settings: {
-        writeMode: store.getSettings().writeMode,
-        movieVideoTarget: store.getSettings().movieVideoTarget,
-        tvVideoTarget: store.getSettings().tvVideoTarget,
-        preferredLanguage: store.getSettings().preferredLanguage,
+        writeMode: settings.writeMode,
+        movieVideoTarget: settings.movieVideoTarget,
+        tvVideoTarget: settings.tvVideoTarget,
+        preferredLanguage: settings.preferredLanguage,
+        additionalLanguages: settings.additionalLanguages,
       },
       languageId: { available: Boolean(opts.runLanguageLid || opts.env.whisperLid) },
       pgsOcr: { available: Boolean(opts.runPgsOcr || opts.env.pgsOcr) },
@@ -3000,9 +2996,16 @@ function dirnameOf(path: string): string {
   return path.replace(/\/[^/]+$/, "") || "/";
 }
 
+function stereoUnavailable(report: InspectionReport): string {
+  return report.audio.some((t) => !t.commentary && t.channels === 2)
+    ? "This file already has a stereo track."
+    : "No main surround soundtrack is available for stereo.";
+}
+
 function suggestionSettingsChanged(current: Settings, next: Settings): boolean {
   return (
     current.preferredLanguage !== next.preferredLanguage ||
+    JSON.stringify(current.additionalLanguages ?? []) !== JSON.stringify(next.additionalLanguages ?? []) ||
     current.movieVideoTarget !== next.movieVideoTarget ||
     current.tvVideoTarget !== next.tvVideoTarget ||
     JSON.stringify(current.sizeCaps) !== JSON.stringify(next.sizeCaps) ||

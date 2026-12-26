@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
+import { PreferredLanguages } from "../components/PreferredLanguages";
 import { api, type FirstRun, type SettingsPayload } from "../api";
 import { FIELD_CONTROL } from "../settings-copy";
 import { ThemeToggle } from "../components/ThemeToggle";
 
 export function SetupPage({ firstRun, onReady }: { firstRun: FirstRun; onReady: () => void }) {
   const [settings, setSettings] = useState<SettingsPayload | null>(null);
-  const [language, setLanguage] = useState("eng");
+  const [languages, setLanguages] = useState({ preferredLanguage: "eng", additionalLanguages: [] as string[] });
   const [confirmed, setConfirmed] = useState(false);
   const [reviewPath, setReviewPath] = useState("");
   const [kind, setKind] = useState<"radarr" | "sonarr" | "plex" | "jellyfin">("radarr");
@@ -17,7 +18,7 @@ export function SetupPage({ firstRun, onReady }: { firstRun: FirstRun; onReady: 
   useEffect(() => {
     void api.settings().then((payload) => {
       setSettings(payload);
-      setLanguage(payload.preferredLanguage || "eng");
+      setLanguages({ preferredLanguage: payload.preferredLanguage || "eng", additionalLanguages: payload.additionalLanguages ?? [] });
       setConfirmed(payload.languageConfirmed);
       setReviewPath(payload.reviewPath);
     }).catch((error: Error) => setMsg(error.message));
@@ -28,7 +29,7 @@ export function SetupPage({ firstRun, onReady }: { firstRun: FirstRun; onReady: 
   async function saveLanguage() {
     if (!settings) return;
     try {
-      await api.saveSettings({ ...settings, preferredLanguage: language, languageConfirmed: confirmed });
+      await api.saveSettings({ ...languages, languageConfirmed: confirmed });
       onReady();
       setMsg("");
     } catch (error) {
@@ -39,7 +40,7 @@ export function SetupPage({ firstRun, onReady }: { firstRun: FirstRun; onReady: 
   async function saveReview() {
     if (!settings) return;
     try {
-      await api.saveSettings({ ...settings, reviewPath, languageConfirmed: true, preferredLanguage: language });
+      await api.saveSettings({ reviewPath });
       onReady();
       setMsg("");
     } catch (error) {
@@ -88,15 +89,12 @@ export function SetupPage({ firstRun, onReady }: { firstRun: FirstRun; onReady: 
         </p>
         {step === "language" && (
           <div className="space-y-3">
-            <label className="block space-y-1.5 text-sm">
-              <span className="font-medium">Preferred language</span>
-              <input className={FIELD_CONTROL} value={language} onChange={(e) => setLanguage(e.target.value)} />
-            </label>
+            <PreferredLanguages {...languages} onChange={setLanguages} />
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
-              I confirm this language before any track cleanup
+              I confirm my language choices before track cleanup
             </label>
-            <button className="btn" type="button" disabled={!confirmed} onClick={() => void saveLanguage()}>Save language</button>
+            <button className="btn" type="button" disabled={!confirmed} onClick={() => void saveLanguage()}>Save languages</button>
           </div>
         )}
         {step === "review" && (

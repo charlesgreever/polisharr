@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { invalidateCache, prefetchOnce, readCached, writeCached } from "./cache.ts";
 
 afterEach(() => {
@@ -30,4 +30,24 @@ describe("web SWR cache", () => {
     expect(calls).toBe(1);
     expect(readCached("/api/home")).toEqual({ ok: true });
   });
+});
+
+it("reuses a Settings preload and refreshes the saved choices after a write", async () => {
+  const { api, prefetchPageData } = await import("./api");
+  const requests: string[] = [];
+  let preferredLanguage = "eng";
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    requests.push(path);
+    if (init.method === "PUT") preferredLanguage = "spa";
+    return Response.json({ preferredLanguage });
+  });
+  try {
+    prefetchPageData("/settings");
+    expect((await api.settings()).preferredLanguage).toBe("eng");
+    expect(requests).toEqual(["/api/settings"]);
+    await api.saveSettings({ preferredLanguage: "spa" });
+    expect((await api.settings()).preferredLanguage).toBe("spa");
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

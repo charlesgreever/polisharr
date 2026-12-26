@@ -154,6 +154,16 @@ Series headers also have **Preferred audio**:
 
 Add stereo on a row still works for one episode. Queue still writes a sidecar. Keep still replaces the library file.
 
+## Verify Episode Order
+
+Open **Series**, expand a show and choose **Verify episodes**. Polisharr checks every file in that show, including episodes outside the current search. One scan runs at a time on the master or standalone server. You can leave the page or choose **Cancel scan**.
+
+Polisharr compares embedded titles, descriptions and text subtitles with Sonarr's episode guide. Whisper transcribes two speech samples on the CPU. Tesseract reads title cards from selected opening frames. The audio check compares three samples from different parts of each file to find likely duplicates across seasons.
+
+Choose **View report** and expand a row to see which checks support the suggested episode. Clear **Only show episodes to review** to see inconclusive results. Confidence reflects agreement among clues. Shared scenes, missing captions and alternate release orders can cause mistakes. Check the episode before changing anything in Sonarr.
+
+The scan leaves files and automatic encoding settings unchanged. Polisharr saves the latest completed report for each series. Scan again after a library change. The Docker image includes the tools and downloads the speech model on first use if needed. A native installation can set `EPISODE_VERIFIER` to the executable Python helper with the same dependencies.
+
 ## Identify Unknown Languages
 
 Untagged audio and subtitles (`und` or unknown) are otherwise offered for removal. A file whose only soundtrack is untagged keeps that track, so cleanup cannot silence it. A lone untagged subtitle stays too. On the title page, **Identify language** names the track before you decide. **Use** saves the language on the inspection and refreshes Suggestions. The library file keeps the old tag until Keep or a direct write replaces it.

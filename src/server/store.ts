@@ -238,6 +238,13 @@ export class Store {
         failed INTEGER NOT NULL DEFAULT 0
       );
       INSERT OR IGNORE INTO inspect_state (id, walking, pending, inspected, failed) VALUES (1, 0, 0, 0, 0);
+      CREATE TABLE IF NOT EXISTS episode_verifications (
+        instance_id TEXT NOT NULL,
+        arr_series_id INTEGER NOT NULL,
+        revision TEXT NOT NULL,
+        report TEXT NOT NULL,
+        PRIMARY KEY (instance_id, arr_series_id)
+      );
       CREATE TABLE IF NOT EXISTS series_preferences (
         instance_id TEXT NOT NULL,
         arr_series_id INTEGER NOT NULL,
@@ -648,6 +655,7 @@ export class Store {
   deleteInstance(id: string): void {
     this.db.transaction(() => {
       this.db.prepare("DELETE FROM library_roots WHERE instance_id = ?").run(id);
+      this.db.prepare("DELETE FROM episode_verifications WHERE instance_id = ?").run(id);
       this.db.prepare("DELETE FROM series_preferences WHERE instance_id = ?").run(id);
       this.db.prepare("DELETE FROM playback_settings WHERE connection_id = ?").run(id);
       this.db.prepare("DELETE FROM playback_occurrences WHERE connection_id = ?").run(id);
@@ -846,7 +854,21 @@ export class Store {
     return rows.map(mapItem);
   }
 
+  saveVerification(instanceId: string, seriesId: number, revision: string, report: import("../episode-verification.ts").VerificationPage): void {
+    this.db.prepare("INSERT OR REPLACE INTO episode_verifications (instance_id, arr_series_id, revision, report) VALUES (?, ?, ?, ?)")
+      .run(instanceId, seriesId, revision, JSON.stringify(report));
+  }
+
+  verification(instanceId: string, seriesId: number, revision: string): import("../episode-verification.ts").VerificationPage | undefined {
+    const row = this.db.prepare("SELECT revision, report FROM episode_verifications WHERE instance_id = ? AND arr_series_id = ?")
+      .get(instanceId, seriesId) as { revision: string; report: string } | undefined;
+    if (!row) return undefined;
+    if (row.revision !== revision) return { status: "stale", items: [], done: 0, total: 0, flagged: 0, nextOffset: null };
+    return JSON.parse(row.report);
+  }
+
   deleteSeries(instanceId: string, arrSeriesId: number): LibraryItem[] {
+    this.db.prepare("DELETE FROM episode_verifications WHERE instance_id = ? AND arr_series_id = ?").run(instanceId, arrSeriesId);
     const rows = this.listSeriesEpisodes(instanceId, arrSeriesId);
     for (const row of rows) this.deleteLibraryItem(row.id);
     this.db.prepare("DELETE FROM series_preferences WHERE instance_id = ? AND arr_series_id = ?").run(instanceId, arrSeriesId);

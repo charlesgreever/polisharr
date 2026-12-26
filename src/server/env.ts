@@ -12,6 +12,7 @@ export type Env = {
   ffmpeg: string;
   ffprobe: string;
   mkvmerge: string;
+  episodeVerifier?: string;
   whisperLid: string | null;
   pgsOcr: string | null;
   webRoot: string;
@@ -44,6 +45,7 @@ export function loadEnv(processEnv: NodeJS.ProcessEnv = process.env): Env {
     puid: Number(processEnv.PUID ?? 1000),
     pgid: Number(processEnv.PGID ?? 1000),
     tz: processEnv.TZ ?? "America/New_York",
+    episodeVerifier: processEnv.EPISODE_VERIFIER?.trim() || "/usr/local/lib/polisharr/episode_verify.py",
     ffmpeg: processEnv.FFMPEG ?? "ffmpeg",
     ffprobe: processEnv.FFPROBE ?? "ffprobe",
     mkvmerge: processEnv.MKVMERGE ?? "mkvmerge",

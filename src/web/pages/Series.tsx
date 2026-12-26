@@ -1,4 +1,5 @@
 import { memo, useEffect, useState } from "react";
+import { EpisodeVerification } from "../components/EpisodeVerification";
 import { ListSearch } from "../components/Search";
 import { useListParams } from "../use-list-params";
 import { api, cachedGet, type ClusterNode, type LibraryRow, type NodesPayload, type SeriesSummary, type SettingsPayload } from "../api";
@@ -276,6 +277,7 @@ const SeriesGroup = memo(function SeriesGroup({
       </div>}
       {open && (
         <div className="episode-list">
+          <EpisodeVerification instance={summary.instanceId} series={summary.arrSeriesId} />
           <div className="episode-toolbar list-toolbar">
             <LibraryWorkFilter work={work} noun="episodes" onWorkChange={setWork} />
             <ListSearch label={`Search episodes of ${summary.showTitle}`} placeholder="Episode title or S01E02"

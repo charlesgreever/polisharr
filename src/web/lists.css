@@ -297,6 +297,12 @@
 .option-row { align-items: flex-end; }
 .option-row + .option-row { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--rule); }
 .option-row .danger { margin-left: auto; }
+.episode-verification { padding: 14px 18px; border-bottom: 1px solid var(--rule); font-size: 14px; }
+.verification-results details { border-top: 1px solid var(--rule); padding: 10px 0; }
+.verification-results summary { display: grid; gap: 8px; grid-template-columns: 1fr .8fr 1fr; cursor: pointer; overflow-wrap: anywhere; }
+.verification-results summary strong::before { content: "▸ "; color: var(--highlight); }
+.verification-results details[open] strong::before { content: "▾ "; }
+@media (max-width: 760px) { .verification-results summary { grid-template-columns: 1fr; gap: 3px; } }
 .episode-toolbar { padding: 14px 18px 4px; }
 .episode-list td { background: var(--panel); }
 .episode-list .media-title { font-size: 14px; }

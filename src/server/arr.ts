@@ -113,6 +113,18 @@ export function arrWebIds(raw: Record<string, unknown>): { tmdbId: number | null
   };
 }
 
+export async function verificationCatalog(connection: ArrHttpAuth, seriesId: number, httpFetch: typeof fetch) {
+  const rows = await fetchJson(connection, `/api/v3/episode?seriesId=${seriesId}`, httpFetch);
+  if (!Array.isArray(rows)) throw shape("Sonarr episode list");
+  return rows.flatMap((value) => {
+    const row = asRecord(value);
+    const id = num(row.id);
+    const title = str(row.title, "").trim();
+    if (num(row.seriesId) !== seriesId || !id || !title) return [];
+    return [{ id, title, season: num(row.seasonNumber), episode: num(row.episodeNumber), overview: str(row.overview, "").slice(0, 3000) }];
+  });
+}
+
 export function parseSonarrEpisodes(payload: unknown, seriesTitle: string, posterUrl: string | null, profile: string, tags: string[]): ArrEpisode[] {
   if (!Array.isArray(payload)) throw shape("Sonarr episode list");
   return payload

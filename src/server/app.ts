@@ -14,6 +14,7 @@ import { promisify } from "node:util";
 import argon2 from "argon2";
 import { readAppVersion, type Env } from "./env.ts";
 import { Store } from "./store.ts";
+import { EpisodeVerifier } from "./episode-verification.ts";
 import { decryptSecret, encryptSecret, loadOrCreateSecret } from "./secrets.ts";
 import { createPreviewCapabilityProbe, detectHardware, type HardwareProbe, type PreviewSmokeCheck } from "./hardware.ts";
 import { isLocalAddress, requestAddress } from "./net.ts";
@@ -1645,6 +1646,26 @@ export function createApp(opts: AppOptions) {
     const sort = c.req.query("sort");
     return c.json(library.series(offset, limit, sort === "episodes" || sort === "suggestions" ? sort : "title", c.req.query("work") === "1", c.req.query("q")));
   });
+  const verifier = new EpisodeVerifier(store, opts.env, httpFetch);
+  app.on(["GET", "POST", "DELETE"], "/api/library/series/:instanceId/:seriesId/verification", (c) => {
+    const instanceId = c.req.param("instanceId");
+    const seriesId = Number(c.req.param("seriesId"));
+    if (!Number.isSafeInteger(seriesId) || seriesId < 1) return c.json({ error: "That series id is invalid." }, 400);
+    const instance = store.getInstance(instanceId);
+    const episodes = store.listSeriesEpisodes(instanceId, seriesId);
+    if (isWorker || instance?.kind !== "sonarr" || !episodes.length) return c.json({ error: "That series is not in the library." }, 404);
+    if (c.req.method === "GET") {
+      const { offset, limit } = pageRequest(c.req.query("offset"), c.req.query("limit"));
+      return c.json(verifier.page(instanceId, seriesId, episodes, offset, limit, c.req.query("flagged") === "1"));
+    }
+    if (c.req.method === "DELETE") return c.json({ ok: verifier.cancel(instanceId, seriesId) });
+    const connection = instance.enabled && instance.secret
+      ? { url: instance.url, apiKey: decryptSecret(secret, instance.secret) } : undefined;
+    const page = verifier.start(instanceId, seriesId, episodes, connection);
+    if (!page) return c.json({ error: "Another series scan is running. Wait for it to finish." }, 409);
+    return c.json(page, 202);
+  });
+
   app.get("/api/library/series/:instanceId/:seriesId/episodes", (c) => {
     const seriesId = Number(c.req.param("seriesId"));
     if (!Number.isSafeInteger(seriesId) || seriesId < 0) {

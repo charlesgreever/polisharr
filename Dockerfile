@@ -52,6 +52,10 @@ RUN chmod +x /entrypoint.sh /usr/local/bin/whisper-lid /usr/local/bin/pgs-ocr \
   && /opt/whisper-lid/bin/python3 -m py_compile /usr/local/lib/polisharr/whisper_lid.py \
   && /opt/pgs-ocr/bin/python3 -m py_compile /usr/local/lib/polisharr/pgs_ocr.py
 
+COPY --chmod=755 docker/episode_verify.py /usr/local/lib/polisharr/episode_verify.py
+RUN --mount=type=bind,source=docker,target=/checks \
+    cd /checks && /opt/whisper-lid/bin/python3 -B -m unittest test_episode_verify
+
 VOLUME ["/config"]
 EXPOSE 7373
 ENTRYPOINT ["/entrypoint.sh"]

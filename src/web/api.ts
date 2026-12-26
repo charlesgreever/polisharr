@@ -3,6 +3,7 @@ import type {
   ActivityDay, ActivityOutcomes, ActivityWeek, HistoryComparison, RecoveredSizes,
   PlaybackSelectedTracks, ReviewAudioTrack, ReviewCompareFrame as MeasuredFrame, SeriesSort, SuggestionListing,
 } from "../server/types";
+import type { VerificationPage } from "../episode-verification";
 import type { QueueRequest, QueueSummary } from "../queue-view";
 import { invalidateCache, prefetchOnce, readCached, writeCached } from "./cache";
 export type { ExecutablePlan, CustomPlanDraft, ActivityDay, ActivityOutcomes, ActivityWeek, HistoryComparison, ReviewAudioTrack, SeriesSort };
@@ -108,6 +109,12 @@ export const api = {
     req<LibraryPage<LibraryRow>>(`/api/library/movies?offset=${offset}&limit=${limit}&sort=${sort}${work ? "&work=1" : ""}${query ? `&q=${encodeURIComponent(query)}` : ""}`, { signal }),
   series: (offset = 0, limit = 50, sort: SeriesSort = "title", work = false, query = "", signal?: AbortSignal) =>
     req<LibraryPage<SeriesSummary>>(`/api/library/series?offset=${offset}&limit=${limit}&sort=${sort}${work ? "&work=1" : ""}${query ? `&q=${encodeURIComponent(query)}` : ""}`, { signal }),
+  verification: (instance: string, series: number, offset: number, flagged: boolean, signal: AbortSignal) =>
+    req<VerificationPage>(`/api/library/series/${encodeURIComponent(instance)}/${series}/verification?offset=${offset}&limit=50&flagged=${flagged ? 1 : 0}`, { signal }),
+  verifyEpisodes: (instance: string, series: number) =>
+    req<VerificationPage>(`/api/library/series/${encodeURIComponent(instance)}/${series}/verification`, { method: "POST" }),
+  cancelVerification: (instance: string, series: number) =>
+    req(`/api/library/series/${encodeURIComponent(instance)}/${series}/verification`, { method: "DELETE" }),
   seriesEpisodes: (instanceId: string, seriesId: number, offset = 0, limit = 50, work = false, query = "", signal?: AbortSignal) =>
     req<LibraryPage<LibraryRow>>(`/api/library/series/${encodeURIComponent(instanceId)}/${seriesId}/episodes?offset=${offset}&limit=${limit}${work ? "&work=1" : ""}${query ? `&q=${encodeURIComponent(query)}` : ""}`, { signal }),
   title: (id: string, fast = false) => req<{

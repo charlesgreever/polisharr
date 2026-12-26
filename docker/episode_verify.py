@@ -24,6 +24,10 @@ def terms(text):
     return {w for w in normalize(text).split() if len(w) >= 5 and w not in COMMON}
 
 
+def distinctive_phrase(title):
+    return len(title.split()) >= 3 and len(terms(title)) >= 2
+
+
 class Catalog:
     def __init__(self, episodes):
         self.titles = collections.defaultdict(set)
@@ -55,7 +59,7 @@ class Catalog:
             if "♪" in line or "♫" in line or line.endswith("?"):
                 continue
             # Short, unquoted names recur in introductions and calls to other characters.
-            if len(title.split()) < 3 and not line.startswith(('"', '“', '«')):
+            if not distinctive_phrase(title) and not line.startswith(('"', '“', '«')):
                 if metadata_id not in self.titles.get(title, ()):
                     continue
             if len(title) >= 7:
@@ -71,7 +75,7 @@ class Catalog:
         if method != "subtitles":
             for title, ids in self.titles.items():
                 exact = " " + title + " " in normalized
-                if method == "speech" and not exact and (len(title.split()) < 3 or len(terms(title)) < 2):
+                if method == "speech" and not exact and not distinctive_phrase(title):
                     continue
                 if len(title) >= 5 and any(" " + title + " " in line for line in normalized):
                     candidates.update(ids)

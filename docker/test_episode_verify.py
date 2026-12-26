@@ -117,3 +117,14 @@ class EpisodeVerification(unittest.TestCase):
         ])
         for row in results:
             self.assertEqual(row["matches"], {})
+
+    def test_generic_unquoted_caption_needs_support_from_other_evidence(self):
+        guide = CATALOG + [{"id": 99, "title": "Check It Out!", "overview": "Friends visit a library."}]
+        generic, quoted, specific = verify(guide, [
+            Fixture(captions="Check it out."),
+            Fixture(captions='"Check It Out!"'),
+            Fixture(captions="The Summer Camp Games!"),
+        ])
+        self.assertEqual(generic["matches"], {})
+        self.assertEqual(quoted["matches"], {"subtitles": 99})
+        self.assertEqual(specific["matches"], {"subtitles": 91})

@@ -140,8 +140,17 @@ describe("playback job admission", () => {
     expect(store.getJob(remote.id)?.assignedNodeId).toBe("worker-1");
   });
 
-  it("lets an unassigned job use an unblocked node and does not move a pinned job", () => {
-    const { store, jobs, itemId, addItem } = harness({ playback: gate(["worker-1"]) });
+  it("lets an unassigned job use an unblocked node and does not move a pinned job", async () => {
+    const started: string[] = [];
+    const { store, jobs, itemId, dir, addItem } = harness({
+      playback: gate(["worker-1"]),
+      optimizer: async (input) => {
+        started.push(input.sourcePath);
+        const sidecarPath = join(dir, "pool-sidecar.mkv");
+        writeFileSync(sidecarPath, "FINISHED");
+        return { sidecarPath, output: report(input.sourcePath) };
+      },
+    });
     store.saveSettings({ ...store.getSettings(), defaultEncodeNodeId: "any" });
     const pinned = jobs.enqueueCustom(itemId, copyPlan(), { assignedNodeId: "worker-1" });
     expect("id" in pinned).toBe(true);
@@ -153,7 +162,11 @@ describe("playback job admission", () => {
     const pool = jobs.enqueueCustom(other.itemId, copyPlan(), { assignedNodeId: "any" });
     expect("id" in pool).toBe(true);
     if (!("id" in pool)) return;
-    expect(store.getJob(pool.id)?.assignedNodeId).toBe("local");
+    expect(store.getJob(pool.id)?.assignedNodeId).toBeNull();
+    expect(jobs.claimForNode("worker-1", 1)).toEqual([]);
+    await vi.waitFor(() => expect(store.getJob(pool.id)?.status).toBe("succeeded"));
+    expect(started).toEqual([other.sourcePath]);
+    expect(store.getJob(pinned.id)).toMatchObject({ status: "queued", assignedNodeId: "worker-1" });
   });
 
   it("does not let Run now bypass playback protection, and still respects off-peak and pause", async () => {

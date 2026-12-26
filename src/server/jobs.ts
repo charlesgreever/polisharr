@@ -215,11 +215,11 @@ export class JobService {
     const writeMode = options.writeMode ?? settings.writeMode;
     const target = this.opts.store.videoTargetForItem(item) ?? houseVideoTarget(settings, item.type);
     const plan = suggestedCodec({ ...planFromSuggestion(suggestion, writeMode), writeModeLocked: locked }, target);
-    let assignedNodeId = this.pinLeastLoadedNode(plan, this.assignedNodeId(options.assignedNodeId));
+    let assignedNodeId = this.assignedNodeId(options.assignedNodeId);
     if (assignedNodeId) {
       const incapable = this.rejectIncapableNode(assignedNodeId, plan);
       if (incapable && options.assignedNodeId) return incapable;
-      if (incapable) assignedNodeId = this.pinLeastLoadedNode(plan, null);
+      if (incapable) assignedNodeId = null;
     }
     this.opts.store.insertJob({
       id,
@@ -262,7 +262,7 @@ export class JobService {
     if (blocked) return blocked;
     const busy = this.enqueueLock(item, retry?.id);
     if (busy) return busy;
-    const assignedNodeId = this.pinLeastLoadedNode(plan, this.assignedNodeId(options.assignedNodeId));
+    const assignedNodeId = this.assignedNodeId(options.assignedNodeId);
     if (assignedNodeId) {
       const incapable = this.rejectIncapableNode(assignedNodeId, plan);
       if (incapable) return incapable;
@@ -358,11 +358,6 @@ export class JobService {
       else skipped += 1;
     }
     return { moved, skipped };
-  }
-
-  private pinLeastLoadedNode(plan: { video?: { kind?: string; codec?: string } }, assigned: string | null): string | null {
-    if (assigned) return assigned;
-    return this.pickOpenNode(encodeNeedFromPlan(plan))?.id ?? null;
   }
 
   private pickOpenNode(need: import("./cluster.ts").EncodeNeed): { id: string; name: string } | null {

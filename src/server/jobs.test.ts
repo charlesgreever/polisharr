@@ -884,7 +884,7 @@ describe("remote worker complete", () => {
     store.close();
   });
 
-  it("pins Any open node jobs to the least-loaded capable GPU at enqueue", () => {
+  it("keeps Any open node jobs unpinned at enqueue while honoring explicit node pins", () => {
     const dir = mkdtempSync(join(tmpdir(), "opt-least-loaded-"));
     const store = new Store(join(dir, "polisharr.db"));
     const now = 80_000;
@@ -936,12 +936,12 @@ describe("remote worker complete", () => {
       category: "movie1080p" as const,
     };
     const first = jobs.enqueueCustom(item(1), plan, { assignedNodeId: "any" });
-    const second = jobs.enqueueCustom(item(2), plan, { assignedNodeId: "any" });
+    const second = jobs.enqueueCustom(item(2), plan);
     const pinned = jobs.enqueueCustom(item(3), plan, { assignedNodeId: "4070" });
     expect("id" in first && "id" in second && "id" in pinned).toBe(true);
     if (!("id" in first) || !("id" in second) || !("id" in pinned)) return;
-    expect(store.getJob(first.id)?.assignedNodeId).toBe("5090");
-    expect(store.getJob(second.id)?.assignedNodeId).toBe("4070");
+    expect(store.getJob(first.id)?.assignedNodeId).toBeNull();
+    expect(store.getJob(second.id)?.assignedNodeId).toBeNull();
     expect(store.getJob(pinned.id)?.assignedNodeId).toBe("4070");
     store.close();
   });

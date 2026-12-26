@@ -30,7 +30,18 @@ export function planInputMatches(plan: ExecutablePlan, item: LibraryItem, report
   const current = readFileRevision(item.path);
   if (isTrustedRevision(input.revision) && !revisionsMatchContent(input.revision, current, item.path)) return false;
   if (!selectsTracks) return true;
-  return isTrustedRevision(input.revision) && input.revision.sizeBytes === item.sizeBytes &&
-    revisionsMatchContent(report?.inspectedRevision, current, item.path) && report?.sizeBytes === item.sizeBytes && report.sourceSig === `${item.path}|${item.sizeBytes}` &&
-    input.tracks !== null && input.tracks === trackSelectionSource(report);
+  if (!report || !isTrustedRevision(input.revision) || input.revision.sizeBytes !== item.sizeBytes) return false;
+  if (report.sizeBytes !== item.sizeBytes || report.sourceSig !== `${item.path}|${item.sizeBytes}`) return false;
+  if (input.tracks === null || input.tracks !== trackSelectionSource(report)) return false;
+  // Legacy inspections saved before inspectedRevision existed still match path, size, tracks, and approved contentHash.
+  if (report.inspectedRevision == null) return true;
+  if (revisionsMatchContent(report.inspectedRevision, current, item.path)) return true;
+  // Legacy inspections saved before contentHash existed still tolerate same-inode mtime drift.
+  return (
+    !report.inspectedRevision.contentHash &&
+    isTrustedRevision(report.inspectedRevision) &&
+    filePathsEqual(report.inspectedRevision.canonicalPath, current.canonicalPath) &&
+    report.inspectedRevision.sizeBytes === current.sizeBytes &&
+    Boolean(report.inspectedRevision.fileId && current.fileId && report.inspectedRevision.fileId === current.fileId)
+  );
 }

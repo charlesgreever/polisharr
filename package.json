@@ -1,6 +1,6 @@
 {
   "name": "polisharr",
-  "version": "0.2.93",
+  "version": "0.2.94",
   "private": true,
   "type": "module",
   "description": "Companion Arr app that inspects Radarr/Sonarr libraries and optimizes media",

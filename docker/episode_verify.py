@@ -39,7 +39,7 @@ class Catalog:
             if len(summary) >= 32:
                 self.summaries[summary].add(episode["id"])
 
-    def announced(self, captions):
+    def announced(self, captions, metadata_id):
         candidates = set()
         quoted = set()
         for block in re.split(r"\n\s*\n", captions.replace("\r", "")):
@@ -52,16 +52,22 @@ class Catalog:
             line = re.sub(r"<[^>]*>|\{[^}]*\}", "", block).strip()
             line = re.sub(r"^(?:\d\d:\d\d:\d\d|[A-Za-z ]{1,32}:)\s*", "", line)
             title = normalize(line)
+            if "♪" in line or "♫" in line or line.endswith("?"):
+                continue
+            # Short, unquoted names recur in introductions and calls to other characters.
+            if len(title.split()) < 3 and not line.startswith(('"', '“', '«')):
+                if metadata_id not in self.titles.get(title, ()):
+                    continue
             if len(title) >= 7:
                 candidates.update(self.titles.get(title, ()))
                 if line.startswith(('"', '“', '«')):
                     quoted.update(self.titles.get(title, ()))
         return quoted or candidates
 
-    def identify(self, text, method):
+    def identify(self, text, method, metadata_id):
         lines = text if isinstance(text, (list, tuple)) else [text]
         normalized = [" " + normalize(line) + " " for line in lines]
-        candidates = self.announced(text) if method == "subtitles" else set()
+        candidates = self.announced(text, metadata_id) if method == "subtitles" else set()
         if method != "subtitles":
             for title, ids in self.titles.items():
                 exact = " " + title + " " in normalized
@@ -79,7 +85,8 @@ class Catalog:
             if len(ids) == 1:
                 counts.update(ids)
         top = counts.most_common(2)
-        if top and top[0][1] >= 3 and (len(top) == 1 or top[0][1] >= top[1][1] + 2):
+        threshold = 4 if method == "speech" else 3
+        if top and top[0][1] >= threshold and (len(top) == 1 or top[0][1] >= top[1][1] + 2):
             return top[0][0]
         return None
 
@@ -156,7 +163,7 @@ def verify(episodes, files, progress=lambda count: None):
                 if text is None:
                     result["unavailable"].append(method)
                     continue
-                identity = catalog.identify(text, method)
+                identity = catalog.identify(text, method, match)
                 if identity is not None:
                     result["matches"][method] = identity
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

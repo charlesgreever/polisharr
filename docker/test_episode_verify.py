@@ -104,3 +104,16 @@ class EpisodeVerification(unittest.TestCase):
         captions = '1\n00:01:01,000 --> 00:01:03,000\nBubble Puppy!\n\n2\n00:01:26,000 --> 00:01:28,500\n<b>Little fish:</b>\n<b>"BUBBLE DUCKIES!"</b>'
         result, = verify(catalog, [Fixture(captions=captions, speech="Hey, check it out, Bubble Puppy!")])
         self.assertEqual(result["matches"], {"subtitles": 96})
+
+    def test_short_character_calls_lyrics_and_three_incidental_words_are_not_titles(self):
+        catalog = CATALOG + [
+            {"id": 94, "title": "Bubble Puppy!", "overview": "A puppy comes home."},
+            {"id": 95, "title": "The Pirate Ship", "overview": "The pirates eat a cheese sandwich at lunch and help an animal."},
+        ]
+        results = verify(catalog, [
+            Fixture(captions="Bubble Puppy!", speech="An animal eats cheese for lunch."),
+            Fixture(captions="♪ Bubble Puppy ♪"),
+            Fixture(captions="Bubble Puppy?"),
+        ])
+        for row in results:
+            self.assertEqual(row["matches"], {})

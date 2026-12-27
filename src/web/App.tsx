@@ -1,30 +1,23 @@
 import { Navigate, Route, Routes } from "react-router-dom";
 import { lazy, Suspense, useEffect, useState, type ComponentType } from "react";
-import { api, prefetchPageData, type FirstRun } from "./api";
+import { api, prefetchPageData, warmAllSections, type FirstRun } from "./api";
 import { Shell } from "./components/Shell";
+import { ErrorsPage } from "./pages/Errors";
+import { HistoryPage } from "./pages/History";
 import { HomePage } from "./pages/Home";
 import { LoginPage } from "./pages/Login";
-import { SetupPage } from "./pages/Setup";
-import { WorkerPage } from "./pages/Worker";
+import { MoviesPage } from "./pages/Movies";
 import { OgImagePage } from "./pages/OgImage";
-
-const pages = {
-  "/movies": () => import("./pages/Movies").then((page) => ({ default: page.MoviesPage })),
-  "/series": () => import("./pages/Series").then((page) => ({ default: page.SeriesPage })),
-  "/suggestions": () => import("./pages/Suggestions").then((page) => ({ default: page.SuggestionsPage })),
-  "/queue": () => import("./pages/Queue").then((page) => ({ default: page.QueuePage })),
-  "/review": () => import("./pages/Review").then((page) => ({ default: page.ReviewPage })),
-  "/playback": () => import("./pages/Playback").then((page) => ({ default: page.PlaybackPage })),
-  "/errors": () => import("./pages/Errors").then((page) => ({ default: page.ErrorsPage })),
-  "/history": () => import("./pages/History").then((page) => ({ default: page.HistoryPage })),
-  "/settings": () => import("./pages/Settings").then((page) => ({ default: page.SettingsPage })),
-};
-
-const preloads = new Map<string, () => Promise<unknown>>(Object.entries(pages));
+import { PlaybackPage } from "./pages/Playback";
+import { QueuePage } from "./pages/Queue";
+import { ReviewPage } from "./pages/Review";
+import { SeriesPage } from "./pages/Series";
+import { SettingsPage } from "./pages/Settings";
+import { SetupPage } from "./pages/Setup";
+import { SuggestionsPage } from "./pages/Suggestions";
+import { WorkerPage } from "./pages/Worker";
 
 function preparePage(path: string) {
-  // The route handles any load failure when the operator opens the page.
-  void preloads.get(path)?.().catch(() => undefined);
   prefetchPageData(path);
 }
 
@@ -38,15 +31,6 @@ function PageUnavailable() {
   </div>;
 }
 
-const MoviesPage = lazyPage(pages["/movies"]);
-const SeriesPage = lazyPage(pages["/series"]);
-const SuggestionsPage = lazyPage(pages["/suggestions"]);
-const QueuePage = lazyPage(pages["/queue"]);
-const ReviewPage = lazyPage(pages["/review"]);
-const PlaybackPage = lazyPage(pages["/playback"]);
-const ErrorsPage = lazyPage(pages["/errors"]);
-const HistoryPage = lazyPage(pages["/history"]);
-const SettingsPage = lazyPage(pages["/settings"]);
 const loadTitle = () => import("./pages/Title").then(({ TitlePage }) => ({ default: TitlePage }));
 const TitlePage = lazyPage(loadTitle);
 
@@ -58,6 +42,15 @@ export function App() {
     if (ogImage) return;
     void api.status().then(setAuth).catch(() => setAuth({ authenticated: false, firstRun: emptyFirst() }));
   }, [ogImage]);
+
+  const ready = Boolean(auth && auth.role !== "worker" && auth.firstRun.hasAdmin && auth.authenticated && auth.firstRun.complete);
+  useEffect(() => {
+    if (!ready) return;
+    // Warm every top-level section and the detail chunk on idle so section switches paint in one frame.
+    const cancelWarm = warmAllSections();
+    void loadTitle().catch(() => undefined);
+    return cancelWarm;
+  }, [ready]);
 
   if (ogImage) return <OgImagePage />;
 

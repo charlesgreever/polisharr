@@ -1,4 +1,4 @@
-import { readCached } from "./cache";
+import { readCached, samePayload } from "./cache";
 import { useCallback, useEffect, useState } from "react";
 import { api, type SettingsPayload } from "./api";
 import type { SettingsSection } from "./components/SettingsNavigation";
@@ -20,7 +20,7 @@ function without(current: Draft, keys: readonly (keyof SettingsPayload)[]) {
 }
 
 export function useSettingsForm(onChange: () => void) {
-  const [saved, setSaved] = useState(() => readCached<SettingsPayload>("/api/settings", 2_000));
+  const [saved, setSaved] = useState(() => readCached<SettingsPayload>("/api/settings"));
   const [draft, setDraft] = useState<Draft>({});
   const [error, setError] = useState("");
   const [saving, setSaving] = useState("");
@@ -30,7 +30,8 @@ export function useSettingsForm(onChange: () => void) {
   const reload = useCallback(async () => {
     setError("");
     try {
-      setSaved(await api.settings());
+      const next = await api.settings();
+      setSaved((previous) => (samePayload(previous, next) ? previous : next));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not load settings.");
     }

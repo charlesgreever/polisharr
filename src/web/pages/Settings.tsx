@@ -2,7 +2,8 @@ import "../settings.css";
 import { pollWhileVisible } from "../poll";
 import { Fragment, memo, useCallback, useEffect, useState, type ReactNode } from "react";
 import { PreferredLanguages } from "../components/PreferredLanguages";
-import { api, type ClusterNode, type FirstRun, type Hardware, type PlaybackSettingsPayload } from "../api";
+import { api, type ClusterNode, type FirstRun, type Hardware, type NodesPayload, type PlaybackSettingsPayload } from "../api";
+import { readCached, samePayload } from "../cache";
 import { Link } from "react-router-dom";
 import { useSettingsForm } from "../use-settings-form";
 import { Icons } from "../components/icons";
@@ -37,17 +38,19 @@ export function SettingsPage({ firstRun, onChange }: { firstRun: FirstRun; onCha
   const [playbackError, setPlaybackError] = useState("");
   const [syncing, setSyncing] = useState(false);
   const [alertsDirty, setAlertsDirty] = useState(false);
-  const [hw, setHw] = useState<Hardware | null>(null);
-  const [nodes, setNodes] = useState<ClusterNode[]>([]);
-  const [username, setUsername] = useState("");
+  const [hw, setHw] = useState<Hardware | null>(() => readCached<Hardware>("/api/hardware") ?? null);
+  const [nodes, setNodes] = useState<ClusterNode[]>(() => readCached<NodesPayload>("/api/nodes")?.nodes ?? []);
+  const [username, setUsername] = useState(() => saved?.username ?? "");
   const [password, setPassword] = useState("");
-  const [playback, setPlayback] = useState<PlaybackSettingsPayload | null>(null);
+  const [playback, setPlayback] = useState<PlaybackSettingsPayload | null>(
+    () => readCached<PlaybackSettingsPayload>("/api/playback/settings") ?? null,
+  );
 
   const loadPlayback = useCallback(() => {
     setPlaybackError("");
     void api
       .playbackSettings()
-      .then(setPlayback)
+      .then((next) => setPlayback((previous) => (samePayload(previous, next) ? previous : next)))
       .catch((cause: Error) => setPlaybackError(cause.message));
   }, []);
   function load() {
@@ -65,7 +68,7 @@ export function SettingsPage({ firstRun, onChange }: { firstRun: FirstRun; onCha
     setHardwareError("");
     void api
       .hardware()
-      .then(setHw)
+      .then((next) => setHw((previous) => (samePayload(previous, next) ? previous : next)))
       .catch(() => setHardwareError("Hardware check failed."));
   }, [section]);
   const needsNodes = section === "nodes" || section === "encode" || section === "playback";
@@ -75,7 +78,7 @@ export function SettingsPage({ firstRun, onChange }: { firstRun: FirstRun; onCha
       try {
         const payload = await api.nodes(signal);
         if (signal.aborted) return;
-        setNodes(payload.nodes);
+        setNodes((previous) => (samePayload(previous, payload.nodes) ? previous : payload.nodes));
         setNodeError("");
       } catch (cause) {
         if (!signal.aborted) setNodeError(cause instanceof Error ? cause.message : "Could not load encode nodes.");

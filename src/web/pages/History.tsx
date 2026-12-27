@@ -31,10 +31,13 @@ export function HistoryPage() {
     else next.delete("outcome");
     setParams(next);
   }
+  const trimmed = query.trim();
+  const dates = range ? `&from=${range.from}&until=${range.until}` : "";
   const list = usePagedList({
-    loadPage: (offset, limit, signal) => api.history(offset, limit, outcome, query.trim(), range, signal),
+    loadPage: (offset, limit, signal) => api.history(offset, limit, outcome, trimmed, range, signal),
     keyOf: (row: HistoryRow) => row.id,
     queryKey: JSON.stringify([outcome, query, range]),
+    cacheKey: `/api/history?offset=0&limit=50&outcome=${outcome}&q=${encodeURIComponent(trimmed)}${dates}`,
   });
 
   return (

@@ -1,25 +1,34 @@
 import { pollWhileVisible } from "../poll";
 import { useEffect, useState } from "react";
 import { api, type PlaybackSettingsPayload } from "../api";
+import { cacheAge, readCached, samePayload } from "../cache";
 import { playbackHealthLabel } from "../settings-copy";
 import { Icons } from "./icons";
 import { StateLabel } from "./ListControls";
 
 export type PlaybackConnection = PlaybackSettingsPayload["connections"][number];
 
+const PLAYBACK_FRESH_MS = 4_000;
+
 export function usePlaybackStatus() {
-  const [connections, setConnections] = useState<PlaybackConnection[]>();
+  const [connections, setConnections] = useState<PlaybackConnection[] | undefined>(
+    () => readCached<PlaybackSettingsPayload>("/api/playback/settings")?.connections,
+  );
   const [error, setError] = useState(false);
-  useEffect(() => pollWhileVisible(10000, async (signal) => {
-    try {
-      const payload = await api.playbackSettings(signal);
-      if (signal.aborted) return;
-      setConnections(payload.connections);
-      setError(false);
-    } catch {
-      if (!signal.aborted) setError(true);
-    }
-  }), []);
+  useEffect(() => {
+    const age = cacheAge("/api/playback/settings");
+    const immediate = age === undefined || age >= PLAYBACK_FRESH_MS;
+    return pollWhileVisible(10000, async (signal) => {
+      try {
+        const payload = await api.playbackSettings(signal);
+        if (signal.aborted) return;
+        setConnections((previous) => (samePayload(previous, payload.connections) ? previous : payload.connections));
+        setError(false);
+      } catch {
+        if (!signal.aborted) setError(true);
+      }
+    }, immediate);
+  }, []);
   return { connections, error };
 }
 

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { api, type PlaybackDiagnostic, type PlaybackObservation } from "../api";
+import { api, playbackListPath, type PlaybackDiagnostic, type PlaybackObservation } from "../api";
 import { Icons } from "../components/icons";
 import { StateLabel } from "../components/ListControls";
 import { PlaybackStatus, playbackTime, usePlaybackStatus, type PlaybackConnection } from "../components/PlaybackStatus";
@@ -42,6 +42,7 @@ export function PlaybackPage() {
   const query = { days, title: title.trim(), client: client.trim(), connectionId, reasonFamily, unmatched };
   const list = usePagedList<PlaybackEntry>({
     queryKey: JSON.stringify([observations, query]),
+    cacheKey: playbackListPath(observations, { ...query, offset: 0, limit: 50 }),
     pollMs: 10_000,
     loadPage: (offset, limit, signal) => observations
       ? api.playbackObservations({ ...query, offset, limit }, signal)

@@ -1,4 +1,4 @@
-type CacheEntry = { value: unknown; at: number };
+type CacheEntry = { value: unknown; at: number; stale?: boolean };
 
 const MAX_ENTRIES = 200;
 const SOFT_TTL_MS = 5 * 60 * 1_000;
@@ -7,14 +7,29 @@ const PREFETCH_DEDUPE_MS = 2_000;
 const store = new Map<string, CacheEntry>();
 const inflight = new Map<string, { promise: Promise<unknown>; at: number }>();
 
-export function readCached<T>(key: string, maxAgeMs = SOFT_TTL_MS): T | undefined {
+export function readCached<T>(key: string, maxAgeMs?: number): T | undefined {
   const hit = store.get(key);
   if (!hit) return undefined;
-  if (Date.now() - hit.at > maxAgeMs) {
+  const age = Date.now() - hit.at;
+  if (age > SOFT_TTL_MS) {
     store.delete(key);
     return undefined;
   }
+  if (maxAgeMs !== undefined && (hit.stale || age > maxAgeMs)) {
+    return undefined;
+  }
   return hit.value as T;
+}
+
+export function cacheAge(key: string): number | undefined {
+  const hit = store.get(key);
+  if (!hit) return undefined;
+  const age = Date.now() - hit.at;
+  if (age > SOFT_TTL_MS) {
+    store.delete(key);
+    return undefined;
+  }
+  return hit.stale ? Number.POSITIVE_INFINITY : age;
 }
 
 export function writeCached<T>(key: string, value: T): T {
@@ -23,7 +38,7 @@ export function writeCached<T>(key: string, value: T): T {
     const oldest = store.keys().next().value;
     if (oldest !== undefined) store.delete(oldest);
   }
-  store.set(key, { value, at: Date.now() });
+  store.set(key, { value, at: Date.now(), stale: false });
   return value;
 }
 
@@ -38,6 +53,29 @@ export function invalidateCache(prefix?: string): void {
   }
   for (const key of inflight.keys()) {
     if (key.startsWith(prefix)) inflight.delete(key);
+  }
+}
+
+export function markCacheStale(prefixes?: readonly string[]): void {
+  for (const [key, entry] of store.entries()) {
+    if (!prefixes || prefixes.some((prefix) => key.startsWith(prefix))) {
+      entry.stale = true;
+    }
+  }
+  for (const key of inflight.keys()) {
+    if (!prefixes || prefixes.some((prefix) => key.startsWith(prefix))) {
+      inflight.delete(key);
+    }
+  }
+}
+
+export function samePayload(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a == null || b == null || typeof a !== typeof b) return false;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
   }
 }
 

@@ -725,7 +725,7 @@ export class Store {
 
   getItem(id: string): LibraryItem | undefined {
     const row = this.db.prepare(
-      `SELECT i.*, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id WHERE i.id = ?`,
+      `SELECT ${libraryItemColumns("i")}, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id WHERE i.id = ?`,
     ).get(id) as Record<string, unknown> | undefined;
     return row ? mapItem(row) : undefined;
   }
@@ -739,7 +739,7 @@ export class Store {
   itemsForPath(path: string, instanceId: string): LibraryItem[] {
     if (!path) return [];
     const rows = this.db.prepare(
-      `SELECT i.*, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id
+      `SELECT ${libraryItemColumns("i")}, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id
        WHERE i.path = ? AND i.instance_id = ?
        ORDER BY i.season, i.episode, i.id`,
     ).all(path, instanceId) as Record<string, unknown>[];
@@ -749,7 +749,7 @@ export class Store {
   itemsForCanonicalPath(path: string): LibraryItem[] {
     if (!path) return [];
     const rows = this.db.prepare(
-      `SELECT i.*, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id
+      `SELECT ${libraryItemColumns("i")}, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id
        WHERE i.path = ?
        ORDER BY i.season, i.episode, i.id`,
     ).all(path) as Record<string, unknown>[];
@@ -759,7 +759,7 @@ export class Store {
   itemsForPathIgnoreCase(path: string): LibraryItem[] {
     if (!path) return [];
     const rows = this.db.prepare(
-      `SELECT i.*, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id
+      `SELECT ${libraryItemColumns("i")}, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id
        WHERE LOWER(i.path) = LOWER(?)
        ORDER BY i.season, i.episode, i.id`,
     ).all(path) as Record<string, unknown>[];
@@ -848,7 +848,7 @@ export class Store {
 
   listSeriesEpisodes(instanceId: string, arrSeriesId: number): LibraryItem[] {
     const rows = this.db.prepare(
-      `SELECT i.*, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id
+      `SELECT ${libraryItemColumns("i")}, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id
        WHERE i.type = 'episode' AND i.instance_id = ? AND i.arr_series_id = ? ORDER BY i.season, i.episode, i.id`,
     ).all(instanceId, arrSeriesId) as Record<string, unknown>[];
     return rows.map(mapItem);
@@ -883,8 +883,8 @@ export class Store {
 
   listItems(type?: "movie" | "episode"): LibraryItem[] {
     const sql = type
-      ? `SELECT i.*, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id WHERE i.type = ?`
-      : `SELECT i.*, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id`;
+      ? `SELECT ${libraryItemColumns("i")}, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id WHERE i.type = ?`
+      : `SELECT ${libraryItemColumns("i")}, inst.name AS instance_name FROM library_items i JOIN instances inst ON inst.id = i.instance_id`;
     const rows = type ? this.db.prepare(sql).all(type) : this.db.prepare(sql).all();
     return (rows as Record<string, unknown>[]).map(mapItem);
   }
@@ -948,7 +948,7 @@ export class Store {
         : "LOWER(i.title), i.id";
     const order = opts.type === "movie" ? movieOrder : "i.season, i.episode, i.id";
     const rows = this.db.prepare(
-      `SELECT i.*, inst.name AS instance_name, ins.report AS inspection_report,
+      `SELECT ${libraryItemColumns("i")}, inst.name AS instance_name, ins.report AS inspection_report,
               sug.payload AS suggestion_payload,
               (SELECT err.reason FROM file_errors err WHERE err.path = i.path LIMIT 1) AS error_reason
        FROM library_items i
@@ -1008,7 +1008,7 @@ export class Store {
 
   librarySnapshot(id: string): LibrarySnapshot | undefined {
     const row = this.db.prepare(
-      `SELECT i.*, inst.name AS instance_name, ins.report AS inspection_report,
+      `SELECT ${libraryItemColumns("i")}, inst.name AS instance_name, ins.report AS inspection_report,
               sug.payload AS suggestion_payload,
               (SELECT err.reason FROM file_errors err WHERE err.path = i.path LIMIT 1) AS error_reason
        FROM library_items i
@@ -1631,13 +1631,11 @@ export class Store {
       ? counts.active ? "active" : counts.queued ? "queued" : counts.finished ? "finished" : "active"
       : request;
     const total = view ? counts[view] : counts.active + counts.queued + counts.finished;
-    const rows = this.db.prepare(
-      `SELECT ${jobColumns("j")}, i.type AS item_type, i.title AS item_title, i.show_title AS item_show_title,
-              i.season AS item_season, i.episode AS item_episode, i.episode_title AS item_episode_title,
-              (SELECT status FROM reviews WHERE job_id = j.id LIMIT 1) AS review_status
-       FROM jobs j LEFT JOIN library_items i ON i.id = j.item_id
-       WHERE j.queue_visible = 1 ${view ? `AND ${groups[view]}` : ""}
-       ORDER BY CASE j.status
+    const orderBy = view === "active" || view === "queued"
+      ? "j.position ASC, j.id"
+      : view === "finished" || view === "failed"
+        ? "COALESCE(j.finished_at, j.created_at) DESC, j.id"
+        : `CASE j.status
          WHEN 'running' THEN 0
          WHEN 'queued' THEN 1
          WHEN 'held' THEN 1
@@ -1645,7 +1643,14 @@ export class Store {
          ELSE 2
        END ASC,
        CASE WHEN j.status IN ('running','queued','held','paused') THEN j.position ELSE 0 END ASC,
-       CASE WHEN j.status IN ('succeeded','failed','cancelled') THEN COALESCE(j.finished_at, j.created_at) ELSE 0 END DESC, j.id
+       CASE WHEN j.status IN ('succeeded','failed','cancelled') THEN COALESCE(j.finished_at, j.created_at) ELSE 0 END DESC, j.id`;
+    const rows = this.db.prepare(
+      `SELECT ${jobColumns("j")}, i.type AS item_type, i.title AS item_title, i.show_title AS item_show_title,
+              i.season AS item_season, i.episode AS item_episode, i.episode_title AS item_episode_title,
+              (SELECT status FROM reviews WHERE job_id = j.id LIMIT 1) AS review_status
+       FROM jobs j LEFT JOIN library_items i ON i.id = j.item_id
+       WHERE j.queue_visible = 1 ${view ? `AND ${groups[view]}` : ""}
+       ORDER BY ${orderBy}
        LIMIT ? OFFSET ?`,
     ).all(limit, offset) as Record<string, unknown>[];
     const title = this.pageTitles(rows);
@@ -3496,6 +3501,19 @@ const JOB_ROW_COLUMNS = `
   write_mode, promote_error, assigned_node_id, node_id, started_at, dispatched_write_mode, source_revision,
   finished_at, queue_visible, lease_until, lease_token
 `.replace(/\s+/g, " ").trim();
+
+// Exclude poster_bytes BLOBs from row queries; only getPosterBytes reads image bytes.
+const LIBRARY_ITEM_COLUMNS = `
+  id, instance_id, arr_id, arr_series_id, arr_episode_file_id, type, title, show_title, season, episode,
+  episode_title, path, size_bytes, quality, resolution, profile, tags, poster_remote, size_exempt,
+  video_target, tmdb_id, tvdb_id, title_slug, first_seen_at, file_changed_at, kept_size_bytes
+`.replace(/\s+/g, " ").trim();
+
+function libraryItemColumns(alias: string): string {
+  const columns = LIBRARY_ITEM_COLUMNS.split(", ").map((column) => `${alias}.${column}`);
+  columns.push(`(${alias}.poster_bytes IS NOT NULL) AS poster_bytes`);
+  return columns.join(", ");
+}
 
 function jobColumns(alias: string): string {
   return JOB_ROW_COLUMNS.split(", ").map((column) => `${alias}.${column}`).join(", ");

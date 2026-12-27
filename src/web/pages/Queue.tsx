@@ -2,7 +2,7 @@ import { pollWhileVisible } from "../poll";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { isQueueFilter, queueViews, type QueueCounts, type QueueFilter, type QueueSummary, type QueueView } from "../../queue-view";
-import { api, cachedGet, formatSize, type ClusterNode, type JobRow, type NodesPayload } from "../api";
+import { api, cachedGet, formatSize, type ClusterNode, type JobRow, type LibraryPage, type NodesPayload } from "../api";
 import { EncodeNodeSelect } from "../components/EncodeNodeSelect";
 import { ANY_OPEN_NODE_ID, encodeNeedFromPlan } from "../encode-node";
 import { ActionMenu, StateLabel } from "../components/ListControls";
@@ -54,13 +54,16 @@ function useQueueJobs() {
   const [params, setParams] = useSearchParams();
   const value = params.get("view");
   const requested = isQueueFilter(value) ? value : null;
-  const [initialView, setInitialView] = useState<QueueFilter>();
-  const [summary, setSummary] = useState<QueueSummary>();
+  const cacheKey = `/api/jobs?offset=0&limit=50&view=${requested ?? "auto"}`;
+  const cachedPage = cachedGet<LibraryPage<JobRow>>(cacheKey);
+  const cachedQueue = cachedPage?.queue;
+  const [initialView, setInitialView] = useState<QueueFilter | undefined>(() => (requested ? undefined : cachedQueue?.view));
+  const [summary, setSummary] = useState<QueueSummary | undefined>(cachedQueue);
   const viewParam = requested ?? initialView ?? "auto";
   const list = usePagedList({
     queryKey: requested ?? "auto",
-    cacheKey: `/api/jobs?offset=0&limit=50&view=${viewParam}`,
-    loadPage: (offset, limit, signal) => api.jobs(offset, limit, requested ?? initialView ?? "auto", signal),
+    cacheKey,
+    loadPage: (offset, limit, signal) => api.jobs(offset, limit, viewParam, signal),
     onPage: ({ queue }) => {
       if (!queue) return;
       // A job finishing during a poll should never switch the list under the operator.
@@ -72,13 +75,14 @@ function useQueueJobs() {
   });
   const filter = requested ?? initialView ?? "active";
   const view = filter === "failed" ? "finished" : filter;
-  const items = summary?.view === filter ? list.items : [];
+  const activeSummary = summary?.view === filter ? summary : cachedQueue?.view === filter ? cachedQueue : summary;
+  const items = activeSummary?.view === filter ? list.items : [];
   const top = useRef<HTMLElement>(null);
   function select(next: QueueFilter) {
     top.current?.scrollIntoView({ block: "start" });
     setParams({ view: next });
   }
-  return { top, list, items, view, failedOnly: filter === "failed", counts: summary?.counts, select };
+  return { top, list, items, view, failedOnly: filter === "failed", counts: activeSummary?.counts, select };
 }
 
 export function QueuePage() {

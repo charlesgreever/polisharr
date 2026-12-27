@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Exclusion } from "../api";
+import { readCached, samePayload } from "../cache";
 import { FIELD_CONTROL } from "../settings-copy";
 import type { SettingsModel } from "../use-settings-form";
 import { ActionSlot, Field } from "./SettingRow";
@@ -7,12 +8,14 @@ import { ActionSlot, Field } from "./SettingRow";
 export function ExclusionSettings({ model }: { model: SettingsModel }) {
   const { notes, setNote } = model;
   const [ruleError, setRuleError] = useState("");
-  const [exclusions, setExclusions] = useState<Exclusion[]>([]);
+  const [exclusions, setExclusions] = useState<Exclusion[]>(
+    () => readCached<{ exclusions: Exclusion[] }>("/api/exclusions")?.exclusions ?? [],
+  );
   const [exclusion, setExclusion] = useState<{ kind: Exclusion["kind"]; value: string }>({ kind: "path", value: "" });
   useEffect(() => {
     void api
       .exclusions()
-      .then((result) => setExclusions(result.exclusions))
+      .then((result) => setExclusions((previous) => (samePayload(previous, result.exclusions) ? previous : result.exclusions)))
       .catch((cause: Error) => setRuleError(cause.message));
   }, []);
   return (

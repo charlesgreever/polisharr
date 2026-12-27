@@ -3,6 +3,7 @@ import { createElement, StrictMode } from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
+import { invalidateCache, markCacheStale, writeCached } from "./cache.ts";
 import { usePagedList } from "./use-paged-list.ts";
 
 declare global {
@@ -143,5 +144,46 @@ describe("usePagedList", () => {
     expect(loaded).toBeGreaterThan(before);
     expect(container.querySelector("p")?.textContent).toBe("b,d,c");
     act(() => root.unmount());
+  });
+
+  it("renders fresh cached rows without a redundant fetch and revalidates stale cache silently", async () => {
+    const cacheKey = "/api/test-list?offset=0&limit=50";
+    writeCached(cacheKey, { items: [{ id: "cached" }], nextOffset: null, total: 1 });
+    let fetches = 0;
+    const seenLoading: boolean[] = [];
+
+    function List() {
+      const list = usePagedList({
+        cacheKey,
+        loadPage: async () => {
+          fetches += 1;
+          return { items: [{ id: "fresh" }], nextOffset: null, total: 1 };
+        },
+        keyOf: (row: { id: string }) => row.id,
+      });
+      seenLoading.push(list.loading);
+      return createElement("p", null, list.items.map((row) => row.id).join(","));
+    }
+
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(createElement(List)));
+      expect(container.textContent).toBe("cached");
+      expect(fetches).toBe(0);
+      expect(seenLoading.every((flag) => !flag)).toBe(true);
+      act(() => root.unmount());
+
+      markCacheStale([cacheKey]);
+      const root2 = createRoot(container);
+      seenLoading.length = 0;
+      await act(async () => root2.render(createElement(List)));
+      expect(fetches).toBe(1);
+      expect(container.textContent).toBe("fresh");
+      expect(seenLoading.every((flag) => !flag)).toBe(true);
+      act(() => root2.unmount());
+    } finally {
+      invalidateCache();
+    }
   });
 });

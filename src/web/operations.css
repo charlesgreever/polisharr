@@ -70,7 +70,7 @@
 .operations .history-search input { width: 100%; font-size: 13px; }
 .ops-stack { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
 .ops-card, .viewing-list li, .ops-notice, .playback-status { overflow-wrap: anywhere; }
-.ops-card { padding: 17px 19px 14px; }
+.ops-card { padding: 17px 19px 14px; content-visibility: auto; contain-intrinsic-size: auto 160px; }
 .ops-head, .problem-actions, .file-actions {
   display: flex;
   justify-content: space-between;

@@ -116,7 +116,7 @@
 .plan-reasons p::before { content: ""; align-self: start; width: 5px; height: 5px; border-radius: 50%; background: var(--highlight); margin-top: .55em; flex: none; }
 
 .review-list { display: grid; gap: 14px; margin-top: 16px; }
-.review-card { min-width: 0; padding: 16px 18px 12px; overflow-wrap: anywhere; }
+.review-card { min-width: 0; padding: 16px 18px 12px; overflow-wrap: anywhere; content-visibility: auto; contain-intrinsic-size: auto 180px; }
 .review-card[data-selected="true"] { border-color: var(--interactive); background: var(--selected); }
 .review-heading > div { flex: 1; min-width: 0; }
 .review-heading .media-title, .review-heading strong { font-size: 16px; }

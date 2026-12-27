@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, cachedGet, type LibraryRow, type NodesPayload, type SettingsPayload } from "../api";
+import { api, cachedGet, type LibraryPage, type LibraryRow, type NodesPayload, type SettingsPayload } from "../api";
 import { PageHead } from "../components/Shell";
 import { RefreshLibrary } from "../components/RefreshLibrary";
 import { LibraryHealthPills } from "../components/LibraryHealthPills";
@@ -12,16 +12,17 @@ export function MoviesPage() {
   const { params, query, setQuery, work, setWork, setSort } = useListParams();
   const requested = params.get("sort");
   const sort = requested === "quality" || requested === "size" ? requested : "title";
+  const cacheKey = `/api/library/movies?offset=0&limit=50&sort=${sort}${work ? "&work=1" : ""}${query ? `&q=${encodeURIComponent(query)}` : ""}`;
+  const cachedPage = cachedGet<LibraryPage<LibraryRow>>(cacheKey);
   const cachedSettings = cachedGet<SettingsPayload>("/api/settings");
   const cachedNodes = cachedGet<NodesPayload>("/api/nodes");
-  const [libraryTotal, setLibraryTotal] = useState(0);
-  const [healthyCount, setHealthyCount] = useState(0);
-  const [suggestionCount, setSuggestionCount] = useState(0);
+  const [libraryTotal, setLibraryTotal] = useState(() => cachedPage?.libraryTotal ?? cachedPage?.total ?? 0);
+  const [healthyCount, setHealthyCount] = useState(() => cachedPage?.healthyCount ?? 0);
+  const [suggestionCount, setSuggestionCount] = useState(() => cachedPage?.suggestionCount ?? 0);
   const [houseVideoTarget, setHouseVideoTarget] = useState<"hevc" | "av1">(
     cachedSettings?.movieVideoTarget === "av1" ? "av1" : "hevc",
   );
   const [av1Available, setAv1Available] = useState(Boolean(cachedNodes?.av1Available));
-  const cacheKey = `/api/library/movies?offset=0&limit=50&sort=${sort}${work ? "&work=1" : ""}${query ? `&q=${encodeURIComponent(query)}` : ""}`;
   const list = usePagedList({
     queryKey: JSON.stringify([query, sort, work]),
     cacheKey,

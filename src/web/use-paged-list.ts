@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { LibraryPage } from "./api";
-import { readCached } from "./cache";
+import { cacheAge, readCached, samePayload } from "./cache";
 import { loadRetainedPages, mergeByKey, refreshFirstPageByKey, retainedNextOffset } from "./library-pages";
 import { pollWhileVisible } from "./poll";
 
 type LoadMode = "reset" | "append" | "poll" | "refresh";
+const FRESH_CACHE_MS = 4_000;
 
 export function usePagedList<T>(options: {
   loadPage: (offset: number, limit: number, signal: AbortSignal) => Promise<LibraryPage<T>>;
@@ -29,7 +30,7 @@ export function usePagedList<T>(options: {
   const pending = useRef<"refresh" | "reset" | null>(null);
   const mounted = useRef(false);
 
-  const run = useCallback(async function load(mode: LoadMode): Promise<void> {
+  const run = useCallback(async function load(mode: LoadMode, silent = false): Promise<void> {
     if (!mounted.current) return;
     if (active.current) {
       if (mode === "reset") pending.current = mode;
@@ -44,7 +45,7 @@ export function usePagedList<T>(options: {
     active.current = controller;
     const { loadPage, keyOf } = latest.current;
     const read = (start: number) => loadPage(start, pageSize, signal);
-    setLoading(true);
+    if (!silent) setLoading(true);
     setError("");
     try {
       const first = await read(offset);
@@ -71,9 +72,11 @@ export function usePagedList<T>(options: {
         next = { ...first, items, nextOffset: retainedNextOffset(items.length, first.total) };
       }
       if (signal.aborted) return;
-      latest.current.onPage?.(first);
-      current.current = next;
-      setPage(next);
+      if (!silent || !samePayload(previous, next)) {
+        latest.current.onPage?.(first);
+        current.current = next;
+        setPage(next);
+      }
     } catch (cause) {
       if (!signal.aborted) setError(cause instanceof Error ? cause.message : "This list could not be loaded.");
     } finally {
@@ -82,7 +85,7 @@ export function usePagedList<T>(options: {
         const queued = pending.current;
         pending.current = null;
         if (queued) void load(queued);
-        else setLoading(false);
+        else if (!silent) setLoading(false);
       }
     }
   }, [pageSize]);
@@ -92,7 +95,7 @@ export function usePagedList<T>(options: {
     const cached = enabled && options.cacheKey ? readCached<LibraryPage<T>>(options.cacheKey) : undefined;
     if (cached) {
       current.current = cached;
-      setPage(cached);
+      setPage((previous) => (samePayload(previous, cached) ? previous : cached));
       latest.current.onPage?.(cached);
     } else if (!enabled) {
       current.current = undefined;
@@ -100,7 +103,14 @@ export function usePagedList<T>(options: {
     }
     setError("");
     setLoading(enabled && !cached);
-    if (enabled) void run("reset");
+    if (enabled) {
+      const age = options.cacheKey ? cacheAge(options.cacheKey) : undefined;
+      if (!cached) {
+        void run("reset", false);
+      } else if (age === undefined || age >= FRESH_CACHE_MS) {
+        void run("reset", true);
+      }
+    }
     return () => {
       mounted.current = false;
       active.current?.abort();
@@ -110,7 +120,7 @@ export function usePagedList<T>(options: {
   }, [enabled, options.queryKey, options.cacheKey, run]);
 
   useEffect(() => {
-    if (enabled && options.pollMs) return pollWhileVisible(options.pollMs, () => run("poll"), false);
+    if (enabled && options.pollMs) return pollWhileVisible(options.pollMs, () => run("poll", true), false);
   }, [enabled, options.pollMs, run]);
 
   return {

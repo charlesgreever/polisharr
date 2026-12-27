@@ -5,7 +5,7 @@ import type {
 } from "../server/types";
 import type { VerificationPage } from "../episode-verification";
 import type { QueueRequest, QueueSummary } from "../queue-view";
-import { invalidateCache, prefetchOnce, readCached, writeCached } from "./cache";
+import { invalidateCache, markCacheStale, prefetchOnce, readCached, writeCached } from "./cache";
 export type { ExecutablePlan, CustomPlanDraft, ActivityDay, ActivityOutcomes, ActivityWeek, HistoryComparison, ReviewAudioTrack, SeriesSort };
 
 async function connectionTest(path: string): Promise<{ ok: boolean; message?: string }> {
@@ -13,6 +13,36 @@ async function connectionTest(path: string): Promise<{ ok: boolean; message?: st
   const data = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string; error?: string };
   if (!res.ok) return { ok: false, message: data.message || data.error || `Request failed (${res.status})` };
   return { ok: data.ok !== false, message: data.message };
+}
+
+function invalidateAfterMutation(path: string): void {
+  if (path.startsWith("/api/alerts/test")) return;
+  if (path === "/api/library/refresh") {
+    markCacheStale(["/api/library/", "/api/home", "/api/work", "/api/suggestions", "/api/errors", "/api/inspect/"]);
+    return;
+  }
+  if (path.startsWith("/api/settings")) {
+    invalidateCache("/api/settings");
+    invalidateCache("/api/auth/status");
+    markCacheStale(["/api/nodes", "/api/home", "/api/suggestions", "/api/library/"]);
+    return;
+  }
+  if (path.startsWith("/api/nodes")) {
+    invalidateCache("/api/nodes");
+    markCacheStale(["/api/jobs", "/api/home", "/api/work"]);
+    return;
+  }
+  if (path.startsWith("/api/exclusions")) {
+    invalidateCache("/api/exclusions");
+    markCacheStale(["/api/suggestions", "/api/library/", "/api/home", "/api/work"]);
+    return;
+  }
+  if (path.startsWith("/api/playback/")) {
+    invalidateCache("/api/playback/");
+    markCacheStale(["/api/jobs", "/api/home", "/api/work"]);
+    return;
+  }
+  invalidateCache();
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -28,12 +58,17 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(message);
   }
   if (method === "GET") writeCached(path, data);
-  else invalidateCache();
+  else invalidateAfterMutation(path);
   return data;
 }
 
 export function cachedGet<T>(path: string): T | undefined {
   return readCached<T>(path);
+}
+
+export function playbackListPath(observations: boolean, query: PlaybackListParams = {}): string {
+  const base = observations ? "/api/playback/observations" : "/api/playback/diagnostics";
+  return `${base}?${playbackQuery(query)}`;
 }
 
 export function prefetchPageData(route: string): void {
@@ -65,6 +100,10 @@ export function prefetchPageData(route: string): void {
     case "/review":
       warm("/api/review?offset=0&limit=50");
       break;
+    case "/playback":
+      warm("/api/playback/settings");
+      warm(playbackListPath(false, { offset: 0, limit: 50, days: 7 }));
+      break;
     case "/errors":
       warm("/api/errors?offset=0&limit=50");
       break;
@@ -75,6 +114,39 @@ export function prefetchPageData(route: string): void {
       warm("/api/settings");
       break;
   }
+}
+
+export function warmAllSections(): () => void {
+  let cancelled = false;
+  const batches: string[][] = [
+    ["/api/home", "/api/settings", "/api/nodes"],
+    ["/api/library/movies?offset=0&limit=50&sort=title", "/api/library/series?offset=0&limit=50&sort=title"],
+    ["/api/suggestions?q=&offset=0&limit=50&sort=title", "/api/jobs?offset=0&limit=50&view=auto"],
+    ["/api/review?offset=0&limit=50", "/api/history?offset=0&limit=50&outcome=&q=", "/api/errors?offset=0&limit=50"],
+    ["/api/playback/settings", playbackListPath(false, { offset: 0, limit: 50, days: 7 })],
+    ["/api/hardware", "/api/exclusions"],
+  ];
+
+  async function run() {
+    for (const batch of batches) {
+      if (cancelled) return;
+      await Promise.allSettled(
+        batch.map((path) => prefetchOnce(path, () => req(path))),
+      );
+    }
+  }
+
+  const idle = typeof window !== "undefined" && "requestIdleCallback" in window
+    ? window.requestIdleCallback(() => void run(), { timeout: 500 })
+    : undefined;
+  const timer = idle === undefined ? setTimeout(() => void run(), 150) : undefined;
+  return () => {
+    cancelled = true;
+    if (idle !== undefined && typeof window !== "undefined" && "cancelIdleCallback" in window) {
+      window.cancelIdleCallback(idle);
+    }
+    if (timer !== undefined) clearTimeout(timer);
+  };
 }
 
 export class RemovedFileError extends Error {}
@@ -96,10 +168,12 @@ export const api = {
   mintWidgetKey: () => req<{ key: string }>("/api/settings/widget-key", { method: "POST" }),
   mintClusterToken: () => req<{ token: string }>("/api/settings/cluster-token", { method: "POST" }),
   mintMcpToken: () => req<{ token: string }>("/api/settings/mcp-token", { method: "POST" }),
-  nodes: (signal?: AbortSignal) => req<NodesPayload>("/api/nodes", { signal }),
+  nodes: (signal?: AbortSignal) => signal
+    ? req<NodesPayload>("/api/nodes", { signal })
+    : prefetchOnce("/api/nodes", () => req<NodesPayload>("/api/nodes")),
   changePassword: (username: string, password: string) =>
     req("/api/auth/password", { method: "POST", body: JSON.stringify({ username, password }) }),
-  hardware: () => req<Hardware>("/api/hardware"),
+  hardware: () => prefetchOnce("/api/hardware", () => req<Hardware>("/api/hardware")),
   saveInstance: (body: Record<string, unknown>) => req<{ ok: true; id: string }>("/api/integrations", { method: "POST", body: JSON.stringify(body) }),
   testInstance: (id: string) => connectionTest(`/api/integrations/${id}/test`),
   deleteInstance: (id: string) => req(`/api/integrations/${id}`, { method: "DELETE" }),
@@ -270,11 +344,13 @@ export const api = {
     req<{ ok: true; nodeId: string; nodeName: string }>(`/api/jobs/${encodeURIComponent(id)}/move-open`, { method: "POST" }),
   moveWaitingToOpenNodes: () =>
     req<{ ok: true; moved: number; skipped: number }>("/api/jobs/move-open", { method: "POST" }),
-  exclusions: () => req<{ exclusions: Exclusion[] }>("/api/exclusions"),
+  exclusions: () => prefetchOnce("/api/exclusions", () => req<{ exclusions: Exclusion[] }>("/api/exclusions")),
   addExclusion: (kind: Exclusion["kind"], value: string) =>
     req<{ exclusions: Exclusion[] }>("/api/exclusions", { method: "POST", body: JSON.stringify({ kind, value }) }),
   deleteExclusion: (id: string) => req<{ exclusions: Exclusion[] }>(`/api/exclusions/${id}`, { method: "DELETE" }),
-  playbackSettings: (signal?: AbortSignal) => req<PlaybackSettingsPayload>("/api/playback/settings", { signal }),
+  playbackSettings: (signal?: AbortSignal) => signal
+    ? req<PlaybackSettingsPayload>("/api/playback/settings", { signal })
+    : prefetchOnce("/api/playback/settings", () => req<PlaybackSettingsPayload>("/api/playback/settings")),
   savePlaybackSettings: (body: { connections: PlaybackConnectionUpdate[] }) =>
     req<PlaybackSettingsPayload>("/api/playback/settings", { method: "PUT", body: JSON.stringify(body) }),
   testPlaybackAccess: (id: string) =>
@@ -283,9 +359,9 @@ export const api = {
       { method: "POST" },
     ),
   playbackDiagnostics: (query: PlaybackListParams = {}, signal?: AbortSignal) =>
-    req<PlaybackListPage<PlaybackDiagnostic>>(`/api/playback/diagnostics?${playbackQuery(query)}`, { signal }),
+    req<PlaybackListPage<PlaybackDiagnostic>>(playbackListPath(false, query), { signal }),
   playbackObservations: (query: PlaybackListParams = {}, signal?: AbortSignal) =>
-    req<PlaybackListPage<PlaybackObservation>>(`/api/playback/observations?${playbackQuery(query)}`, { signal }),
+    req<PlaybackListPage<PlaybackObservation>>(playbackListPath(true, query), { signal }),
   dismissPlaybackDiagnostic: (id: string) =>
     req<{ ok: true }>(`/api/playback/diagnostics/${encodeURIComponent(id)}/dismiss`, { method: "POST" }),
   playbackRepairDraft: (id: string) =>

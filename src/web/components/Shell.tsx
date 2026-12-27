@@ -1,7 +1,8 @@
 import { pollWhileVisible } from "../poll";
 import { Link, NavLink, useLocation } from "react-router-dom";
 import { useEffect, useRef, useState } from "react";
-import { api, type InspectState } from "../api";
+import { api, type InspectState, type WorkSnapshot } from "../api";
+import { readCached, samePayload } from "../cache";
 import { inspectBannerView } from "../inspect-banner";
 import { emptyWorkSnapshot, headerWorkLine, navBadgeCount } from "../nav-work";
 import { buildReportIssueUrl, type ReportKind } from "../reportIssue";
@@ -27,8 +28,8 @@ const NAV = [
 export function Shell({ children, version, onIntent }: {
   children: React.ReactNode; version?: string; onIntent?: (path: string) => void;
 }) {
-  const [inspect, setInspect] = useState<InspectState | null>(null);
-  const [work, setWork] = useState(emptyWorkSnapshot());
+  const [inspect, setInspect] = useState<InspectState | null>(() => readCached<InspectState>("/api/inspect/status") ?? null);
+  const [work, setWork] = useState<WorkSnapshot>(() => readCached<WorkSnapshot>("/api/work") ?? emptyWorkSnapshot());
   const [dismissedFailed, setDismissedFailed] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const menuBtnRef = useRef<HTMLButtonElement>(null);
@@ -39,8 +40,12 @@ export function Shell({ children, version, onIntent }: {
   useEffect(() => pollWhileVisible(4000, async (signal) => {
     const [inspection, snapshot] = await Promise.allSettled([api.inspect(signal), api.work(signal)]);
     if (signal.aborted) return;
-    if (inspection.status === "fulfilled") setInspect(inspection.value);
-    if (snapshot.status === "fulfilled") setWork(snapshot.value);
+    if (inspection.status === "fulfilled") {
+      setInspect((previous) => (samePayload(previous, inspection.value) ? previous : inspection.value));
+    }
+    if (snapshot.status === "fulfilled") {
+      setWork((previous) => (samePayload(previous, snapshot.value) ? previous : snapshot.value));
+    }
   }), []);
 
   useEffect(() => {
@@ -89,7 +94,8 @@ export function Shell({ children, version, onIntent }: {
             <NavLink
               key={item.to}
               to={item.to}
-              onMouseEnter={() => onIntent?.(item.to)}
+              onPointerEnter={() => onIntent?.(item.to)}
+              onPointerDown={() => onIntent?.(item.to)}
               onFocus={() => onIntent?.(item.to)}
               end={item.to === "/"}
               onClick={() => setSidebarOpen(false)}

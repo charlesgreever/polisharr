@@ -36,9 +36,12 @@ export function fileGuidance(reason: string) {
 export function ErrorsPage() {
   const [query, setQuery] = useState("");
   const [resolved, setResolved] = useState("");
+  const trimmed = query.trim();
   const list = usePagedList({
-    loadPage: (offset, limit, signal) => api.errors(offset, limit, query.trim(), signal),
-    queryKey: query, keyOf: (row: FileError) => row.path,
+    loadPage: (offset, limit, signal) => api.errors(offset, limit, trimmed, signal),
+    queryKey: query,
+    cacheKey: `/api/errors?offset=0&limit=50${trimmed ? `&q=${encodeURIComponent(trimmed)}` : ""}`,
+    keyOf: (row: FileError) => row.path,
   });
   function reset() {
     setQuery("");
